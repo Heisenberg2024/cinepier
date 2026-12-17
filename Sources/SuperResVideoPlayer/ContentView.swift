@@ -175,13 +175,13 @@ struct ContentView: View {
                     Button("Test 10s") {
                         playerViewModel.exportEnhancedVideo(durationLimit: 10)
                     }
-                    .disabled(playerViewModel.duration == 0)
+                    .disabled(!playerViewModel.canProcessLocalFile)
                     .help("Export just the first 10 seconds — quick way to compare enhancer engines.")
 
                     Button("Export Video…") {
                         playerViewModel.exportEnhancedVideo()
                     }
-                    .disabled(playerViewModel.duration == 0)
+                    .disabled(!playerViewModel.canProcessLocalFile)
                 }
                 Button("Open Video…") {
                     playerViewModel.presentOpenPanel()
@@ -189,6 +189,11 @@ struct ContentView: View {
                 .disabled(playerViewModel.isExportingVideo)
             }
 
+            if playerViewModel.mediaSource != nil && !playerViewModel.localOnlyReason.isEmpty {
+                Text(playerViewModel.localOnlyReason)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             if let error = playerViewModel.playbackErrorMessage {
                 Text(error)
                     .font(.caption)
@@ -376,7 +381,7 @@ struct ContentView: View {
                     Button("Generate Subtitles") {
                         playerViewModel.generateSubtitles()
                     }
-                    .disabled(playerViewModel.duration == 0)
+                    .disabled(!playerViewModel.canProcessLocalFile)
 
                     Button("Export .srt…") {
                         playerViewModel.exportSRT()
@@ -555,7 +560,7 @@ struct SettingsMenuContent: View {
             Button("Generate Subtitles") {
                 viewModel.generateSubtitles()
             }
-            .disabled(viewModel.duration == 0)
+            .disabled(!viewModel.canProcessLocalFile)
         }
     }
 }

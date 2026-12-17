@@ -20,23 +20,31 @@ struct PlaybackTransportView: View {
                 Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
                     .frame(width: 24)
             }
-            .disabled(viewModel.duration == 0)
+            .disabled(!viewModel.canPlayPause)
 
             Slider(
                 value: Binding(
-                    get: { clock.currentTime },
+                    get: { min(viewModel.duration, max(0, clock.currentTime)) },
                     set: { viewModel.seek(toSeconds: $0) }
                 ),
                 in: 0...max(viewModel.duration, 0.01),
                 onEditingChanged: { viewModel.isScrubbing = $0 }
             )
-            .disabled(viewModel.duration == 0)
+            .disabled(!viewModel.canSeek)
+            .help(viewModel.canSeek ? "Seek" : "This stream has no seekable timeline.")
 
-            Text(timeString(clock.currentTime) + " / " + timeString(viewModel.duration))
+            Text(timeString(clock.currentTime) + " / " + (viewModel.duration > 0 ? timeString(viewModel.duration) : "—"))
                 .font(.caption)
                 .monospacedDigit()
                 .frame(minWidth: 100, alignment: .trailing)
 
+            Menu(String(format: "%g×", viewModel.playbackRate)) {
+                ForEach([0.5, 0.75, 1, 1.25, 1.5, 2], id: \.self) { rate in
+                    Button(String(format: "%g×", rate)) { viewModel.setPlaybackRate(rate) }
+                }
+            }
+            .fixedSize()
+            .help("Playback speed")
             Button {
                 viewModel.toggleMute()
             } label: {

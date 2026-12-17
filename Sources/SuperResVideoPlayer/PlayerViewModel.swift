@@ -69,6 +69,25 @@ final class PlayerViewModel: ObservableObject {
     /// Set when a file fails to open/decode, so the UI can say why nothing
     /// is playing instead of silently showing a black view.
     @Published var playbackErrorMessage: String?
+    @Published private(set) var isLoaded = false {
+        didSet { if oldValue != isLoaded { menuState.changed() } }
+    }
+    @Published private(set) var seekable = false {
+        didSet { if oldValue != seekable { menuState.changed() } }
+    }
+    @Published private(set) var playbackRate = 1.0
+    var canPlayPause: Bool { isLoaded }
+    var canSeek: Bool { isLoaded && duration > 0 && seekable }
+    var canProcessLocalFile: Bool { isLoaded && duration > 0 && currentVideoURL != nil }
+    var localOnlyReason: String {
+        mediaSource?.localFile == nil ? "Export and AI subtitle generation require a local file." : ""
+    }
+
+    func setPlaybackRate(_ rate: Double) {
+        guard rate.isFinite, (0.25...4).contains(rate) else { return }
+        mpv.setPlaybackRate(rate)
+        playbackRate = rate
+    }
 
     // MARK: Audio / subtitle track selection (the container's own streams)
 
@@ -347,6 +366,8 @@ final class PlayerViewModel: ObservableObject {
     /// again whenever the engine is rebuilt for an output-mode change.
     private func wirePlayerCallbacks() {
         // mpv event callbacks (all delivered on the main queue).
+        mpv.onLoaded = { [weak self] in self?.isLoaded = true }
+        mpv.onSeekableChanged = { [weak self] in self?.seekable = $0 }
         mpv.onTimeChanged = { [weak self] seconds in
             guard let self, !self.isScrubbing else { return }
             self.currentTime = seconds
@@ -367,6 +388,7 @@ final class PlayerViewModel: ObservableObject {
         }
         mpv.onError = { [weak self] message in
             guard let self else { return }
+            self.isLoaded = false
             self.playbackErrorMessage = "Couldn't play this video: \(message)"
             self.isPlaying = false
         }
@@ -520,10 +542,28 @@ final class PlayerViewModel: ObservableObject {
             playbackErrorMessage = "This file is unavailable. Check that the volume is mounted and the app can read the folder."
             return
         }
+        resetMedia()
         videoTitle = source.displayName
+        mediaSource = source
+        mpv.load(source)
+    }
+
+    func closeMedia() {
+        mpv.stop()
+        resetMedia()
+    }
+
+    private func resetMedia() {
+        mediaSource = nil
+        videoTitle = "No video loaded"
+        isLoaded = false
+        isPlaying = false
+        seekable = false
+        isScrubbing = false
+        embeddedSubtitleText = ""
+        pipelineStatus = nil
         currentTime = 0
         duration = 0
-        mediaSource = source
         playbackErrorMessage = nil
         statusMessage = nil // clear any status a superseded operation left behind
 
@@ -555,21 +595,19 @@ final class PlayerViewModel: ObservableObject {
         translatedCues = []
         translationTargetIdentifier = ""
         isTranslatingSubtitles = false
-
-        mpv.load(source)
-        isPlaying = true
     }
 
     // MARK: Transport controls
 
     func togglePlayPause() {
+        guard canPlayPause else { return }
         if isPlaying {
             mpv.setPaused(true)
             isPlaying = false
         } else {
             // Resuming from the very end: rewind first, otherwise unpausing
             // at EOF (keep-open) just sits on the last frame.
-            if duration > 0, currentTime >= duration - 0.05 {
+            if canSeek, currentTime >= duration - 0.05 {
                 mpv.seek(to: 0)
                 currentTime = 0
             }
@@ -579,8 +617,10 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func seek(toSeconds seconds: Double) {
-        mpv.seek(to: seconds)
-        currentTime = seconds
+        guard canSeek, seconds.isFinite else { return }
+        let target = min(max(seconds, 0), duration)
+        mpv.seek(to: target)
+        currentTime = target
     }
 
     /// Relative seek used by the ←/→ keyboard shortcuts.
@@ -629,7 +669,7 @@ final class PlayerViewModel: ObservableObject {
     /// read (MKV, WebM, ...), the audio track is extracted to a temporary
     /// 16 kHz WAV first via ffmpeg — fast, and the video itself is untouched.
     func generateSubtitles() {
-        guard let url = currentVideoURL, !isGeneratingSubtitles else { return }
+        guard canProcessLocalFile, let url = currentVideoURL, !isGeneratingSubtitles else { return }
 
         isGeneratingSubtitles = true
         subtitleErrorMessage = nil
@@ -749,7 +789,7 @@ final class PlayerViewModel: ObservableObject {
     /// `durationLimit` (seconds) caps the render — used by the test export
     /// to preview the current engine settings quickly.
     func exportEnhancedVideo(durationLimit: Double? = nil) {
-        guard let source = currentVideoURL, !isExportingVideo else { return }
+        guard canProcessLocalFile, let source = currentVideoURL, !isExportingVideo else { return }
         guard colorInfo?.isHDR != true else {
             playbackErrorMessage = "HDR export is not supported yet because the export pipeline is SDR-only. Playback HDR handling is unaffected."
             return

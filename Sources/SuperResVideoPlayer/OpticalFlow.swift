@@ -88,6 +88,11 @@ final class OpticalFlowEstimator {
             }
 
             let request = VNGenerateOpticalFlowRequest(targetedCVPixelBuffer: current, options: [:])
+            // The newer ML revision can finish after the next source frame
+            // even at 360p. Keep offline export independent of this deadline.
+            if VNGenerateOpticalFlowRequest.supportedRevisions.contains(VNGenerateOpticalFlowRequestRevision1) {
+                request.revision = VNGenerateOpticalFlowRequestRevision1
+            }
             request.computationAccuracy = .medium
             request.outputPixelFormat = kCVPixelFormatType_TwoComponent32Float
 

@@ -73,16 +73,16 @@ struct PlaybackCommands: Commands {
                 viewModel.togglePlayPause()
             }
             .keyboardShortcut(.space, modifiers: [])
-            .disabled(viewModel.duration == 0)
+            .disabled(!viewModel.canPlayPause)
 
             Divider()
 
             Button("Back 10 Seconds") { viewModel.step(by: -10) }
                 .keyboardShortcut(.leftArrow, modifiers: [])
-                .disabled(viewModel.duration == 0)
+                .disabled(!viewModel.canSeek)
             Button("Forward 10 Seconds") { viewModel.step(by: 10) }
                 .keyboardShortcut(.rightArrow, modifiers: [])
-                .disabled(viewModel.duration == 0)
+                .disabled(!viewModel.canSeek)
 
             Divider()
 

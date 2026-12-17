@@ -17,3 +17,8 @@
 ## 复现基线
 
 Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原代码 `SRV_BUILD_ONLY=1 bash make-app.sh` 成功。原测试目标缺少独立 Cmpv 搜索路径，设置 `PKG_CONFIG_PATH=/opt/homebrew/opt/libarchive/lib/pkgconfig` 后，指定 `SRV_TEST_PLAYBACK_FILE` 为自生成的 H.264/AAC/默认 mov_text（Overlay test）样片，65 项中通过 64、按设计跳过需单独启用的本机翻译测试 1 项。当前 Homebrew libmpv 链接器报告以 27.2 为最低系统，不能据此确认 26 兼容。
+
+## 网络播放
+
+- MediaSource 区分本地、已挂载的网络文件、直链、直播、网站。仅 localFile 可进入抽音轨、转写和导出。MPVPlayer 用后台队列、mpv_command_node 与单项选项加载，按条目 ID 和加载序号过滤旧事件；渲染独立按帧代次作废。播放端 Vision 使用实测可赶上时限的 revision 1，音频延迟优先按 container-fps 补偿，离线导出不变。
+- `python3 script/test-network.py` 在临时目录生成静音样片、本地 HTTP Range 与不受信任的 TLS 服务，运行完整 SwiftPM 测试。当前构建 MP4/MKV/WebM/HLS、切换、拒绝无效证书及 360p Neural+1.5x+2x 通过。FFmpeg 9.1 此构建无 dash 解复用器，真实 MPD 打开失败并明确提示。

@@ -462,6 +462,10 @@ final class Renderer: NSObject, MTKViewDelegate {
             currentSample = nil
             processedFrame = nil
             opticalFlow.reset()
+            statReal = 0
+            statMetalFX = 0
+            statWarp = 0
+            lastStatsPushTime = CACurrentMediaTime()
             lastMediaGeneration = frame.generation
         }
         // Evict unused cache entries; current/history wrappers and command
@@ -784,8 +788,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         statMetalFX = 0
         statWarp = 0
 
+        let generation = lastMediaGeneration
         DispatchQueue.main.async { [weak playerViewModel] in
-            playerViewModel?.pipelineStatus = text
+            guard let model = playerViewModel, model.mpv.latestFrame?.generation == generation else { return }
+            model.pipelineStatus = text
         }
     }
 
