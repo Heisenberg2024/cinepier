@@ -1,0 +1,19 @@
+# SuperResVideoPlayer
+
+## 项目与基线
+
+- GPL-3.0-or-later。SwiftPM tools 6.4，Swift 5 模式，macOS 26+。开发机 macOS 27.0.1 arm64、M3 Max、36 GiB。2026-12-18 从干净的 `2599bca` 开始。最初缺少 mpv 开发头文件，`bash run-tests.sh` 在 Cmpv 编译时报错。
+- 应用是 SwiftUI / AppKit，入口 `SuperResVideoPlayerApp` 共享 `PlayerViewModel`。播放时钟独立刷新，菜单订阅 MenuState。纯逻辑和测试分别在 SuperResCore 和 SuperResCoreTests，播放器集成测试在 SuperResVideoPlayerTests。
+- 基线仅处理本地路径。libmpv 用 vo=libmpv、hwdec=auto-copy，事件线程通知主队列，独立 renderQueue 将软件 RGB 写入 IOSurface 像素缓冲池。16 位 rgba64le 失败回退 bgr0；这一步需要 CPU 可见内存，非解码表面直出。Metal 用 CVMetalTextureCache 包装，命令完成前保留源缓冲。
+- Renderer 保留两帧和光流，按主机时钟延迟一个源帧，mpv 负责同步并补偿 audio-delay。Vision 光流异步丢弃过期结果。2x 优先 MetalFX 中点，3x 或回退使用 Warp。随后 Classic 或 Neural（MetalFX 2x、降采样、锐化），再做独立超分和等比绘制。主要开销是软件拷贝、Vision 延迟、重复处理和大尺寸中间纹理。文字字幕后置，位图字幕随画面处理。
+- HDR 仅识别元数据，图层是 SDR，未验证色调映射。Max 的 Real-ESRGAN 只用于离线导出，播放预览 Neural。MediaImporter 调用 FFmpeg，字幕用 Speech 和 FoundationModels，VideoExporter 独立走 AVFoundation、Metal、HEVC，禁止 HDR 导出。
+- 开发用 `bash run-tests.sh`、`SRV_BUILD_ONLY=1 bash make-app.sh`，构建缓存放在系统临时目录。`bash make-dist.sh` 用 Homebrew 依赖打包、附许可证、本地签名并生成 zip。不自动发布。
+
+## TODO
+
+1. 先验证本地基线，再依次接入统一媒体源、直链播放、Open URL、可选 yt-dlp、状态与缓存。用自生成静音样片和回环服务验收真实帧、音轨、错误恢复及 GPU 链路。
+2. 网络阶段通过后，依次评估自动增强与对比、自适应插帧、渲染与 HDR、交互预设及播放列表、长测与打包。各阶段独立构建和回归。
+
+## 复现基线
+
+Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原代码 `SRV_BUILD_ONLY=1 bash make-app.sh` 成功。原测试目标缺少独立 Cmpv 搜索路径，设置 `PKG_CONFIG_PATH=/opt/homebrew/opt/libarchive/lib/pkgconfig` 后，指定 `SRV_TEST_PLAYBACK_FILE` 为自生成的 H.264/AAC/默认 mov_text（Overlay test）样片，65 项中通过 64、按设计跳过需单独启用的本机翻译测试 1 项。当前 Homebrew libmpv 链接器报告以 27.2 为最低系统，不能据此确认 26 兼容。

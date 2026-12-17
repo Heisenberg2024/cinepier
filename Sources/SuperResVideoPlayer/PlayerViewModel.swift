@@ -244,7 +244,8 @@ final class PlayerViewModel: ObservableObject {
     /// audio track pulled out first — the video stream is never touched).
     private let mediaImporter = MediaImporter()
 
-    private var currentVideoURL: URL?
+    @Published private(set) var mediaSource: MediaSource?
+    private var currentVideoURL: URL? { mediaSource?.localFile }
 
     /// Bumped on every generate/cancel/load so a stale completion handler
     /// can't overwrite state for a newer transcription.
@@ -361,7 +362,7 @@ final class PlayerViewModel: ObservableObject {
             // Track mpv's real pause state (it can pause itself, e.g. on a
             // buffering stall) — but only once a video is loaded, since mpv
             // reports pause=false while idle at startup.
-            guard let self, self.currentVideoURL != nil else { return }
+            guard let self, self.mediaSource != nil else { return }
             self.isPlaying = !paused
         }
         mpv.onError = { [weak self] message in
@@ -499,24 +500,30 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func load(url: URL) {
-        // A terminal-launched, non-bundled executable inherits the
-        // terminal's TCC permissions — fail with a useful message if macOS
-        // is blocking the folder.
-        guard FileManager.default.isReadableFile(atPath: url.path) else {
-            playbackErrorMessage = """
-            macOS is blocking access to this file's folder. Grant your \
-            terminal access in System Settings > Privacy & Security > \
-            Files and Folders (or Full Disk Access), or move the video \
-            outside Documents/Desktop/Downloads.
-            """
-            print("SuperResVideoPlayer: file not readable (likely TCC): \(url.path)")
+        do {
+            let source: MediaSource
+            if url.isFileURL {
+                let mounted = (try? url.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal == false
+                source = try MediaSource(file: url, mounted: mounted)
+            } else {
+                source = try MediaSource(network: url.absoluteString)
+            }
+            load(source)
+        } catch {
+            playbackErrorMessage = error.localizedDescription
+        }
+    }
+
+    func load(_ source: MediaSource) {
+        guard !isExportingVideo else { return }
+        if source.originalURL.isFileURL && !FileManager.default.isReadableFile(atPath: source.playbackArgument) {
+            playbackErrorMessage = "This file is unavailable. Check that the volume is mounted and the app can read the folder."
             return
         }
-
-        videoTitle = url.lastPathComponent
+        videoTitle = source.displayName
         currentTime = 0
         duration = 0
-        currentVideoURL = url
+        mediaSource = source
         playbackErrorMessage = nil
         statusMessage = nil // clear any status a superseded operation left behind
 
@@ -549,8 +556,7 @@ final class PlayerViewModel: ObservableObject {
         translationTargetIdentifier = ""
         isTranslatingSubtitles = false
 
-        print("SuperResVideoPlayer: loading \(url.path)")
-        mpv.load(url: url)
+        mpv.load(source)
         isPlaying = true
     }
 

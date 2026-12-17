@@ -210,6 +210,9 @@ final class MPVPlayer {
         mpv_set_option_string(handle, "input-default-bindings", "no")
         mpv_set_option_string(handle, "audio-display", "no")
         mpv_set_option_string(handle, "terminal", "no")
+        mpv_set_option_string(handle, "ytdl", "no")
+        mpv_set_option_string(handle, "load-scripts", "no")
+        mpv_set_option_string(handle, "tls-verify", "yes")
         mpv_set_option_string(handle, "msg-level", "all=warn")
 
         // Recent macOS moved its bundled CJK font (PingFang) into a protected
@@ -493,7 +496,7 @@ final class MPVPlayer {
 
     // MARK: Transport
 
-    func load(url: URL) {
+    func load(_ source: MediaSource) {
         // Drop the previous video's last frame so it can't linger on
         // screen while the new file spins up.
         stateLock.lock()
@@ -503,7 +506,7 @@ final class MPVPlayer {
         _pendingTimePos = nil
         stateLock.unlock()
 
-        command(["loadfile", url.path, "replace"])
+        command(["loadfile", source.playbackArgument, "replace"])
         setPaused(false)
     }
 

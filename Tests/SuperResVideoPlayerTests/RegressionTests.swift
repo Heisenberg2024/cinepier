@@ -21,7 +21,7 @@ final class RegressionTests: XCTestCase {
             sawText = sawText || text.contains("Overlay test")
         }
         player.setInterpolationEnabled(true)
-        player.load(url: URL(fileURLWithPath: path))
+        player.load(try MediaSource(file: URL(fileURLWithPath: path)))
         var frames: [MPVPlayer.Frame] = []
         for _ in 0..<160 {
             try await Task.sleep(nanoseconds: 15_000_000)

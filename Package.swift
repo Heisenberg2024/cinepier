@@ -109,8 +109,14 @@ let package = Package(
         ),
         .testTarget(
             name: "SuperResVideoPlayerTests",
-            dependencies: ["SuperResVideoPlayer", "SuperResCore"],
-            swiftSettings: [.swiftLanguageMode(.v5)]
+            dependencies: ["SuperResVideoPlayer", "SuperResCore", "Cmpv"],
+            // The test target imports the executable's Cmpv dependency too.
+            // pkg-config may miss keg-only transitive deps such as libarchive.
+            swiftSettings: [
+                .swiftLanguageMode(.v5),
+                .unsafeFlags(["-Xcc", "-I/opt/homebrew/include", "-Xcc", "-I/usr/local/include"])
+            ],
+            linkerSettings: [.unsafeFlags(["-L/opt/homebrew/lib", "-L/usr/local/lib"])]
         )
     ]
 )
