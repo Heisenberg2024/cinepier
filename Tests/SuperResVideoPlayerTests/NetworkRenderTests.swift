@@ -827,12 +827,12 @@ extension NetworkPlaybackTests {
         if fullscreen {
             guard app.setActivationPolicy(.regular) else { throw XCTSkip("No interactive login session") }
         }
-        // SwiftPM runs XCTest without an AppKit event loop. Native Space
-        // transitions require dispatching this process's WindowServer events.
+        // SwiftPM runs XCTest without an AppKit event loop. Both panels
+        // and fullscreen windows need their visibility updates dispatched.
         let transitions = DisplayTransitions()
         var events: Task<Void, Never>?
-        if fullscreen && !app.isRunning {
-            app.finishLaunching()
+        if !app.isRunning {
+            if fullscreen { app.finishLaunching() }
             events = Task { @MainActor in
                 while !Task.isCancelled {
                     while let event = app.nextEvent(matching: .any, until: .distantPast, inMode: .default, dequeue: true) {
@@ -873,6 +873,7 @@ extension NetworkPlaybackTests {
             panel = NSPanel(contentRect: view.frame, styleMask: [.nonactivatingPanel, .titled],
                             backing: .buffered, defer: false, screen: first)
             panel.ignoresMouseEvents = true
+            panel.level = .floating
         }
         panel.title = "SuperResVideoPlayer — Display test"
         panel.hidesOnDeactivate = false
@@ -925,6 +926,14 @@ extension NetworkPlaybackTests {
                     model.dividerPosition = 0.35
                     renderer.sync(with: model)
                 }
+                // isVisible also includes windows hidden by another Space.
+                // Require a visible window and a new real presentation before
+                // warm-up. Keep the independent measurement assertion below.
+                let prior = draws.counter.counts.shown
+                try await waitFor("presented drawable on " + role, timeout: 10) {
+                    panel.screen == screen && panel.occlusionState.contains(.visible)
+                        && draws.counter.counts.shown > prior
+                }
                 try await Task.sleep(for: .seconds(1))
                 if automatic, fullscreen, screen === first, !source.isStream {
                     try await waitFor("key test window") { panel.isKeyWindow }
@@ -973,7 +982,7 @@ extension NetworkPlaybackTests {
                     XCTAssertEqual(final.height, 1080)
                 }
                 XCTAssertGreaterThan(inputs, 0)
-                XCTAssertGreaterThan(shown, 0)
+                XCTAssertGreaterThan(shown, 0, "Window visible: \(panel.occlusionState.contains(.visible)), zero timestamps: \(skipped)")
                 XCTAssertGreaterThan(model.mpv.playbackTime - position, 2)
                 if fullscreen {
                     XCTAssertTrue(panel.styleMask.contains(.fullScreen))
