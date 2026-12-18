@@ -1,0 +1,9 @@
+source,screen,layout,modePixels,maxHz,backingScale,drawablePixels,inputPerSec,generatedPerSec,completedBuffersPerSec,presentedPerSec,skippedPresentationCallbacks,gpuMsPerBuffer,lastAVms
+localFile,internal,window,4112x2658,120,2.0,1600x900,23.94,24.27,120.02,120.02,0,1.175,-0.00
+localFile,external,window,5120x2880,180,2.0,1600x900,23.97,23.97,120.17,119.84,0,1.229,0.00
+remoteURL,internal,window,4112x2658,120,2.0,1600x900,23.93,23.93,120.00,120.00,0,1.153,0.00
+remoteURL,external,window,5120x2880,180,2.0,1600x900,24.00,24.00,119.99,119.65,0,1.129,0.00
+localFile,internal,fullscreen,4112x2658,120,2.0,4112x2580,23.99,23.99,119.62,119.62,0,1.324,0.01
+localFile,external,fullscreen,5120x2880,180,2.0,5120x2880,23.97,23.97,120.19,120.19,0,1.504,0.00
+remoteURL,internal,fullscreen,4112x2658,120,2.0,4112x2580,24.00,24.00,119.66,119.66,0,1.340,0.02
+remoteURL,external,fullscreen,5120x2880,180,2.0,5120x2880,23.98,23.98,119.91,119.91,0,1.464,0.01

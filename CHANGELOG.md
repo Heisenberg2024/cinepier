@@ -1,0 +1,60 @@
+# Changelog
+
+## Unreleased
+
+### Network playback
+
+- Added a common media source model for local files, mounted files, direct URLs,
+  live streams and public website pages. Network URLs retain encoded paths,
+  repeated query keys and signatures for playback.
+- Added **File → Open URL…** with ⇧⌘O and ⌘L, paste, validation, recent items
+  and private playback. New network history entries require an explicit opt-in.
+  Local and eligible network movies can resume from saved positions.
+- Added source-scoped request headers, TLS verification, four bounded packet
+  cache profiles, download and buffer statistics, cancel, retry and recovery
+  from interrupted transfers. Explicit live streams have no fixed timeline.
+  Use the system `/etc/ssl/cert.pem` file for HTTPS verification with
+  the bundled OpenSSL build.
+- Added optional user-initiated yt-dlp resolution with executable selection,
+  version checks, real quality choices, video/audio pairing and temporary-link
+  refresh. The resolver uses bounded pipes and a separate process group.
+- Routed network playback through the existing Metal renderer. Local-only
+  video export and AI transcription are disabled for remote media.
+
+### Playback fixes
+
+- Filter late mpv events by playlist entry and load generation. Publish the
+  initial track list before the first frame. Serialize pending exact seeks
+  and reset renderer, optical-flow and subtitle history on source changes.
+- Restore paused images after a quality change even if libmpv has already
+  cleared its update flag when playback restarts.
+- Verify moving-edge positions in MetalFX and Warp. Preserve MetalFX
+  history for consecutive pairs and use motion warping during warm-up.
+  Reduce only the inputs to realtime Vision flow and convert displacement
+  back to source-pixel units. Keep export flow at full resolution.
+- Publish motion results and mark the estimator available in one lock
+  operation. Release video-specific textures on close and replacement.
+- Bind the existing playback IOSurfaces directly to avoid a crash while
+  Core Video evicted texture cache entries. Keep at most four bindings
+  per producer. Match frame serials before reusing interpolation history.
+- Reuse enhanced images for repeated draws of the same interpolation
+  phase. Bound Vision inputs for high-rate video without scaling down
+  the displayed source frames.
+- Use nominal source frame timing where available for interpolation audio
+  compensation. Prefer Vision revision 1 on the realtime path when supported.
+- Bound software frame dimensions and discard superseded drag-and-drop,
+  resolution, connection and file metadata work.
+
+### Development and packaging
+
+- Added a loopback suite for HTTP, HTTPS, HLS, RTSP, RTMP, signed
+  URLs, untrusted and wrong-host TLS, split audio, interrupted transfers,
+  frame readback after seeks and actual Metal processing. Optional runs
+  cover endurance, format combinations and on-screen presentation on
+  multiple displays. See the [test results](Validation/Phase1/README.md).
+- Package the arm64 dependency graph including relative dylib references.
+  Check signatures, linked libraries and helper execution. Record installed
+  source checksums or Git revisions and per-image minimum macOS versions.
+- The tested Homebrew FFmpeg 9.1 build rejects DASH. The UI reports the
+  failure. The Swift deployment target remains macOS 26, while this particular
+  dependency set declares minimum versions up to 27.2.

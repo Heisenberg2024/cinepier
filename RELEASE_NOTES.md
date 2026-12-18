@@ -1,7 +1,7 @@
 ## Unreleased correctness follow-up
 
-The HDR passthrough/BT.2390 claim below is superseded: mpv's software-render
-API does not establish those pixel transformations. Playback stays on an SDR
+The historical HDR passthrough and BT.2390 claims below are unverified.
+mpv's software rendering API does not establish those pixel transformations. Playback stays on an SDR
 layer and reports HDR colour mapping as unverified. A 16-bit buffer alone does
 not provide verified HDR rendering. See README for current limitations.
 
@@ -10,8 +10,9 @@ metadata and trims leading audio, FFmpeg readers drain to EOF, and text
 subtitles are composited outside enhancement. Translation receives prior
 source context and mpv client calls are serialized with handle retirement.
 
-The historical test count below applies to that release; current verification
-is recorded in the review report and test log.
+The remaining notes refer to version 1.3. See the [changelog](CHANGELOG.md)
+and the [network playback test results](Validation/Phase1/README.md)
+for this development branch.
 
 # SuperRes Video Player 1.3
 
@@ -84,14 +85,8 @@ reducing unnecessary SwiftUI work during playback.
 
 1. Download and unzip `SuperResVideoPlayer.zip`.
 2. Drag **SuperResVideoPlayer.app** to Applications, replacing an older copy.
-3. On first launch, right-click the app and choose **Open**, then confirm.
-
-The app is ad-hoc signed rather than Apple-notarized. If macOS reports that it
-is damaged, run:
-
-```sh
-xattr -dc /Applications/SuperResVideoPlayer.app
-```
+3. Follow macOS security prompts. This historical build has a local ad-hoc
+   signature and no notarization. See the README for current packaging limits.
 
 ## Known limitations
 
