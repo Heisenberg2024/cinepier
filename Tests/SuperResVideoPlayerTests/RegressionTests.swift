@@ -31,6 +31,12 @@ final class RegressionTests: XCTestCase {
         XCTAssertGreaterThan(frames.count, 10)
         XCTAssertTrue(sawTextTrack)
         XCTAssertTrue(sawText)
+        for (previous, frame) in zip(frames, frames.dropFirst()) {
+            XCTAssertGreaterThanOrEqual(frame.inputSerial, previous.inputSerial)
+            if frame.serial == previous.serial + 1 {
+                XCTAssertEqual(frame.inputSerial, previous.inputSerial + (frame.redraw ? 0 : 1))
+            }
+        }
         for frame in frames {
             XCTAssertTrue(frame.timeSeconds.isFinite)
             XCTAssertLessThan(abs(frame.timeSeconds - frame.arrivalHostTime), 0.5)

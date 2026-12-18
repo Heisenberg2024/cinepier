@@ -69,7 +69,7 @@ final class VideoExporter: @unchecked Sendable {
             var result = self
             let target = source.width >= source.height ? PixelSize(3840, 2160) : PixelSize(2160, 3840)
             let request = PictureRequest(image: enhancementEngine, scale: .auto, strength: enhancementStrength)
-            let plan = PicturePlan.resolve(request, source: source, canvas: target)
+            let plan = PicturePlan.resolve(request, source: source, canvas: target, allowOverscan: false)
             if imageEnhancementEnabled, enhancementEngine == .auto {
                 result.imageEnhancementEnabled = plan.engine != .off
                 result.enhancementEngine = plan.engine == .neural ? .neural : .classic

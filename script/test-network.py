@@ -23,7 +23,7 @@ PROFILES = [(720, 24), (1080, 24), (1080, 30), (1080, 60), (1440, 30), (1440, 60
             (2160, 24), (2160, 30), (2160, 60)]
 
 
-def fixtures(directory, soak=0, matrix=False):
+def fixtures(directory, soak=0, matrix=False, auto_height=None):
     def ffmpeg(*args):
         subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", *args],
                        check=True, cwd=directory)
@@ -56,6 +56,16 @@ def fixtures(directory, soak=0, matrix=False):
            "-deadline", "realtime", "-cpu-used", "8", "-c:a", "libopus", "-sn", "clip.webm")
 
     if not matrix and not soak:
+        # Transfer-tag fixtures only. These prove bypass, not HDR calibration.
+        for name, transfer in [("pq", "smpte2084"), ("hlg", "arib-std-b67")]:
+            ffmpeg("-i", "clip.mp4", "-t", "3", "-c:v", "libx264", "-preset", "ultrafast",
+                   "-vf", f"setparams=color_trc={transfer}:color_primaries=bt2020:colorspace=bt2020nc",
+                   "-c:a", "copy", "-sn", "-movflags", "+faststart", name + ".mp4")
+            actual = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                                              "-show_entries", "stream=color_transfer", "-of", "csv=p=0",
+                                              name + ".mp4"], text=True, cwd=directory).strip()
+            if actual != transfer:
+                raise RuntimeError(f"Expected {transfer} transfer metadata, got {actual}")
         ffmpeg("-i", "clip.mp4", "-vf", "scale=854:480", "-c:v", "libx264",
                "-preset", "ultrafast", "-c:a", "copy", "-sn", "-movflags", "+faststart", "low.mp4")
         ffmpeg("-i", "clip.mp4", "-vf",
@@ -71,8 +81,15 @@ def fixtures(directory, soak=0, matrix=False):
     if soak:
         # Loop packets, not a playback list. This exercises one continuous
         # demuxer session, including eviction, without reinitializing the GPU.
-        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24:duration=8",
-               "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-g", "48", "loop.mp4")
+        height = auto_height or 720
+        rate = 24 if height == 720 else 30
+        pattern = f"testsrc2=size={height * 16 // 9}x{height}:rate={rate}:duration=8"
+        if auto_height:
+            # Low-contrast fine texture exercises the general preset, while
+            # the flat, high-contrast matrix clips exercise edge protection.
+            pattern += ",drawgrid=width=13:height=17:thickness=3:color=gray@0.2"
+        ffmpeg("-f", "lavfi", "-i", pattern, "-c:v", "libx264", "-preset", "veryfast",
+               "-crf", "23", "-g", str(rate * 2), "loop.mp4")
         ffmpeg("-stream_loop", str(soak // 8 + 3), "-i", "loop.mp4", "-f", "lavfi", "-i",
                "anullsrc=r=48000:cl=stereo", "-t", str(soak + 10), "-c:v", "copy", "-c:a", "aac",
                "-movflags", "+faststart", "continuous.mp4")
@@ -258,13 +275,22 @@ def main():
     args = sys.argv[1:]
     soak = 0
     matrix = None
+    auto_height = None
+    if args[:1] in (["--auto-displays"], ["--auto-fullscreen"]):
+        if len(args) > 2 or (len(args) == 2 and args[1] not in ("720", "1080", "1440", "2160")):
+            raise SystemExit("Use --auto-displays or --auto-fullscreen [720|1080|1440|2160]")
+        auto_height = int(args[1]) if len(args) == 2 else 1080
+        args = [args[0].replace("--auto-", "--")]
+    elif args[:1] == ["--auto-soak"]:
+        auto_height = 1080
+        args[0] = "--soak"
     fullscreen = args == ["--fullscreen"]
     displays = args == ["--displays"] or fullscreen
     if displays:
         args = ["--filter", "NetworkPlaybackTests.testWindowAcrossDisplays"]
     elif args[:1] == ["--matrix"]:
-        if args not in (["--matrix"], ["--matrix", "full"], ["--matrix", "motion"]):
-            raise SystemExit("Usage: python3 script/test-network.py --matrix [full|motion]")
+        if args not in (["--matrix"], ["--matrix", "full"], ["--matrix", "motion"], ["--matrix", "auto"]):
+            raise SystemExit("Usage: python3 script/test-network.py --matrix [full|motion|auto]")
         matrix = args[1] if len(args) > 1 else "smoke"
         args = ["--filter", "NetworkPlaybackTests.testPlaybackMatrix"]
     elif args[:1] == ["--soak"]:
@@ -274,7 +300,7 @@ def main():
         args = ["--filter", "NetworkPlaybackTests.testContinuousNetworkPlayback"]
     with tempfile.TemporaryDirectory(prefix="srv-test-") as temp:
         directory = Path(temp)
-        fixtures(directory, 60 if displays else soak, matrix)
+        fixtures(directory, 60 if displays else soak, matrix, auto_height)
         # Keep the temporary key outside the directory served over HTTP.
         with tempfile.TemporaryDirectory() as tls_dir, \
                 ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, \
@@ -313,6 +339,8 @@ def main():
                        SRV_TEST_PLAYBACK_FILE=str(directory / "clip.mp4"))
             archive_pc = "/opt/homebrew/opt/libarchive/lib/pkgconfig"
             env["PKG_CONFIG_PATH"] = os.pathsep.join(filter(None, [archive_pc, env.get("PKG_CONFIG_PATH")]))
+            if auto_height:
+                env["SRV_AUTO_HEIGHT"] = str(auto_height)
             if displays:
                 env["SRV_WINDOW_TEST"] = "fullscreen" if fullscreen else "window"
             if soak:

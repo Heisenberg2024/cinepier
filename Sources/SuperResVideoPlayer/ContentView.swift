@@ -486,8 +486,8 @@ struct SettingsMenuContent: View {
         }
 
         // --- Enhancement pipeline ----------------------------------------
-        ImageModePicker(model: viewModel)
-        ScaleModePicker(model: viewModel)
+        PictureOptions.image(viewModel).menu
+        PictureOptions.scale(viewModel).menu
 
         Picker("AI Frame Interpolation", selection: Binding(
             get: { viewModel.frameInterpolationMultiplier },
@@ -497,7 +497,7 @@ struct SettingsMenuContent: View {
             Text("2x").tag(2)
             Text("3x").tag(3)
         }
-        ComparisonPicker(model: viewModel)
+        PictureOptions.compare(viewModel).menu
         Button("Turn Off All AI Effects") { viewModel.disableAllEffects() }
             .disabled(!viewModel.hasEffects && viewModel.compareMode == .enhanced)
 

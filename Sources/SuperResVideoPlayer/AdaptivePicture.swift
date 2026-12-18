@@ -141,8 +141,17 @@ final class AdaptivePicture {
         return plan
     }
 
-    func measure(_ commands: MTLCommandBuffer, raw: MTLTexture, now: Double, processed: Bool) {
-        guard let epoch, playing else { return }
+    func measure(_ commands: MTLCommandBuffer, raw: MTLTexture, now: Double, processed: Bool,
+                 health: CommandHealth) {
+        guard let epoch else { return }
+        guard playing else {
+            if processed {
+                commands.addCompletedHandler { command in
+                    if command.status != .completed { health.markFailed() }
+                }
+            }
+            return
+        }
         var counters: MTLBuffer?
         if epoch.image == .auto, !epoch.hdr, now - lastProbe >= 0.9, processed, level < 2 {
             counters = probe?.encode(raw, on: commands)
@@ -152,6 +161,7 @@ final class AdaptivePicture {
         let feedback = mailbox
         commands.addCompletedHandler { command in
             let ok = command.status == .completed
+            if !ok { health.markFailed() }
             let time = (command.gpuEndTime - command.gpuStartTime) * 1000
             feedback.record(milliseconds: time, processed: processed,
                             lineArt: ok ? sample.map(DetailProbe.isLineArt) : nil, success: ok)

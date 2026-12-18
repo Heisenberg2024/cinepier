@@ -6,20 +6,10 @@ import MetalKit
 struct MetalVideoView: NSViewRepresentable {
     @ObservedObject var playerViewModel: PlayerViewModel
 
-    /// Guards the deferred colour-space apply against duplicate scheduling.
-    /// Main-thread only, so a plain static is sufficient.
-    private static var applyInFlight = false
-
     func makeCoordinator() -> Renderer {
-        // Deliberately NOT a fresh Renderer per coordinator.
-        //
-        // SwiftUI rebuilds this representable whenever the surrounding view
-        // tree changes shape — and the controls bar gains and loses rows as
-        // status lines appear. Each rebuild was constructing another
-        // Renderer, and every one of those owns Metal pipeline states,
-        // IOSurface bindings, a MetalFX scaler and a Vision optical-flow
-        // estimator. The app has exactly one video view, so one renderer for
-        // its lifetime is both correct and makes the rebuilds harmless.
+        // SwiftUI may briefly overlap an old and a new representable.
+        // Reuse the live coordinator without extending its lifetime once
+        // the last video surface is gone.
         RendererStore.shared.renderer(for: playerViewModel)
     }
 
@@ -36,6 +26,12 @@ struct MetalVideoView: NSViewRepresentable {
         view.isPaused = false
         view.clearColor = MTLClearColorMake(0, 0, 0, 1)
         return view
+    }
+
+    static func dismantleNSView(_ nsView: MTKView, coordinator: Renderer) {
+        nsView.isPaused = true
+        nsView.delegate = nil
+        (nsView as? VideoSurface)?.detach()
     }
 
     func updateNSView(_ nsView: MTKView, context: Context) {
@@ -74,8 +70,8 @@ struct MetalVideoView: NSViewRepresentable {
         // The apply below is deferred, so without this several update passes
         // queue up before the first one lands and each re-applies (and
         // re-logs) the same change.
-        guard !Self.applyInFlight else { return }
-        Self.applyInFlight = true
+        guard let view = view as? VideoSurface, !view.applyInFlight else { return }
+        view.applyInFlight = true
 
         // Deferred off the SwiftUI update pass. Reconfiguring the view from
         // inside `updateNSView` re-entrantly invalidates it, which is what
@@ -83,8 +79,9 @@ struct MetalVideoView: NSViewRepresentable {
         //
         // Note the pixel format is NOT touched — it is constant for exactly
         // that reason. Only the colour space and the EDR opt-in change.
-        DispatchQueue.main.async {
-            defer { Self.applyInFlight = false }
+        DispatchQueue.main.async { [weak view] in
+            guard let view else { return }
+            defer { view.applyInFlight = false }
             view.colorspace = hdr
                 ? CGColorSpace(name: CGColorSpace.itur_2100_PQ)
                 : CGColorSpace(name: CGColorSpace.sRGB)
@@ -122,6 +119,7 @@ struct OriginalKey {
 /// AppKit owns the screen and coordinate transforms. Publish a small value
 /// snapshot on changes instead of reading NSScreen in every draw callback.
 final class VideoSurface: MTKView {
+    fileprivate var applyInFlight = false
     weak var renderer: Renderer?
     weak var model: PlayerViewModel?
     private var previewKey = OriginalKey()
@@ -133,12 +131,19 @@ final class VideoSurface: MTKView {
         removeObservers()
         guard let window else { return }
         if model != nil {
-            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
-                self?.handlePreview(event) == true ? nil : event
+            // Menu/control tracking and window dragging may consume a key-up
+            // before a local event monitor can see it. End preview first.
+            let mask: NSEvent.EventTypeMask = [.keyDown, .keyUp, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+                guard event.type == .keyDown || event.type == .keyUp else {
+                    self?.endPreview()
+                    return event
+                }
+                return self?.handlePreview(event) == true ? nil : event
             }
             for name in [NSWindow.didResignKeyNotification, NSWindow.willBeginSheetNotification,
-                         NSApplication.didResignActiveNotification] {
-                let owner = name == NSApplication.didResignActiveNotification ? nil : window
+                         NSApplication.didResignActiveNotification, NSMenu.didBeginTrackingNotification] {
+                let owner = (name == NSWindow.didResignKeyNotification || name == NSWindow.willBeginSheetNotification) ? window : nil
                 notifications.append(NotificationCenter.default.addObserver(forName: name, object: owner, queue: .main) {
                     [weak self] _ in self?.endPreview()
                 })
@@ -197,6 +202,12 @@ final class VideoSurface: MTKView {
         }
     }
 
+    func detach() {
+        removeObservers()
+        renderer = nil
+        model = nil
+    }
+
     private func removeObservers() {
         endPreview()
         if let keyMonitor {
@@ -213,11 +224,12 @@ final class VideoSurface: MTKView {
     }
 }
 
-/// Holds the single `Renderer` for the app so SwiftUI rebuilding the video
-/// view can't multiply expensive GPU resources. See `makeCoordinator`.
-private final class RendererStore {
+/// Reuse a live coordinator during SwiftUI updates, without retaining the
+/// entire video working set after the final view has been dismantled.
+@MainActor
+final class RendererStore {
     static let shared = RendererStore()
-    private var stored: Renderer?
+    private weak var stored: Renderer?
 
     func renderer(for viewModel: PlayerViewModel) -> Renderer {
         if let stored { return stored }

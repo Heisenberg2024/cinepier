@@ -59,6 +59,24 @@ final class AutoQualityTests: XCTestCase {
         XCTAssertNil(SpatialPass(device: device, input: source, factor: 1.5, format: .invalid, hdr: false))
     }
 
+    func testFrameSerialCountsContentAndRedrawsSeparately() {
+        var clock = MPVPlayer.FrameSequence()
+        clock.publish(redraw: false)
+        let first = clock.input
+        for _ in 0..<2 { clock.publish(redraw: true) }
+        XCTAssertEqual(clock.publication, 3)
+        XCTAssertEqual(clock.input, first)
+        clock.publish(redraw: false)
+        XCTAssertEqual(clock.input, first + 1)
+        let seen = clock.input
+        // Two unseen inputs and a redraw of the third new picture. The
+        // renderer must still observe exactly two missed input frames.
+        for _ in 0..<3 { clock.publish(redraw: false) }
+        clock.publish(redraw: true)
+        XCTAssertEqual(clock.input - seen - 1, 2)
+        XCTAssertEqual(clock.publication, 8)
+    }
+
     func testFrameFeedbackIgnoresRedrawsAndLateSamples() {
         let first = RenderFeedback()
         let second = RenderFeedback()

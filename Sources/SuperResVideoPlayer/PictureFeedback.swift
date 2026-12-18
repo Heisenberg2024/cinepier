@@ -37,6 +37,26 @@ struct DetailProbe {
     }
 }
 
+/// An in-flight command can fail after a subsequent draw has already
+/// selected a cached result. A completion only marks its generation. The
+/// next draw replaces the token and discards potentially stale surfaces.
+final class CommandHealth: @unchecked Sendable {
+    private let lock = NSLock()
+    private var failed = false
+
+    func markFailed() {
+        lock.lock()
+        failed = true
+        lock.unlock()
+    }
+
+    var hasFailed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return failed
+    }
+}
+
 /// A render epoch owns one mailbox. Replacing it on seek, media change or
 /// policy reset means late completions can only update their old mailbox.
 final class RenderFeedback: @unchecked Sendable {

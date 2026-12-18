@@ -102,7 +102,8 @@ public struct PicturePlan: Equatable, Sendable {
 
     public static func resolve(_ request: PictureRequest, source: PixelSize, canvas: PixelSize,
                                fullScreen: Bool = false, fps: Double = 30, load: Int = 0,
-                               metalFX: Bool = true, hdr: Bool = false, lineArt: Bool = false) -> PicturePlan {
+                               metalFX: Bool = true, hdr: Bool = false, lineArt: Bool = false,
+                               allowOverscan: Bool = true) -> PicturePlan {
         // Until mpv software RGB has a verified transfer function, never feed
         // HDR through an SDR reconstruction or perceptual spatial scaler.
         guard source.valid, !hdr else { return .original }
@@ -111,14 +112,15 @@ public struct PicturePlan: Equatable, Sendable {
         let uhd = area >= 5_500_000 || max(source.width, source.height) >= 3800
         let large = area > 1920 * 1080
         let fx2 = metalFX && source.upscaled(by: 2) != nil
+        let low = area <= 1280 * 720
+        let autoNeural = request.image == .auto && request.strength > 0 && fx2 && !low
+            && !uhd && !lineArt && !(large && highRate)
         var result = PicturePlan.original
         if request.image != .off, request.strength > 0 {
             let lines = request.image == .auto && lineArt
             if request.image == .auto {
                 if !uhd, load < 3 {
-                    let low = area <= 1280 * 720
-                    let neural = fx2 && !low && !lines && load == 0 && !(large && highRate)
-                    result.engine = neural ? .neural : .classic
+                    result.engine = autoNeural && load == 0 ? .neural : .classic
                     result.lineArt = lines
                     let limit = lines ? 0.40 : low ? 0.62 : large ? 0.44 : 0.66
                     result.strength = min(request.strength, load >= 2 ? 0.30 : limit)
@@ -137,10 +139,12 @@ public struct PicturePlan: Equatable, Sendable {
         let fit = min(Double(canvas.width) / Double(source.width), Double(canvas.height) / Double(source.height))
         // Pick discrete texture sizes. Tolerate a small overscan to avoid
         // losing a useful tier to title bars and full-screen safe areas.
-        let tolerance = fullScreen ? 1.08 : 1.05
+        let tolerance = allowOverscan ? (fullScreen ? 1.08 : 1.05) : 1.0
         var ceiling = uhd ? (highRate ? 1.0 : 1.3) : (large && highRate ? 1.5 : 2)
         if load >= 2 { ceiling = 1 }
-        else if load == 1 { ceiling = uhd ? 1 : min(ceiling, large ? 1.3 : 1.5) }
+        // Dropping the Neural pass already removes a 2x reconstruction
+        // and downsample. Avoid also rebuilding the scaler in that window.
+        else if load == 1 && !autoNeural { ceiling = uhd ? 1 : min(ceiling, large ? 1.3 : 1.5) }
         for factor in [2.0, 1.5, 1.3] where factor <= ceiling && factor <= fit * tolerance {
             if source.upscaled(by: factor) != nil { result.scale = factor; break }
         }

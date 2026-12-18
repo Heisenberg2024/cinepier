@@ -51,6 +51,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         var decoderDrops: Int64?
         var outputDrops: Int64?
         var frameSource: MPVPlayer?
+        var sourceEpoch: UInt64 = 0
         var mediaID: UUID?
         /// True while mpv is emitting PQ rather than SDR — MetalFX needs to
         /// know, because its perceptual model assumes SDR-encoded input.
@@ -62,25 +63,32 @@ final class Renderer: NSObject, MTKViewDelegate {
         /// hot path.
         var sourcePixelFormat: MTLPixelFormat = PipelineFormat.metal
     }
+    // SwiftUI can briefly overlap old and new surfaces in a transition.
+    // Never let two delegates encode into the same owned targets in parallel.
+    private let drawGate = NSLock()
     private let settingsLock = NSLock()
     private var _settings = RenderSettings()
 
     /// Call from the main thread whenever the view model's state may have
     /// changed (SwiftUI's updateNSView is the natural hook).
     func sync(with viewModel: PlayerViewModel) {
+        let source = viewModel.mpv.renderSource
         var snapshot = RenderSettings(
             picture: viewModel.pictureRequest,
             comparison: viewModel.comparison,
             frameInterpolationMultiplier: viewModel.frameInterpolationMultiplier,
             isPlaying: viewModel.isPlaying,
             rate: viewModel.playbackRate,
-            hdrSource: viewModel.colorInfo?.isHDR == true,
+            // Do not process an unclassified first frame as SDR while
+            // waiting for mpv's video-params event.
+            hdrSource: viewModel.colorInfo?.isHDR ?? true,
             decoderDrops: viewModel.metrics.decoderDrops,
             outputDrops: viewModel.metrics.outputDrops,
             frameSource: viewModel.mpv,
+            sourceEpoch: source.epoch,
             mediaID: viewModel.playbackState == .failed ? nil : viewModel.mediaSource?.id,
             hdrOutputActive: viewModel.hdrOutputActive,
-            sourcePixelFormat: viewModel.mpv.activeMetalFormat
+            sourcePixelFormat: source.format
         )
         viewModel.mpv.setInterpolationEnabled(viewModel.frameInterpolationMultiplier > 1)
         settingsLock.lock()
@@ -106,6 +114,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var failedScale: (size: PixelSize, factor: Double, retryAt: Double)?
     private var scalerCreations = 0
     private var lastReadout: PictureReadout?
+    private(set) var commandHealth = CommandHealth()
+    private var bypassUntil = -Double.infinity
     private var adaptive: AdaptivePicture!
     private var metalFXUpscaleSupported: Bool = true
     /// Whether the live scaler was built for HDR input.
@@ -127,6 +137,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var warpOutputTexture: MTLTexture?
     private var lastWarpSize: (width: Int, height: Int) = (0, 0)
     private var metalFXInterpolationUsable = true
+    private var motionEnabled = false
 
     /// The last two *real* decoded frames, kept alive together with their
     /// CVPixelBuffers (needed by Vision), scheduled host times and arrival
@@ -312,6 +323,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
+        guard drawGate.try() else { return }
+        defer { drawGate.unlock() }
         let settings = self.settings
         guard let source = settings.frameSource else { return }
         if settings.mediaID != residentMediaID {
@@ -369,8 +382,13 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
         }
 
-        updateFrameHistory(source: source,
-                           interpolationEnabled: settings.frameInterpolationMultiplier > 1)
+        let wantsMotion = settings.frameInterpolationMultiplier > 1
+        if motionEnabled && !wantsMotion { releaseMotionResources() }
+        motionEnabled = wantsMotion
+        // A new movie may have produced its first frame before SwiftUI
+        // updates the settings. Never pair it with the old SDR/HDR policy.
+        let frame = settings.mediaID == nil ? nil : source.latestFrame(forLoad: settings.sourceEpoch)
+        updateFrameHistory(frame: frame, interpolationEnabled: wantsMotion)
 
         if view.colorPixelFormat != drawablePixelFormat {
             drawablePixelFormat = view.colorPixelFormat
@@ -385,9 +403,18 @@ final class Renderer: NSObject, MTKViewDelegate {
         PlaybackTextures.retainUntilCompleted((previousSample, currentSample), by: commandBuffer)
         commandBuffer.label = "SuperResVideoPlayer.frame"
 
+        let now = CACurrentMediaTime()
+        if commandHealth.hasFailed {
+            commandHealth = CommandHealth()
+            bypassUntil = now + 1
+            // The first interpolation command also initializes depth.
+            // Discard all its targets, preserving only the source pair.
+            discardMotionTargets()
+            enhancementProcessor?.releaseTextures()
+            spatialScaler = nil
+        }
         let generatedBefore = statMetalFX + statWarp
         guard let frameTexture = resolveDisplayTexture(
-            source: source,
             multiplier: settings.isPlaying ? max(1, settings.frameInterpolationMultiplier) : 1,
             commandBuffer: commandBuffer
         ) else {
@@ -409,11 +436,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         let serial = frameTexture === previousSample?.texture ? previousSample?.serial : nil
         let input = PixelSize(frameTexture.width, frameTexture.height)
         let canvas = PixelSize(drawable.texture.width, drawable.texture.height)
-        let now = CACurrentMediaTime()
         var plan = adaptive.resolve(settings: settings, source: input, drawable: canvas,
                                     generation: lastMediaGeneration ?? 0, inputSerial: lastInputSerial,
                                     nominalInterval: currentSample?.nominalInterval,
                                     metalFX: metalFXUpscaleSupported, now: now)
+        if now < bypassUntil { plan = .original }
         if !prepareScaler(input: input, factor: plan.scale, now: now) { plan.scale = 1 }
         let processingKey = ProcessingKey(serial: serial ?? lastFrameSerial,
                                           phase: lastResolvedKind == .real ? nil : cachedInterpolation?.t,
@@ -445,7 +472,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                 }
             }
         }
-        adaptive.measure(commandBuffer, raw: currentSample?.texture ?? frameTexture, now: now, processed: cached == nil)
+        adaptive.measure(commandBuffer, raw: currentSample?.texture ?? frameTexture, now: now,
+                         processed: cached == nil, health: commandHealth)
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) else {
             cachedInterpolation = nil
@@ -482,20 +510,29 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     // MARK: Frame history / pull from mpv
 
+    private func discardMotionTargets() {
+        cachedInterpolation = nil
+        processedFrame = nil
+        frameInterpolator = FrameInterpolator(device: device, pixelFormat: pipelinePixelFormat)
+        warpOutputTexture = nil
+        lastWarpSize = (0, 0)
+    }
+
+    private func releaseMotionResources() {
+        previousSample = nil
+        discardMotionTargets()
+        opticalFlow.reset(releaseBuffers: true)
+        motionEnabled = false
+    }
+
     // This renderer outlives individual media. Release on its drawing
     // thread. In-flight command buffers retain their own Metal resources
     // and the pixel buffers captured above. A seek keeps allocated targets.
     private func releaseMediaResources() {
-        previousSample = nil
+        releaseMotionResources()
         currentSample = nil
-        cachedInterpolation = nil
-        processedFrame = nil
         lastFrameSerial = 0
         lastMediaGeneration = nil
-        opticalFlow.reset(releaseBuffers: true)
-        frameInterpolator = FrameInterpolator(device: device, pixelFormat: pipelinePixelFormat)
-        warpOutputTexture = nil
-        lastWarpSize = (0, 0)
         spatialScaler = nil
         failedScale = nil
         scalerCreations = 0
@@ -505,11 +542,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         colorTextures.removeAll()
     }
 
-    private func updateFrameHistory(source: MPVPlayer, interpolationEnabled: Bool) {
+    private func updateFrameHistory(frame: MPVPlayer.Frame?, interpolationEnabled: Bool) {
         // mpv renders frames on its own dedicated queue; here we only pick
         // up the latest finished frame (never triggering mpv work from the
         // draw path — that caused menu-tracking deadlocks).
-        guard let frame = source.latestFrame else {
+        guard let frame else {
             // Engine has no frame (a new file was just loaded) — drop our
             // history so the previous video's frames can't linger on screen.
             guard currentSample != nil || previousSample != nil else { return }
@@ -522,12 +559,15 @@ final class Renderer: NSObject, MTKViewDelegate {
             return
         }
         if lastMediaGeneration != frame.generation {
+            // A seek retires the old completion token. Also retire any
+            // motion targets whose depth initialization used that token.
+            // The reusable spatial scaler is independent of video time.
+            if lastMediaGeneration != nil { discardMotionTargets() }
+            commandHealth = CommandHealth()
+            bypassUntil = -Double.infinity
             previousSample = nil
             currentSample = nil
-            cachedInterpolation = nil
-            processedFrame = nil
             opticalFlow.reset()
-            frameInterpolator.resetHistory()
             statReal = 0
             statMetalFX = 0
             statWarp = 0
@@ -542,8 +582,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         cachedInterpolation = nil
         lastFrameSerial = frame.serial
-        if !frame.redraw {
-            lastInputSerial = frame.serial
+        // A redraw may have replaced a video frame before this draw.
+        // Count its underlying input exactly once and never treat multiple
+        // publications of the same input as missed frames.
+        if lastInputSerial != frame.inputSerial {
+            lastInputSerial = frame.inputSerial
             statReal += 1
         }
 
@@ -566,7 +609,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             return
         }
 
-        previousSample = currentSample
+        previousSample = interpolationEnabled ? currentSample : nil
         currentSample = newSample
 
         // Vision's optical flow is expensive (CPU/ANE); only run it when
@@ -587,7 +630,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// frame, or a synthesized in-between frame, based on host time elapsed
     /// since the current sample arrived and the
     /// user's chosen interpolation multiplier.
-    private func resolveDisplayTexture(source: MPVPlayer, multiplier: Int, commandBuffer: MTLCommandBuffer) -> MTLTexture? {
+    private func resolveDisplayTexture(multiplier: Int, commandBuffer: MTLCommandBuffer) -> MTLTexture? {
         lastResolvedKind = .real
         guard let current = currentSample else { return nil }
         guard multiplier > 1, let previous = previousSample, current.itemTimeSeconds > previous.itemTimeSeconds else {
@@ -601,6 +644,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 
         if stepIndex <= 0 { return previous.texture }
         if stepIndex >= multiplier { return current.texture }
+        if CACurrentMediaTime() < bypassUntil { return previous.texture }
 
         let t = Double(stepIndex) / Double(multiplier)
 

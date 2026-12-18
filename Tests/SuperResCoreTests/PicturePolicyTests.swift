@@ -75,6 +75,23 @@ final class PicturePolicyTests: XCTestCase {
         }
     }
 
+    func testFirstReductionPreservesFullScreenSpatialDetailWhenDroppingNeural() {
+        let source = PixelSize(2560, 1440)
+        func reduced(_ request: PictureRequest, load: Int, fps: Double = 30) -> PicturePlan {
+            PicturePlan.resolve(request, source: source, canvas: fiveK, fullScreen: true, fps: fps, load: load)
+        }
+        let first = reduced(automatic, load: 1)
+        XCTAssertEqual(first.engine, .classic)
+        XCTAssertEqual(first.output(for: source), fiveK)
+        XCTAssertLessThan(reduced(automatic, load: 2).scale, first.scale)
+        XCTAssertEqual(reduced(automatic, load: 3), .original)
+        XCTAssertLessThan(reduced(automatic, load: 1, fps: 60).scale, 1.5)
+        for choice in [ImageMode.off, .neural, .classic] {
+            let request = PictureRequest(image: choice, scale: .auto, strength: 0.65)
+            XCTAssertLessThan(reduced(request, load: 1).scale, first.scale)
+        }
+    }
+
     func testRejectsExcessiveSurfacesAndUnavailableScales() {
         let manual = PictureRequest(image: .neural, scale: .x2, strength: 2)
         let tiny = PixelSize(1,1)

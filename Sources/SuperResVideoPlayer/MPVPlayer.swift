@@ -31,6 +31,18 @@ import SuperResCore
 ///  - The mpv client API itself (commands, get/set property) is thread-safe.
 final class MPVPlayer {
 
+    /// Mutated only at successful publication under stateLock. A subtitle or
+    /// paused redraw invalidates the texture but carries no new video time.
+    struct FrameSequence {
+        private(set) var publication: UInt64 = 0
+        private(set) var input: UInt64 = 0
+
+        mutating func publish(redraw: Bool) {
+            publication &+= 1
+            if !redraw { input &+= 1 }
+        }
+    }
+
     /// One decoded-and-rendered video frame. `serial` increments per frame
     /// so the renderer can cheaply detect "new frame since last draw".
     struct Frame {
@@ -40,6 +52,7 @@ final class MPVPlayer {
         let arrivalHostTime: Double
         let nominalInterval: Double?
         let serial: UInt64
+        let inputSerial: UInt64
         let redraw: Bool
         let generation: UInt64
     }
@@ -158,7 +171,7 @@ final class MPVPlayer {
 
     private let stateLock = NSLock()
     private var _latestFrame: Frame?
-    private var frameSerial: UInt64 = 0
+    private var frameSequence = FrameSequence()
     private var loadEpoch: UInt64 = 0 // callbacks, including deliveries queued on main
     private var fileReady = false
     private var initialStatePublished = false
@@ -202,10 +215,18 @@ final class MPVPlayer {
         return _usingHighBitDepth
     }
 
-    /// Metal pixel format of the buffers currently being produced. The
-    /// renderer builds its textures and pipeline state to match.
-    var activeMetalFormat: MTLPixelFormat {
-        usingHighBitDepth ? PipelineFormat.metal : PipelineFormat.Fallback.metal
+    /// Read both values under one lock when the UI publishes render settings.
+    /// Loading or retrying the same URL also invalidates the previous settings.
+    var renderSource: (epoch: UInt64, format: MTLPixelFormat) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (loadEpoch, _usingHighBitDepth ? PipelineFormat.metal : PipelineFormat.Fallback.metal)
+    }
+
+    func latestFrame(forLoad epoch: UInt64) -> Frame? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return epoch == loadEpoch ? _latestFrame : nil
     }
 
     /// All mpv software rendering happens on this queue — NEVER on the UI
@@ -640,6 +661,9 @@ final class MPVPlayer {
             let canSeek = getPropertyString("seekable") == "yes"
             let paused = getPropertyString("pause") == "yes"
             let buffering = getPropertyString("paused-for-cache") == "yes"
+            // Deliver the initial color metadata before opening the frame
+            // gate in the next main-queue callback for this same load.
+            publishColorInfo(epoch)
             deliver(epoch) { player in
                 player.onTracksChanged?(tracks)
                 player.onSubtitleTextChanged?(text)
@@ -653,7 +677,6 @@ final class MPVPlayer {
                 player.stateLock.unlock()
                 player.renderQueue.async { [weak player] in player?.renderNewFrame() }
             }
-            publishColorInfo(epoch)
 
         case MPV_EVENT_SEEK:
             stateLock.lock()
@@ -1197,13 +1220,15 @@ final class MPVPlayer {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard generation == mediaGeneration else { return }
-        frameSerial &+= 1
+        let redraw = repeated && oldFrame != nil
+        frameSequence.publish(redraw: redraw)
         _latestFrame = Frame(pixelBuffer: pixelBuffer,
                              timeSeconds: timeSeconds,
                              arrivalHostTime: arrivalHostTime,
                              nominalInterval: nominal,
-                             serial: frameSerial,
-                             redraw: repeated && oldFrame != nil,
+                             serial: frameSequence.publication,
+                             inputSerial: frameSequence.input,
+                             redraw: redraw,
                              generation: generation)
     }
 

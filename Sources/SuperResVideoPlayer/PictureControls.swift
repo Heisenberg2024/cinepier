@@ -1,42 +1,115 @@
 import SwiftUI
 import SuperResCore
 
-// Keep the menu and panel on the same bindings. In a menu only changes to
-// MenuState should invalidate the picker while the pointer is tracking it.
-struct ImageModePicker: View {
-    let model: PlayerViewModel
+/// Menu and panel consume the same snapshot. Each value that affects a
+/// segment is explicit, so a view update from another control is visible.
+@MainActor
+struct PictureOptions<Value: Hashable> {
+    struct Choice {
+        let title: String
+        let value: Value
+        let enabled: Bool
+        let help: String?
 
-    var body: some View {
-        Picker("AI Image Enhancer", selection: Binding(
-            get: { model.imageMode },
-            set: { if $0 != .max || model.maxAvailable { model.imageMode = $0 } }
-        )) {
-            Text("Off").tag(ImageMode.off)
-            Text("Auto").tag(ImageMode.auto)
-            Text("Classic").tag(ImageMode.classic)
-            Text("Neural").tag(ImageMode.neural).disabled(model.superResolutionUnsupported)
-            Text("Max (Export)").tag(ImageMode.max).disabled(!model.maxAvailable)
+        init(_ title: String, _ value: Value, enabled: Bool = true, help: String? = nil) {
+            self.title = title
+            self.value = value
+            self.enabled = enabled
+            self.help = help
         }
-        .disabled(model.colorInfo?.isHDR == true)
-        .help(model.maxHelp)
+    }
+
+    let title: String
+    let selection: Value
+    let enabled: Bool
+    let choices: [Choice]
+    let select: @MainActor @Sendable (Value) -> Void
+
+    var menu: some View {
+        Picker(title, selection: Binding(get: { selection }, set: select)) {
+            ForEach(choices, id: \.value) { choice in
+                Text(choice.title).tag(choice.value).disabled(!choice.enabled)
+            }
+        }
+        .disabled(!enabled)
     }
 }
 
-struct ScaleModePicker: View {
-    let model: PlayerViewModel
-
-    var body: some View {
-        Picker("Super Resolution", selection: Binding(
-            get: { model.resolutionMode }, set: { model.resolutionMode = $0 }
-        )) {
-            Text("Off").tag(ScaleMode.off)
-            Text("Auto").tag(ScaleMode.auto)
-            Text("1.3×").tag(ScaleMode.x13)
-            Text("1.5×").tag(ScaleMode.x15)
-            Text("2.0×").tag(ScaleMode.x2)
+extension PictureOptions where Value == ImageMode {
+    static func image(_ model: PlayerViewModel) -> Self {
+        Self(title: "AI Image Enhancer", selection: model.imageMode, enabled: model.colorInfo?.isHDR != true,
+             choices: [.init("Off", .off), .init("Auto", .auto), .init("Classic", .classic),
+                       .init("Neural", .neural, enabled: !model.superResolutionUnsupported),
+                       .init("Max (Export)", .max, enabled: model.maxAvailable, help: model.maxHelp)]) {
+            guard $0 != .max || model.maxAvailable,
+                  $0 != .neural || !model.superResolutionUnsupported else { return }
+            model.imageMode = $0
         }
-        .disabled(model.superResolutionUnsupported || model.colorInfo?.isHDR == true)
-        .help("Auto uses the visible video size, frame rate, GPU time and system pressure.")
+    }
+}
+
+extension PictureOptions where Value == ScaleMode {
+    static func scale(_ model: PlayerViewModel) -> Self {
+        Self(title: "Super Resolution", selection: model.resolutionMode,
+             enabled: !model.superResolutionUnsupported && model.colorInfo?.isHDR != true,
+             choices: [.init("Off", .off), .init("Auto", .auto), .init("1.3×", .x13),
+                       .init("1.5×", .x15), .init("2.0×", .x2)]) { model.resolutionMode = $0 }
+    }
+}
+
+extension PictureOptions where Value == ComparisonMode {
+    static func compare(_ model: PlayerViewModel) -> Self {
+        Self(title: "Compare", selection: model.compareMode, enabled: model.isLoaded,
+             choices: [.init("Enhanced", .enhanced), .init("Original", .original),
+                       .init("Left / Right", .leftRight), .init("Top / Bottom", .topBottom)]) {
+            model.compareMode = $0
+        }
+    }
+}
+
+/// SwiftUI's segmented picker can select a disabled child tag on macOS.
+/// Use per-segment AppKit state and tooltips, including for offline Max.
+struct PictureSegments<Value: Hashable>: NSViewRepresentable {
+    let options: PictureOptions<Value>
+
+    @MainActor final class Coordinator: NSObject {
+        var options: PictureOptions<Value>
+        init(_ options: PictureOptions<Value>) { self.options = options }
+
+        @objc func change(_ control: NSSegmentedControl) {
+            let index = control.selectedSegment
+            guard options.enabled, options.choices.indices.contains(index), options.choices[index].enabled else {
+                control.selectedSegment = options.choices.firstIndex { $0.value == options.selection } ?? -1
+                return
+            }
+            options.select(options.choices[index].value)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(options) }
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let control = NSSegmentedControl(labels: options.choices.map(\.title), trackingMode: .selectOne,
+                                         target: context.coordinator, action: #selector(Coordinator.change(_:)))
+        control.segmentDistribution = .fillProportionally
+        control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        control.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        control.setAccessibilityLabel(options.title)
+        return control
+    }
+
+    func updateNSView(_ control: NSSegmentedControl, context: Context) {
+        context.coordinator.options = options
+        apply(to: control)
+    }
+
+    func apply(to control: NSSegmentedControl) {
+        for (index, choice) in options.choices.enumerated() {
+            control.setEnabled(options.enabled && choice.enabled, forSegment: index)
+            control.setToolTip(choice.help, forSegment: index)
+        }
+        let index = options.choices.firstIndex { $0.value == options.selection } ?? -1
+        if index != control.selectedSegment { control.selectedSegment = index }
     }
 }
 
@@ -46,9 +119,9 @@ struct PictureControls: View {
     var body: some View {
         HStack(spacing: 12) {
             Text("Image Enhancement").frame(width: 136, alignment: .leading)
-            ImageModePicker(model: model)
-                .labelsHidden().pickerStyle(.segmented)
-                .frame(minWidth: 309, maxWidth: 400)
+            PictureSegments(options: .image(model))
+                .frame(minWidth: 308, maxWidth: 400)
+                .help(model.maxHelp)
             Spacer(minLength: 0)
             HStack(spacing: 6) {
                 Text(model.imageMode == .auto ? "Limit" : "Strength")
@@ -64,9 +137,9 @@ struct PictureControls: View {
         }
         HStack(spacing: 12) {
             Text("Super Resolution").frame(width: 136, alignment: .leading)
-            ScaleModePicker(model: model)
-                .labelsHidden().pickerStyle(.segmented)
-                .frame(minWidth: 220, maxWidth: 400)
+            PictureSegments(options: .scale(model))
+                .frame(minWidth: 308, maxWidth: 400)
+                .help("Auto uses the visible video size, frame rate, GPU time and system pressure.")
             Spacer(minLength: 0)
             Text("Motion").foregroundStyle(.secondary)
             Picker("AI Frame Interpolation", selection: $model.frameInterpolationMultiplier) {
@@ -79,9 +152,9 @@ struct PictureControls: View {
 
         HStack(spacing: 12) {
             Text("Compare").frame(width: 136, alignment: .leading)
-            ComparisonPicker(model: model)
-                .labelsHidden().pickerStyle(.segmented)
-                .frame(minWidth: 320, maxWidth: 400)
+            PictureSegments(options: .compare(model))
+                .frame(minWidth: 308, maxWidth: 400)
+                .help("Drag to compare the same frame before and after image enhancement and scaling. Motion stays in sync.")
             Spacer(minLength: 0)
             Text("Hold V").foregroundStyle(.secondary)
                 .help("Hold V to preview the original picture. Release to return to the selected comparison.")

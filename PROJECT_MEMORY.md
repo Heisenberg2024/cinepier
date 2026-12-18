@@ -28,7 +28,7 @@ Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原�
 - PlaybackStateMachine 分离暂停意图、缓冲、跳转、结束及失败。引擎按条目 ID、请求代次、画面代次过滤回调。Seek 只允许一个未完成命令，在 PLAYBACK_RESTART 后放行或执行最后一个待发目标。首帧在已交付音轨快照后开放。暂停切换分离音视频时若重启后更新标志已经清空，仅对当前代次的空帧槽补绘一次。用带请求头、签名参数及红蓝标记的 480p/720p 样本核验。文件卷属性检查在后台。
 - NetworkConfiguration 按条目设置自动、低延迟、均衡和大缓存。点播默认为 96 MiB、前读 20 秒、重试 2 次，显式直播为 24 MiB、2 秒、1 次；后向时间按字节估算，磁盘默认关。网络统计从 mpv 取值，缓存量读取 demuxer-cache-state 节点。网址、请求头都通过匿名管道送入 yt-dlp，进程组退出清理先发信号再回收 PID。
 - 2026-12-18 首轮测试发现原实现每对图像都重置 MetalFX 历史，能得到回调但输出可与后一帧相同。修正为从同一源帧连续提交才保留历史，首次 2 次和再次重置后 3 次由 Warp 输出。InterpolationPixelTests 校验移动条纹实际位移。MotionInputs 在 Vision 原串行队列复用两张 BGRA 小图，标称 ≥48 fps 长边上限 640，其他 960。按代次和时间判定复用。色彩图仍为源尺寸，MetalFX 用 MPS 扩展矢量，Warp 在采样时换算。离线导出继续使用原分辨率光流。
-- 反复切换时曾在 1440p60 触发 Core Video 回收异常。播放侧改用 `PlaybackTextures` 将已有 IOSurface 直接绑定 Metal。色彩和 Vision 各至多 4 项，非共享缓冲按需复制。命令完成前保留 CVPixelBuffer，插帧连续性同时比较纹理和帧序号。发布光流结果与清除忙碌状态在同一锁中完成。重复绘制只复用相同帧序号、相位和参数的增强结果。切换和关闭在下一次绘制释放纹理，Seek 保留可复用资源。导出仍用独立的同步 CVMetalTextureCache 路径。
+- 反复切换时曾在 1440p60 触发 Core Video 回收异常。播放侧改用 `PlaybackTextures` 将已有 IOSurface 直接绑定 Metal。色彩和 Vision 各至多 4 项，非共享缓冲按需复制。命令完成前保留 CVPixelBuffer，插帧连续性同时比较纹理和帧序号。发布光流结果与清除忙碌状态在同一锁中完成。重复绘制只复用相同帧序号、相位和参数的增强结果。切换和关闭在下一次绘制释放纹理，Seek 保留可复用的超分资源。导出仍用独立的同步 CVMetalTextureCache 路径。
 - TLS 验证常开，明确将 `/etc/ssl/cert.pem` 交给 mpv，避免随包 OpenSSL 依赖 Homebrew 的证书目录。测试 CA 仅传给回环测试实例。
 - 经授权对四个免费页面匿名获取元数据。YouTube 和 Bilibili 分离音轨、Twitch 一路音视频返回可选项。Vimeo 示例要求登录。均未尝试外站音视频播放，无凭证或临时地址落盘。
 - 长测命令为 python3 script/test-network.py --soak 1800。回环 720p24、静音 AAC、Neural 60%、1.5x、2x、离屏 60 Hz 目标。完成回调统计源帧、实际生成帧、GPU 时间，独立记录 mpv A/V、丢帧、缓存、进程物理内存及 Metal 分配。GPU 提交数不能代替屏幕呈现数。
@@ -47,6 +47,9 @@ Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原�
 
 ## 第二阶段画质
 
-- `PicturePolicy` 根据源帧、Drawable、屏幕像素、倍率和系统负载选档。`VideoSurface` 只在主线程读取屏幕与 backing，`Renderer` 通过加锁快照接收。`AdaptivePicture` 在绘制线程决策，每 0.8 秒检查真实 GPU 命令时间、输入缺帧、mpv 丢帧和热/内存压力。换源和 Seek 使用新的 `RenderFeedback`，丢弃旧代次回调。低频 GPU 采样平坦区与硬边比例，连续命中才用线稿参数。
+- `PicturePolicy` 根据源帧、Drawable、屏幕像素、倍率和系统负载选档。`VideoSurface` 只在主线程读取屏幕与 backing，`Renderer` 通过加锁快照接收。`AdaptivePicture` 在绘制线程决策，每 0.8 秒检查真实 GPU 命令时间、输入缺帧、mpv 丢帧和热/内存压力。换源和 Seek 使用新的 `RenderFeedback` 和 `CommandHealth`，丢弃旧代次回调。低频 GPU 采样平坦区与硬边比例，连续命中才用线稿参数。
 - `SpatialPass` 统一校验 MetalFX 设备、尺寸、格式和实际分配，播放按稳定倍率复用。强度在 CAS 末端混合完整重建结果，零强度旁路。新用户默认两项 Auto，保留已有手动偏好。识别到 HDR 时跳过图像增强与超分。Auto 导出按首帧尺寸选择固定档，目标不超过 4K，原始高分辨率不缩小。Max 仍仅用于有模型的本地导出。
 - 对比用 `VideoPresentation` 的同一视口与片元着色器，对比插帧之后、图像处理之前和处理之后的纹理。左右或上下分屏支持拖动；按住 V 临时查看原画，失焦释放；一键关闭同时停用插帧。对比状态不持久化、不参与缓存键和离线导出。
+- `MPVPlayer.FrameSequence` 独立统计真实输入和纹理发布，避免将重复帧和字幕重绘视为漏帧。画面只接纳与渲染设置同一加载代次的图像。暂停时也观察 GPU 处理失败，下一次绘制丢弃插帧深度与缓存并短暂回到原图。关闭插帧释放光流与中间纹理。`RendererStore` 弱持有协调器，末个画面销毁后无需再等绘制。
+- `PictureOptions` 同时为菜单和 `NSSegmentedControl` 提供可用性快照。已复现 SwiftUI 分段选择器无法对 Max 单独禁用且仅传模型引用会显示过时值。拖动、菜单跟踪、切换窗口及弹窗都会退出临时原画。
+- M3 Max 的 1440p30 纹理样片在 2× 插帧下，首级降档优先从 Neural 切到 Classic，保留当前超分。在 5K 外屏实际从 3328×1872 提升至 5120×2880；HTTP 三秒采样分别生成 29.94、29.98 帧/秒。压力继续增加可旁路自动缩放。离线 Auto 禁用窗口边缘容差，避免非标准片源放大超过 4K。

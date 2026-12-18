@@ -1,22 +1,5 @@
 import SwiftUI
 
-struct ComparisonPicker: View {
-    let model: PlayerViewModel
-
-    var body: some View {
-        Picker("Compare", selection: Binding(
-            get: { model.compareMode }, set: { model.compareMode = $0 }
-        )) {
-            Text("Enhanced").tag(ComparisonMode.enhanced)
-            Text("Original").tag(ComparisonMode.original)
-            Text("Left / Right").tag(ComparisonMode.leftRight)
-            Text("Top / Bottom").tag(ComparisonMode.topBottom)
-        }
-        .disabled(!model.isLoaded)
-        .help("Drag the divider to compare the same frame before and after image enhancement and scaling. Motion stays in sync.")
-    }
-}
-
 struct ComparisonOverlay: View {
     @ObservedObject var model: PlayerViewModel
 

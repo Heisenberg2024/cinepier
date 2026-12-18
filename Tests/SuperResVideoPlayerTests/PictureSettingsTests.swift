@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 import SuperResCore
 @testable import SuperResVideoPlayer
@@ -49,6 +50,30 @@ final class PictureSettingsTests: XCTestCase {
         XCTAssertEqual(model.resolutionMode, .off)
     }
 
+    func testSegmentsRejectUnavailableMaxAndFollowExternalChanges() async throws {
+        let model = PlayerViewModel(store: try defaults())
+        defer { model.mpv.shutdown() }
+        let image = PictureOptions.image(model)
+        let control = NSSegmentedControl(labels: image.choices.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
+        PictureSegments(options: image).apply(to: control)
+        XCTAssertEqual(control.selectedSegment, 1)
+        XCTAssertFalse(control.isEnabled(forSegment: 4))
+        XCTAssertTrue(try XCTUnwrap(control.toolTip(forSegment: 4)).contains("Max"))
+        control.selectedSegment = 4
+        PictureSegments.Coordinator(image).change(control)
+        XCTAssertEqual(control.selectedSegment, 1)
+        XCTAssertEqual(model.imageMode, .auto)
+        model.superResolutionUnsupported = true
+        PictureSegments(options: .image(model)).apply(to: control)
+        XCTAssertFalse(control.isEnabled(forSegment: 3))
+        XCTAssertFalse(PictureOptions.scale(model).enabled)
+        XCTAssertFalse(PictureOptions.compare(model).enabled)
+        model.disableAllEffects()
+        PictureSegments(options: .image(model)).apply(to: control)
+        XCTAssertEqual(control.selectedSegment, 0)
+        XCTAssertEqual(PictureOptions.scale(model).selection, .off)
+    }
+
     func testAutomaticExportFreezesAtSourceBasedSize() {
         var config = VideoExporter.Configuration(superResolutionEnabled: true, upscaleFactor: 1,
                                                  frameInterpolationMultiplier: 1, imageEnhancementEnabled: true,
@@ -60,6 +85,14 @@ final class PictureSettingsTests: XCTestCase {
         XCTAssertEqual(hd.enhancementEngine, .neural)
         XCTAssertLessThan(hd.enhancementStrength, 1)
         XCTAssertEqual(hd.upscaleFactor, 2)
+        // Window overscan tolerance must never leak into a fixed writer.
+        for size in [PixelSize(2000,1126), PixelSize(1126,2000)] {
+            let oddFormat = config.resolved(for: size)
+            XCTAssertEqual(oddFormat.upscaleFactor, 1.5)
+            let output = size.upscaled(by: oddFormat.upscaleFactor)
+            XCTAssertLessThanOrEqual(max(output?.width ?? 0, output?.height ?? 0), 3840)
+            XCTAssertNotNil(output)
+        }
         let fourK = config.resolved(for: PixelSize(3840,2160))
         XCTAssertFalse(fourK.superResolutionEnabled)
         XCTAssertFalse(fourK.imageEnhancementEnabled)

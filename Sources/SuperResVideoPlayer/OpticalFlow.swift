@@ -42,7 +42,7 @@ final class OpticalFlowEstimator {
         generation &+= 1
         _latestResult = nil
         if releaseBuffers {
-            // Drain only on close/replacement. A seek keeps the small images.
+            // Drain on disable, close or replacement. A seek keeps the small images.
             queue.async { [weak self] in
                 guard let self else { return }
                 self.inputs.clear()
