@@ -16,15 +16,9 @@ let infoPlistPath = URL(fileURLWithPath: #filePath)
 let package = Package(
     name: "SuperResVideoPlayer",
     platforms: [
-        // macOS 26 is the real floor: every framework this app depends on
-        // that isn't long-standing arrived in 26 — MTLFXFrameInterpolator
-        // (Metal 4) for frame interpolation, SpeechAnalyzer for subtitles,
-        // and FoundationModels for translation. Nothing here needs 27; that
-        // only ships a better on-device translation *model*, which is a
-        // quality difference rather than an API requirement.
-        //
-        // Still built with the Xcode 27 toolchain against the 27 SDK — the
-        // deployment target is what decides which systems can run it.
+        // The Apple frameworks used by this target are available on 26.
+        // Each linked binary has its own minimum version. Check the
+        // package's MachO-Minimums.tsv before testing a distribution.
         .macOS(.v26)
     ],
     targets: [

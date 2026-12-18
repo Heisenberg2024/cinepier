@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs the SuperResCore unit tests.
+# Runs the core and player test targets. Use script/test-network.py for loopback media.
 #
 # Uses SwiftPM's current default build system. Build products stay outside
 # the iCloud-synced repository, which avoids the extended attributes that
@@ -7,6 +7,8 @@
 # debug-symbol/dsymutil step some Macs block.
 set -euo pipefail
 cd "$(dirname "$0")"
+# Homebrew's keg-only libarchive is referenced by mpv.pc.
+export PKG_CONFIG_PATH="/opt/homebrew/opt/libarchive/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 # Build artefacts go OUTSIDE the project folder.
 #
 # This repo lives in an iCloud-synced directory (Desktop & Documents), whose

@@ -11,6 +11,8 @@
 #   bash make-app.sh          # build + launch (logs go to the terminal)
 set -euo pipefail
 cd "$(dirname "$0")"
+# Homebrew's keg-only libarchive is referenced by mpv.pc.
+export PKG_CONFIG_PATH="/opt/homebrew/opt/libarchive/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 
 # -gnone disables debug-info (and thus the post-link dsymutil step). Some
 # Macs block dsymutil from writing the .dSYM bundle ("cannot create Plist:

@@ -1,7 +1,8 @@
 # Third-party software notices
 
-SuperResVideoPlayer binary distributions include unmodified Homebrew-built
+SuperResVideoPlayer binary distributions include Homebrew-built
 copies of mpv/libmpv, FFmpeg, and their dynamically linked dependencies.
+The local packager rewrites their Mach-O install names and applies ad-hoc signatures.
 Those components remain the property of their respective authors and are
 distributed under their own licenses.
 
@@ -24,14 +25,24 @@ Project and source locations:
 - Homebrew build recipes: https://github.com/Homebrew/homebrew-core
 - SuperResVideoPlayer source: https://github.com/ken8303/SuperResVideoPlayer
 
-The exact formula versions, declared licenses, source URLs, and source checksums
-are listed in `Contents/Resources/Licenses/Homebrew-Formulae.tsv`. License and
-notice files installed by those formulae are included beside the manifest when
-available. Anyone publishing a binary release
-must also make the complete corresponding source for the exact distributed
+The installed formula versions, declared licenses, source URLs, and source
+checksums or Git revisions appear in
+`Contents/Resources/Licenses/Homebrew-Formulae.tsv`. License and notice files
+installed by those formulae are included beside the manifest when available.
+Anyone publishing a binary release must also make the complete corresponding
+source for the exact distributed
 build available as required by the applicable licenses. Upstream download
 links alone may not represent Homebrew patches or this application's source
 state, so release source archives should be published alongside the binary.
+
+## Optional website resolver
+
+[yt-dlp](https://github.com/yt-dlp/yt-dlp) is a separately installed executable.
+It and its optional JavaScript runtime are excluded from the app and ZIP.
+The app invokes the selected executable for website playback or version
+checks. Users manage installation and updates themselves. See the
+[yt-dlp licensing information](https://github.com/yt-dlp/yt-dlp#license)
+for the project and the additional components in its binary distributions.
 
 This notice is informational and is not a substitute for legal advice or for
 the terms in the included license files.
