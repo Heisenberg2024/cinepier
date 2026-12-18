@@ -110,25 +110,47 @@ final class PlayerViewModel: ObservableObject {
         didSet { if oldValue != currentSubtitleTrackID { menuState.changed() } }
     }
 
-    /// Color characteristics of the current video (HDR vs SDR, bit depth).
-    /// Surfaced so the user knows whether an HDR source is passed through to
-    /// an HDR-capable display or tone-mapped for SDR output.
+    /// Source metadata is independent of what the active layer presented.
     @Published private(set) var colorInfo: MPVPlayer.ColorInfo? {
-        didSet { if oldValue?.isHDR != colorInfo?.isHDR { menuState.changed() } }
+        didSet {
+            if oldValue?.bypassSDREffects != colorInfo?.bypassSDREffects { menuState.changed() }
+            if let oldValue, let colorInfo, oldValue.sameEncoding(as: colorInfo) { return }
+            if actualOutput != nil {
+                actualOutput = nil
+                activeSurface?.requestPresentation()
+            }
+        }
     }
-
-    /// True while the HDR signal is being passed through to the display
-    /// rather than tone-mapped. Drives the layer's colour space.
-    @Published private(set) var hdrOutputActive = false
+    @Published var hdrPreference: HDRPreference = .auto {
+        didSet {
+            guard oldValue != hdrPreference else { return }
+            preferences.set(hdrPreference.rawValue, .hdrPreference)
+        }
+    }
+    @Published private(set) var actualOutput: DisplayColor?
+    private weak var activeSurface: SurfaceColorState?
     @Published private(set) var embeddedSubtitleText = ""
 
-    /// One-line note shown in the UI for HDR sources — either confirming HDR
-    /// is reaching the display, or explaining the tone-map. nil for SDR.
+    // A new SwiftUI surface may overlap its predecessor. Only the newest
+    // attached instance may publish actual presentation status.
+    func attachDisplay(_ state: SurfaceColorState) {
+        activeSurface = state
+    }
+
+    func updateOutput(_ value: DisplayColor?, on state: SurfaceColorState) {
+        guard activeSurface === state, value != actualOutput else { return }
+        actualOutput = value
+    }
+
     var hdrNotice: String? {
-        guard let colorInfo, colorInfo.isHDR else { return nil }
-        return hdrOutputActive
-            ? "\(colorInfo.description) — HDR output"
-            : "\(colorInfo.description) — SDR software output · Picture enhancement and scaling off · HDR colour mapping unverified"
+        guard let colorInfo, colorInfo.bypassSDREffects else { return nil }
+        guard colorInfo.isHDR, VideoSignal(colorInfo) != nil else {
+            return "Unverified color signal · SDR fallback · AI off"
+        }
+        guard let actualOutput else { return "\(colorInfo.description) · Waiting for display · AI off" }
+        let output = actualOutput.extended
+            ? String(format: "EDR %.2f×", actualOutput.headroom) : "SDR tone mapping"
+        return "\(colorInfo.description) · \(output) · Experimental · AI off"
     }
 
     /// One-line description of whatever long-running background work is in
@@ -391,7 +413,7 @@ final class PlayerViewModel: ObservableObject {
     private enum Key: String {
         case imageEnhancementEnabled, enhancementEngine, enhancementStrength
         case superResolutionEnabled, upscaleFactor, scaleMode, frameInterpolationMultiplier, motionMode
-        case volume, subtitleLanguage
+        case volume, subtitleLanguage, hdrPreference
     }
 
     private struct Preferences {
@@ -418,6 +440,9 @@ final class PlayerViewModel: ObservableObject {
     /// reaches mpv on its own. The explicit `mpv.setVolume` in `init` is
     /// belt-and-braces for the case where nothing was persisted.
     private func restoreSettings() {
+        if let raw = preferences.string(.hdrPreference), let preference = HDRPreference(rawValue: raw) {
+            hdrPreference = preference
+        }
         if preferences.has(.imageEnhancementEnabled) {
             imageEnhancementEnabled = preferences.bool(.imageEnhancementEnabled)
         }
@@ -538,10 +563,6 @@ final class PlayerViewModel: ObservableObject {
             guard let self else { return }
             guard self.colorInfo != info else { return }
             self.colorInfo = info
-
-            // Software-renderer RGB has no verified PQ contract. Do not
-            // derive pixel encoding from GPU option readback or screen EDR.
-            self.hdrOutputActive = self.mpv.setHDRPassthrough(false)
         }
         mpv.onSubtitleTextChanged = { [weak self] text in
             self?.embeddedSubtitleText = text
@@ -913,12 +934,6 @@ final class PlayerViewModel: ObservableObject {
         currentAudioTrackID = 0
         currentSubtitleTrackID = 0
         colorInfo = nil
-        // Do not carry the previous file's PQ target/layer state into the new
-        // file while mpv is still discovering its colour metadata. This also
-        // handles audio-only files, which never publish video colour info.
-        _ = mpv.setHDRPassthrough(false)
-        hdrOutputActive = false
-
         // A new video invalidates any subtitles (and in-flight
         // transcription) generated for the previous one.
         subtitleGenerationTask?.cancel()

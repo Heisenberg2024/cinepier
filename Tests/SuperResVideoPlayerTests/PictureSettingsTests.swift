@@ -12,6 +12,30 @@ final class PictureSettingsTests: XCTestCase {
         return store
     }
 
+    func testHDRPolicyPersistsButPresentedSurfaceIsTransient() async throws {
+        let store = try defaults()
+        let a = SurfaceColorState()
+        let b = SurfaceColorState()
+        do {
+            let model = PlayerViewModel(store: store)
+            defer { model.mpv.shutdown() }
+            XCTAssertEqual(model.hdrPreference, .auto)
+            model.hdrPreference = .sdr
+            model.attachDisplay(a)
+            model.attachDisplay(b)
+            model.updateOutput(.sdr, on: a)
+            XCTAssertNil(model.actualOutput)
+            model.updateOutput(.sdr, on: b)
+            XCTAssertEqual(model.actualOutput, .sdr)
+            model.updateOutput(nil, on: a)
+            XCTAssertEqual(model.actualOutput, .sdr)
+        }
+        let model = PlayerViewModel(store: store)
+        defer { model.mpv.shutdown() }
+        XCTAssertEqual(model.hdrPreference, .sdr)
+        XCTAssertNil(model.actualOutput)
+    }
+
     func testAutoRoundTripAndLegacyChoices() async throws {
         let store = try defaults()
         do {

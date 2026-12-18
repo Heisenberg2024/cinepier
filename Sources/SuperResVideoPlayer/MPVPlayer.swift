@@ -63,6 +63,7 @@ final class MPVPlayer {
         // mid-stream reconfiguration by multiple display ticks.
         var color: ColorInfo?
         var surfaceDrops: UInt64 = 0
+        var boundarySkips: UInt64 = 0
         var metalFormat: MTLPixelFormat {
             CVPixelBufferGetPixelFormatType(pixelBuffer) == PipelineFormat.coreVideo
                 ? PipelineFormat.metal : PipelineFormat.Fallback.metal
@@ -87,17 +88,26 @@ final class MPVPlayer {
         var pixelFormat: String?
         var matrix: String?
         var range: String?
+        var signalPreserved = false
 
         func sameEncoding(as other: ColorInfo) -> Bool {
             gamma == other.gamma && primaries == other.primaries && bitDepth == other.bitDepth &&
-                pixelFormat == other.pixelFormat && matrix == other.matrix && range == other.range && isHDR == other.isHDR
+                pixelFormat == other.pixelFormat && matrix == other.matrix && range == other.range &&
+                signalPreserved == other.signalPreserved && isHDR == other.isHDR
         }
 
         /// The transfer function is the reliable signal; a luminance tag well
         /// above SDR reference white is a secondary one for files that are
         /// HDR but carry an unrecognized gamma name.
         var isHDR: Bool {
-            VideoMath.isHDRTransferFunction(gamma) || maxLuminance > 200
+            VideoMath.isHDRTransferFunction(gamma) || maxLuminance > 200 || matrix == "dolbyvision"
+                || matrix == "bt.2100-pq" || matrix == "bt.2100-hlg"
+        }
+
+        /// The live enhancement and motion shaders expect SDR code values.
+        var bypassSDREffects: Bool {
+            guard let gamma else { return true }
+            return isHDR || !["bt.1886", "srgb", "gamma2.2", "gamma2.4"].contains(gamma)
         }
 
         /// Short human-readable summary for the UI.
@@ -107,15 +117,13 @@ final class MPVPlayer {
             }
             let flavour: String
             switch gamma?.lowercased() {
-            case "pq", "st2084", "smpte-st2084": flavour = "HDR10 (PQ)"
+            case "pq", "st2084", "smpte-st2084": flavour = "PQ"
             case "hlg", "arib-std-b67": flavour = "HLG"
             default: flavour = "HDR"
             }
-            var text = "\(flavour) \(bitDepth)-bit"
-            if maxLuminance > 0 {
-                text += String(format: " · %.0f nits", maxLuminance)
-            }
-            return text
+            // mpv can infer 10,000 / 1,000 from PQ / HLG without mastering
+            // metadata. Do not present those defaults as measured brightness.
+            return "\(flavour) \(bitDepth)-bit"
         }
     }
 
@@ -187,6 +195,7 @@ final class MPVPlayer {
     private var startedEntry: Int64? // event thread only
     private var outputStarted = false // event thread only
     private var networkAvailable = false
+    private var preservesRGB = false // configured once before mpv_initialize
     private weak var eventThread: Thread?
     private var renderContext: OpaquePointer?
     // Valid until shutdown drains the render queue and retires the handle.
@@ -216,6 +225,9 @@ final class MPVPlayer {
     private var pendingSeek: SeekRequest?
     private var submittedSeek: SeekRequest?
     private var seeking: Bool { pendingSeek != nil || submittedSeek != nil }
+    // VO reconfiguration retires image history, but must not cancel a
+    // completed transport operation waiting for delivery to the UI.
+    private var lastSeekGeneration: UInt64 = 0
     private var mediaGeneration: UInt64 = 0
     private var shuttingDown = false
     private var _pendingTimePos: Double?
@@ -243,34 +255,61 @@ final class MPVPlayer {
     private var rejectedFormats: Set<PipelineFormat.Storage> = [] // renderQueue
     private var videoColor: ColorInfo? // stateLock, published alongside videoSize
     private var surfaceDrops: UInt64 = 0 // stateLock
+    private var boundarySkips: UInt64 = 0 // stateLock
+    private var colorBoundary = 0 // stateLock
+    // Retain at most one confirmed picture solely for pausing/resizing
+    // during the handoff. It never becomes the next generation's history.
+    private var transitionImage: Frame? // stateLock
+
+    var isChangingColor: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return transitionImage != nil
+    }
 
     var renderSource: (epoch: UInt64, format: MTLPixelFormat) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return (loadEpoch, frames.latest?.metalFormat ?? PipelineFormat.storage(for: videoColor).metal)
+        return (loadEpoch, (frames.latest ?? transitionImage)?.metalFormat ?? PipelineFormat.storage(for: videoColor).metal)
     }
 
     func isCurrent(_ frame: Frame, forLoad epoch: UInt64, playing: Bool) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
+        let held = !playing && pauseRequested && transitionImage?.serial == frame.serial
         return !shuttingDown && fileReady && !seeking && loadEpoch == epoch &&
-            mediaGeneration == frame.generation && !(playing && pauseRequested)
+            (mediaGeneration == frame.generation || held) && !(playing && pauseRequested)
     }
 
     func latestFrame(forLoad epoch: UInt64) -> Frame? {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return epoch == loadEpoch ? frames.latest : nil
+        return epoch == loadEpoch ? frames.latest ?? transitionImage : nil
     }
 
+    enum DisplaySelection {
+        case clear, hold, show(Frame)
+
+        var frame: Frame? {
+            if case .show(let frame) = self { return frame }
+            return nil
+        }
+    }
+
+    /// Select and decide whether a missing picture means "wait" or "clear"
+    /// under the same lock. A future first frame is never a reason to clear.
     func frameForDisplay(forLoad epoch: UInt64, at now: Double, after input: UInt64,
-                         rate: Double, playing: Bool, acceptEarlyPair: Bool, displayHz: Int, lead: Double = 0) -> Frame? {
+                         rate: Double, playing: Bool, acceptEarlyPair: Bool, displayHz: Int, lead: Double = 0) -> DisplaySelection {
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard epoch == loadEpoch else { return nil }
+        guard epoch == loadEpoch else { return .clear }
+        if let transitionImage {
+            timedDrawUntil = 0
+            return pauseRequested ? .show(transitionImage) : .hold
+        }
         guard playing && !pauseRequested else {
             timedDrawUntil = 0
-            return frames.paused(at: now)
+            return frames.paused(at: now).map(DisplaySelection.show) ?? .clear
         }
         // Near 1:1, blocking until the target can race the display callback
         // on every tick. Permit prefetch without requesting flow or audio
@@ -279,9 +318,11 @@ final class MPVPlayer {
         let timed = abs(interval * Double(displayHz) - 1) <= 0.0011
         maximumLead = interval > 0 ? min(0.045, interval * 1.75) : 0.045
         timedDrawUntil = timed ? now + 0.25 : 0
-        return frames.due(at: now, after: input, rate: rate,
-                          interpolating: acceptEarlyPair && receiver != nil && receiveUntil >= now,
-                          displayHz: displayHz, scheduledSource: timed, lead: lead)
+        let due = frames.due(at: now, after: input, rate: rate,
+                             interpolating: acceptEarlyPair && receiver != nil && receiveUntil >= now,
+                             displayHz: displayHz, scheduledSource: timed, lead: lead)
+        if let due { return .show(due) }
+        return frames.latest == nil ? .clear : .hold
     }
 
     /// All mpv software rendering happens on this queue — NEVER on the UI
@@ -359,8 +400,13 @@ final class MPVPlayer {
         // subs are already UTF-8; harmless there).
         mpv_set_option_string(handle, "sub-codepage", "auto")
 
-        // GPU tone-mapping options do not control the software render API.
-        // Do not infer pixel transfer characteristics from those properties.
+        // The SW backend may run zimg, which otherwise converts primaries
+        // and transfer to the guessed RGB destination and clips HDR before
+        // Metal sees it. Only neutralize those tags *after* video-params.
+        // Leave YUV matrix and levels intact for exactly one YUV→RGB step.
+        // Check video-out-params too. Never infer the signal from bit depth.
+        preservesRGB = mpv_set_option_string(handle, "vf",
+            "format=primaries=bt.709:gamma=bt.1886:convert=no") >= 0
 
         guard mpv_initialize(handle) >= 0 else {
             print("SuperResVideoPlayer: mpv_initialize failed — playback unavailable.")
@@ -380,7 +426,8 @@ final class MPVPlayer {
         // we re-read the whole list when it fires (see readTracks()).
         mpv_observe_property(handle, 0, "track-list", MPV_FORMAT_NONE)
         mpv_observe_property(handle, 0, "sub-text", MPV_FORMAT_NONE)
-        mpv_observe_property(handle, 0, "video-params", MPV_FORMAT_NONE)
+        mpv_observe_property(handle, 0, "video-params", MPV_FORMAT_NODE)
+        mpv_observe_property(handle, 0, "video-out-params", MPV_FORMAT_NODE)
 
         createRenderContext()
         startEventThread()
@@ -414,6 +461,7 @@ final class MPVPlayer {
         loadEpoch &+= 1
         mediaGeneration &+= 1
         frames.clear()
+        transitionImage = nil
         timedDrawUntil = 0
         receiver = nil
         fileReady = false
@@ -709,7 +757,7 @@ final class MPVPlayer {
                 deliver(epoch) { $0.onSubtitleTextChanged?(text) }
             case "track-list":
                 publishTracks(epoch)
-            case "video-params":
+            case "video-params", "video-out-params":
                 if outputStarted { publishVideoParameters(epoch) }
             default: break
             }
@@ -794,13 +842,13 @@ final class MPVPlayer {
 
     private func deliverPlaybackEnd(_ epoch: UInt64) {
         stateLock.lock()
-        let generation = mediaGeneration
+        let generation = lastSeekGeneration
         let busy = seeking
         stateLock.unlock()
         guard !busy else { return }
         deliver(epoch) { player in
             player.stateLock.lock()
-            let current = generation == player.mediaGeneration && !player.seeking
+            let current = generation == player.lastSeekGeneration && !player.seeking
             player.stateLock.unlock()
             if current { player.onPlaybackEnded?() }
         }
@@ -820,10 +868,13 @@ final class MPVPlayer {
         videoSize = nil
         videoColor = nil
         surfaceDrops = 0
+        boundarySkips = 0
+        colorBoundary = 0
         requestDelayLocked(0, renew: true)
         pendingSeek = nil
         submittedSeek = nil
         frames.clear()
+        transitionImage = nil
         timedDrawUntil = 0
         receiver = nil
         mediaGeneration &+= 1
@@ -952,9 +1003,12 @@ final class MPVPlayer {
         guard fileReady else { stateLock.unlock(); return }
         mediaGeneration &+= 1
         let schedule = !seeking
-        pendingSeek = SeekRequest(epoch: loadEpoch, generation: mediaGeneration, seconds: max(0, seconds))
+        colorBoundary = 0
+        lastSeekGeneration = mediaGeneration
+        pendingSeek = SeekRequest(epoch: loadEpoch, generation: lastSeekGeneration, seconds: max(0, seconds))
         _pendingTimePos = nil
         frames.clear()
+        transitionImage = nil
         timedDrawUntil = 0
         receiver = nil
         requestDelayLocked(0, renew: true)
@@ -993,7 +1047,7 @@ final class MPVPlayer {
         let redraw = !failed && getPropertyString("pause") == "yes" ? seek.generation : nil
         deliver(seek.epoch) { player in
             player.stateLock.lock()
-            let current = player.mediaGeneration == seek.generation
+            let current = player.lastSeekGeneration == seek.generation
             player.stateLock.unlock()
             guard current else { return }
             if failed { player.onSeekableChanged?(false) }
@@ -1102,21 +1156,32 @@ final class MPVPlayer {
               w > 0, h > 0 else { return }
         let size = PixelSize(Int(w), Int(h))
         let raw = videoParameters("video-params")
+        let output = videoParameters("video-out-params")
+        let preserved = preservesRGB && output["primaries"] == "bt.709" && output["gamma"] == "bt.1886"
+            && output["colormatrix"] == raw["colormatrix"] && output["colorlevels"] == raw["colorlevels"]
         let pixelFormat = raw["pixelformat"]
         let peak = raw["max-luma"].flatMap(Double.init) ?? 0
         let info = ColorInfo(gamma: raw["gamma"], primaries: raw["primaries"],
                              maxLuminance: (0...10000).contains(peak) ? peak : 0,
                              bitDepth: VideoMath.bitDepth(fromPixelFormat: pixelFormat),
-                             pixelFormat: pixelFormat, matrix: raw["colormatrix"], range: raw["colorlevels"])
+                             pixelFormat: pixelFormat, matrix: raw["colormatrix"], range: raw["colorlevels"],
+                             signalPreserved: preserved)
         stateLock.lock()
         guard loadEpoch == epoch, fileReady, size != videoSize || info != videoColor else {
             stateLock.unlock()
             return
         }
-        // A pending seek already retired the generation. Its restart must
-        // still match the seek identifier. A format change alone also breaks
-        // interpolation history, even when the dimensions are unchanged.
+        // video-params can describe an upcoming picture while the VO still
+        // holds the previous transfer. Post-filter matrix and range can
+        // confirm a change, but the neutral tags hide PQ→HLG at equal range.
+        // With no per-frame transfer in the SW API, retire ambiguous updates
+        // at a running encoding boundary. A new file or seek already flushed
+        // the VO. Pause freezes the last confirmed image and its tags.
         if let old = videoColor, !seeking, size != videoSize || !old.sameEncoding(as: info) {
+            if transitionImage == nil, let confirmed = frames.paused(at: CACurrentMediaTime()) {
+                colorBoundary = 2
+                transitionImage = confirmed
+            }
             mediaGeneration &+= 1
             frames.clear()
             timedDrawUntil = 0
@@ -1125,19 +1190,19 @@ final class MPVPlayer {
         }
         videoColor = info
         videoSize = size
+        let publish = transitionImage == nil
         stateLock.unlock()
-        deliver(epoch) { $0.onColorInfoChanged?(info) }
+        if publish { deliverColor(info, epoch: epoch) }
         renderQueue.async { [weak self] in self?.renderNewFrame() }
     }
 
-    // MARK: HDR output
-
-    /// The software render API has no verified transfer-function contract.
-    /// GPU option readback cannot establish that its RGB output is PQ.
-    /// Keep the layer SDR until an explicit colour-managed path is available.
-    @discardableResult
-    func setHDRPassthrough(_ passthrough: Bool) -> Bool {
-        return false
+    private func deliverColor(_ info: ColorInfo, epoch: UInt64) {
+        deliver(epoch) { player in
+            player.stateLock.lock()
+            let current = player.videoColor == info && player.transitionImage == nil
+            player.stateLock.unlock()
+            if current { player.onColorInfoChanged?(info) }
+        }
     }
 
     func setAudioTrack(_ id: Int64) {
@@ -1236,7 +1301,8 @@ final class MPVPlayer {
     /// callback). If mpv has a new video frame ready, software-renders it
     /// into a pooled CVPixelBuffer and publishes it via `latestFrame`,
     /// which the Metal draw loop consumes without doing any mpv work itself.
-    private func renderNewFrame(redrawAfterSeek: UInt64? = nil, notifiedAt: Double? = nil, retry: UInt64? = nil) {
+    private func renderNewFrame(redrawAfterSeek: UInt64? = nil, notifiedAt: Double? = nil,
+                                retry: UInt64? = nil, pressureAttempts: Int = 0) {
         stateLock.lock()
         let context = renderContext
         let isShuttingDown = shuttingDown || !fileReady || !initialStatePublished || seeking || (retry != nil && retry != mediaGeneration)
@@ -1245,18 +1311,21 @@ final class MPVPlayer {
         // to cur_frame before PLAYBACK_RESTART. No more callbacks will
         // arrive in that case. videoSize gates this redraw on the current
         // entry having started, and the seek guard still applies.
-        let redrawMissing = frames.latest == nil && (pauseRequested || redrawAfterSeek == generation)
+        let redrawMissing = frames.latest == nil && transitionImage == nil &&
+            (pauseRequested || redrawAfterSeek == generation)
         let now = CACurrentMediaTime()
         let canPrepare = (receiver != nil && receiveUntil >= now) || timedDrawUntil >= now
         let leadLimit = maximumLead
         let clock = renderClock
         let dimensions = videoSize
         let color = videoColor
+        let changing = transitionImage != nil
         stateLock.unlock()
         guard let context, let clock, let dimensions, !isShuttingDown else { return }
 
         let flags = mpv_render_context_update(context)
-        guard retry != nil || redrawMissing || flags & UInt64(MPV_RENDER_UPDATE_FRAME.rawValue) != 0 else { return }
+        let updated = flags & UInt64(MPV_RENDER_UPDATE_FRAME.rawValue) != 0
+        guard retry != nil || redrawMissing || updated else { return }
 
         var frameInfo = mpv_render_frame_info()
         let infoStatus = withUnsafeMutablePointer(to: &frameInfo) { pointer in
@@ -1268,6 +1337,20 @@ final class MPVPlayer {
         let targetHostTime = infoStatus >= 0
             ? MotionClock.target(frameInfo.target_time, nowUS: mpv_get_time_us(clock), host: CACurrentMediaTime())
             : nil
+        let repeated = frameInfo.flags & UInt64(MPV_RENDER_FRAME_INFO_REDRAW.rawValue | MPV_RENDER_FRAME_INFO_REPEAT.rawValue) != 0
+        if changing {
+            stateLock.lock()
+            let hold = generation != mediaGeneration || pauseRequested || repeated || colorBoundary > 0
+            if updated && generation == mediaGeneration && !pauseRequested && !repeated && colorBoundary > 0 {
+                colorBoundary -= 1
+                boundarySkips &+= 1
+            }
+            stateLock.unlock()
+            if hold {
+                if updated { skipUpdate(context) }
+                return
+            }
+        }
         let width = dimensions.width
         let height = dimensions.height
         guard VideoMath.canAllocatePlaybackFrame(width: width, height: height) else {
@@ -1275,6 +1358,7 @@ final class MPVPlayer {
             guard mediaGeneration == generation else { stateLock.unlock(); return }
             fileReady = false
             frames.clear()
+            transitionImage = nil
             receiver = nil
             let epoch = loadEpoch
             stateLock.unlock()
@@ -1291,28 +1375,34 @@ final class MPVPlayer {
             failVideoOutput(generation)
             return
         }
-        guard let pixelBuffer = pool.acquire() ?? retryAfterTrimming(pool, generation: generation) else {
-            // Never overwrite an in-flight texture. Consume the VO update
-            // without allocating a spill surface or stalling the audio clock.
-            var skip: Int32 = 1
-            withUnsafeMutablePointer(to: &skip) { value in
-                var params = [mpv_render_param(type: MPV_RENDER_PARAM_SKIP_RENDERING, data: UnsafeMutableRawPointer(value)),
-                              mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil)]
-                _ = mpv_render_context_render(context, &params)
-            }
+        let lease: CVPixelBuffer?
+        do {
+            lease = try pool.acquire() ?? retryAfterTrimming(pool, generation: generation)
+        } catch {
+            failVideoOutput(generation)
+            return
+        }
+        guard let pixelBuffer = lease else {
+            // Never overwrite an in-flight texture. Only real VO updates
+            // consume a frame. A paused retry need not advance mpv again.
+            if updated { skipUpdate(context) }
             stateLock.lock()
-            if generation == mediaGeneration { surfaceDrops &+= 1 }
+            if updated && !repeated && generation == mediaGeneration { surfaceDrops &+= 1 }
             let retryPaused = pauseRequested && generation == mediaGeneration
             stateLock.unlock()
             if retryPaused, pausedRetry != generation {
+                guard let delay = PlaybackSurfacePool.retryDelay(after: pressureAttempts) else {
+                    failVideoOutput(generation)
+                    return
+                }
                 pausedRetry = generation
-                renderQueue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
+                renderQueue.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
                     guard let self, self.pausedRetry == generation else { return }
                     self.pausedRetry = nil
                     self.stateLock.lock()
                     let paused = self.pauseRequested && generation == self.mediaGeneration
                     self.stateLock.unlock()
-                    if paused { self.renderNewFrame(retry: generation) }
+                    if paused { self.renderNewFrame(retry: generation, pressureAttempts: pressureAttempts + 1) }
                 }
             }
             return
@@ -1338,7 +1428,6 @@ final class MPVPlayer {
         // its usual blocking clock for redraws and untimed inputs.
         let renderStartedAt = CACurrentMediaTime()
         let lead = (targetHostTime ?? renderStartedAt) - renderStartedAt
-        let repeated = frameInfo.flags & UInt64(MPV_RENDER_FRAME_INFO_REDRAW.rawValue | MPV_RENDER_FRAME_INFO_REPEAT.rawValue) != 0
         var block: Int32 = canPrepare && !repeated && lead > 0 && lead <= leadLimit ? 0 : 1
         let status = formatName.withCString { format -> Int32 in
             size.withUnsafeMutableBufferPointer { sizePointer in
@@ -1376,7 +1465,8 @@ final class MPVPlayer {
 
         let arrivalHostTime = CACurrentMediaTime()
         stateLock.lock()
-        guard generation == mediaGeneration, dimensions == videoSize else { stateLock.unlock(); return }
+        guard generation == mediaGeneration, dimensions == videoSize,
+              !(transitionImage != nil && pauseRequested) else { stateLock.unlock(); return }
         let oldFrame = frames.latest
         let nominal = cadence.interval
         let timeSeconds = repeated ? (oldFrame?.timeSeconds ?? arrivalHostTime) : (targetHostTime ?? arrivalHostTime)
@@ -1406,9 +1496,16 @@ final class MPVPlayer {
                           notifiedAt: notifiedAt,
                           renderStartedAt: renderStartedAt,
                           hasTarget: !repeated && targetHostTime != nil,
-                          color: color, surfaceDrops: surfaceDrops)
+                          color: color, surfaceDrops: surfaceDrops, boundarySkips: boundarySkips)
         frames.append(frame)
+        // A seek can supersede the hold and resume in the same pending
+        // encoding. Re-confirm metadata on every generation's first frame.
+        let publish = oldFrame == nil
+        let epoch = loadEpoch
+        transitionImage = nil
+        colorBoundary = 0
         stateLock.unlock()
+        if publish, let color { deliverColor(color, epoch: epoch) }
         if !redraw, let oldFrame { consumer?.receive(previous: oldFrame, current: frame) }
     }
 
@@ -1417,14 +1514,23 @@ final class MPVPlayer {
     var latestFrame: Frame? {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return frames.latest
+        return frames.latest ?? transitionImage
     }
 
-    private func retryAfterTrimming(_ pool: PlaybackSurfacePool, generation: UInt64) -> CVPixelBuffer? {
+    private func skipUpdate(_ context: OpaquePointer) {
+        var skip: Int32 = 1
+        withUnsafeMutablePointer(to: &skip) { value in
+            var params = [mpv_render_param(type: MPV_RENDER_PARAM_SKIP_RENDERING, data: UnsafeMutableRawPointer(value)),
+                          mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil)]
+            _ = mpv_render_context_render(context, &params)
+        }
+    }
+
+    private func retryAfterTrimming(_ pool: PlaybackSurfacePool, generation: UInt64) throws -> CVPixelBuffer? {
         stateLock.lock()
         if generation == mediaGeneration { frames.trim() }
         stateLock.unlock()
-        return pool.acquire()
+        return try pool.acquire()
     }
 
     private func failVideoOutput(_ generation: UInt64) {
@@ -1433,6 +1539,7 @@ final class MPVPlayer {
         let epoch = loadEpoch
         fileReady = false
         frames.clear()
+        transitionImage = nil
         receiver = nil
         requestDelayLocked(0)
         stateLock.unlock()

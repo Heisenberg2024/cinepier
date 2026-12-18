@@ -95,8 +95,14 @@ extension NetworkPlaybackTests {
         let epoch = player.renderSource.epoch
         func take(_ time: Double, playing: Bool) -> MPVPlayer.Frame? {
             player.frameForDisplay(forLoad: epoch, at: time, after: 0, rate: 1, playing: playing,
-                                   acceptEarlyPair: false, displayHz: 60)
+                                   acceptEarlyPair: false, displayHz: 60).frame
         }
+        // A draw earlier than every retained input must hold the layer.
+        // This is also the first tick after a prefetched color change.
+        let beforeQueue = player.frameForDisplay(forLoad: epoch, at: CACurrentMediaTime() - 1,
+                                                after: 0, rate: 1, playing: true,
+                                                acceptEarlyPair: false, displayHz: 60)
+        guard case .hold = beforeQueue else { return XCTFail("Do not clear before the first due frame") }
         var future: MPVPlayer.Frame?
         for _ in 0..<800 {
             let now = CACurrentMediaTime()

@@ -28,10 +28,69 @@ vertex VertexOut videoVertexShader(uint vertexID [[vertex_id]]) {
     return out;
 }
 
+struct VideoColorParameters {
+    float3x3 matrix;
+    float4 sourceY;
+    float4 outputY;
+    float4 options; // transfer, EDR limit, linear drawable, shoulder coefficient
+};
+
+static float3 encodeSRGB(float3 x) {
+    return select(1.055f * pow(x, 1.0f / 2.4f) - 0.055f, 12.92f * x, x <= 0.0031308f);
+}
+
+static float3 presentColor(float3 encoded, constant VideoColorParameters &p) {
+    const int transfer = int(p.options.x);
+    if (transfer == 0) return encoded;
+    if (transfer == -1) {
+        // Ideal black BT.1886. Above the linear toe the exponents cancel.
+        return select(1.055f * encoded - 0.055f, 12.92f * pow(encoded, 2.4f), encoded <= 0.090474f);
+    }
+    float3 rgb;
+    if (transfer == 4) {
+        // ST 2084 absolute luminance normalized to BT.2100 diffuse white.
+        float3 v = pow(saturate(encoded), 32.0f / 2523.0f);
+        float3 ratio = max(v - 0.8359375f, 0.0f) / max(18.8515625f - 18.6875f * v, 1e-6f);
+        rgb = (10000.0f / 203.0f) * pow(ratio, 16384.0f / 2610.0f);
+    } else if (transfer == 5) {
+        // HLG inverse OETF and BT.2100 OOTF for a 1,000 nit reference
+        // display. Apply system gamma to luminance, not to each channel.
+        float3 scene = select((exp((encoded - 0.55991073f) / 0.17883277f) + 0.28466892f) / 12.0f,
+                              encoded * encoded / 3.0f, encoded <= 0.5f);
+        rgb = (1000.0f / 203.0f) * scene * pow(max(0.0f, dot(scene, p.sourceY.xyz)), 0.2f);
+    } else if (transfer == 1) {
+        rgb = select(pow((encoded + 0.055f) / 1.055f, 2.4f), encoded / 12.92f, encoded <= 0.04045f);
+    } else {
+        rgb = pow(encoded, transfer == 2 ? 2.4f : 2.2f);
+    }
+
+    rgb = p.matrix * rgb;
+    // Compress out-of-gamut negative channels toward a neutral of the same
+    // luminance. Scale highlights together to retain channel ratios.
+    float low = min(rgb.r, min(rgb.g, rgb.b));
+    if (low < 0) {
+        float y = max(0.0f, dot(rgb, p.outputY.xyz));
+        rgb = mix(float3(y), rgb, y / max(y - low, 1e-7f));
+    }
+    float high = max(rgb.r, max(rgb.g, rgb.b));
+    float limit = p.options.y;
+    float knee = limit * 0.70f;
+    if (transfer >= 4 && high > knee) {
+        float d = high - knee;
+        float compressed = knee + d / (1.0f + p.options.w * d);
+        rgb *= min(limit, compressed) / high;
+    } else if (high > limit) {
+        rgb *= limit / high;
+    }
+    rgb = clamp(rgb, 0.0f, limit);
+    return p.options.z == 1.0f ? rgb : encodeSRGB(rgb);
+}
+
 fragment float4 videoFragmentShader(VertexOut in [[stage_in]],
                                      texture2d<float> enhanced [[texture(0)]],
                                      texture2d<float> original [[texture(1)]],
-                                     constant float2 &comparison [[buffer(0)]]) {
+                                     constant float2 &comparison [[buffer(0)]],
+                                     constant VideoColorParameters &color [[buffer(1)]]) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     // ComparisonMode in VideoPresentation.swift. Use video UVs so that black
     // bars and window resizing never change the reveal fraction.
@@ -41,7 +100,7 @@ fragment float4 videoFragmentShader(VertexOut in [[stage_in]],
     // mpv bgr0 does not define alpha. Keep the video plane opaque.
     float3 rgb = showSource ? original.sample(s, in.uv, level(0)).rgb
                             : enhanced.sample(s, in.uv, level(0)).rgb;
-    return float4(rgb, 1.0);
+    return float4(presentColor(rgb, color), 1.0);
 }
 
 // MARK: - AI Image Enhancer

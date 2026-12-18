@@ -37,7 +37,7 @@ struct PictureOptions<Value: Hashable> {
 
 extension PictureOptions where Value == ImageMode {
     static func image(_ model: PlayerViewModel) -> Self {
-        Self(title: "AI Image Enhancer", selection: model.imageMode, enabled: model.colorInfo?.isHDR != true,
+        Self(title: "AI Image Enhancer", selection: model.imageMode, enabled: model.colorInfo?.bypassSDREffects != true,
              choices: [.init("Off", .off), .init("Auto", .auto), .init("Classic", .classic),
                        .init("Neural", .neural, enabled: !model.superResolutionUnsupported),
                        .init("Max (Export)", .max, enabled: model.maxAvailable, help: model.maxHelp)]) {
@@ -51,7 +51,7 @@ extension PictureOptions where Value == ImageMode {
 extension PictureOptions where Value == ScaleMode {
     static func scale(_ model: PlayerViewModel) -> Self {
         Self(title: "Super Resolution", selection: model.resolutionMode,
-             enabled: !model.superResolutionUnsupported && model.colorInfo?.isHDR != true,
+             enabled: !model.superResolutionUnsupported && model.colorInfo?.bypassSDREffects != true,
              choices: [.init("Off", .off), .init("Auto", .auto), .init("1.3×", .x13),
                        .init("1.5×", .x15), .init("2.0×", .x2)]) { model.resolutionMode = $0 }
     }
@@ -132,7 +132,7 @@ struct PictureControls: View {
                 Text(model.enhancementStrength, format: .percent.precision(.fractionLength(0)))
                     .monospacedDigit().frame(width: 39, alignment: .trailing)
             }
-            .disabled(model.imageMode == .off || model.colorInfo?.isHDR == true)
+            .disabled(model.imageMode == .off || model.colorInfo?.bypassSDREffects == true)
             .help(model.imageMode == .auto ? "Auto stays at or below this strength." : "Mix the enhanced image with the original.")
         }
         HStack(spacing: 12) {

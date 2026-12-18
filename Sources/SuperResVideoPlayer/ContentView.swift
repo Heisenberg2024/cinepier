@@ -276,11 +276,22 @@ struct ContentView: View {
             // Say whether HDR is reaching the display or being tone-mapped,
             // rather than silently changing how the source looks.
             if let notice = playerViewModel.hdrNotice {
-                Label(notice, systemImage: "sun.max")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .help("The software renderer uses SDR presentation. HDR colour mapping is not verified; highlights and colours may be inaccurate.")
+                HStack(spacing: 6) {
+                    Label(notice, systemImage: "sun.max")
+                        .foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let info = playerViewModel.colorInfo, VideoSignal(info)?.transfer.hdr == true {
+                        Picker("HDR output", selection: $playerViewModel.hdrPreference) {
+                            Text("Auto").tag(HDRPreference.auto)
+                            Text("SDR").tag(HDRPreference.sdr)
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        .controlSize(.small)
+                        .help("Auto uses available EDR headroom on compatible displays. SDR always tone maps to standard range. Image enhancement, scaling and interpolation stay off for HDR.")
+                    }
+                }
+                .font(.caption2)
             }
 
             // Audio-track / embedded-subtitle pickers appear only when the

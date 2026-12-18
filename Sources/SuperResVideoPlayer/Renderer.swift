@@ -21,7 +21,11 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     let device: MTLDevice
     private let commandQueue: MTLCommandQueue
-    private var presentation: VideoPresentation!
+    private var sdrPresentation: VideoPresentation!
+    private var edrPresentation: VideoPresentation?
+    var supportsEDR: Bool { edrPresentation != nil }
+    typealias DrawableInspector = @Sendable (MTLCommandBuffer, CAMetalDrawable, SurfaceColorState.Snapshot, UInt64) -> Void
+    private let inspectDrawable: DrawableInspector?
     private var captionPipelineState: MTLComputePipelineState?
     private var clearDepthPipelineState: MTLComputePipelineState!
     private var warpBlendPipelineState: MTLComputePipelineState!
@@ -74,7 +78,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             rate: viewModel.playbackRate,
             // Do not process an unclassified first frame as SDR while
             // waiting for mpv's video-params event.
-            hdrSource: viewModel.colorInfo?.isHDR ?? true,
+            hdrSource: viewModel.colorInfo?.bypassSDREffects ?? true,
             decoderDrops: viewModel.metrics.decoderDrops,
             outputDrops: viewModel.metrics.outputDrops,
             avSync: viewModel.metrics.avSync,
@@ -127,11 +131,6 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var bypassUntil = -Double.infinity
     private var adaptive: AdaptivePicture!
     private var metalFXUpscaleSupported: Bool = true
-    /// Drawable format the current render pipeline state was built for. A
-    /// pipeline state whose colour attachment doesn't match the drawable
-    /// fails to encode.
-    private var drawablePixelFormat: MTLPixelFormat = PipelineFormat.drawable
-
     /// Use the actual pixel buffer, never a lagging SwiftUI format snapshot.
     /// MetalFX descriptors must agree with both input and output textures.
     private var pipelinePixelFormat: MTLPixelFormat = PipelineFormat.metal
@@ -233,7 +232,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// RendererStore, which exists to prevent exactly that).
     init(device: MTLDevice, playerViewModel: PlayerViewModel,
          observePresentation: (@Sendable (MotionFeedback.Presentation) -> Void)? = nil,
-         observeFrame: (@Sendable (CompletedFrame) -> Void)? = nil) {
+         observeFrame: (@Sendable (CompletedFrame) -> Void)? = nil,
+         inspectDrawable: DrawableInspector? = nil) {
+        self.inspectDrawable = inspectDrawable
         self.observeFrame = observeFrame
         self.observePresentation = observePresentation
         let registration = Self.registerInstance()
@@ -297,7 +298,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         motion = MotionScheduler(device: device, pressure: adaptive.pressure)
         metalFXUpscaleSupported = MTLFXSpatialScalerDescriptor.supportsDevice(device)
 
-        buildRenderPipeline()
+        // Build once. Swapping displays must never compile a pipeline in
+        // the draw callback or rebuild the enhancement and motion engines.
+        guard let presenter = VideoPresentation(device: device, library: library, format: PipelineFormat.drawable) else {
+            fatalError("SuperResVideoPlayer: failed to build the video presentation pipeline.")
+        }
+        sdrPresentation = presenter
+        edrPresentation = VideoPresentation(device: device, library: library, format: .rgba16Float)
         if let fn = library.makeFunction(name: "protectCaptionKernel") {
             captionPipelineState = try? device.makeComputePipelineState(function: fn)
         }
@@ -313,17 +320,6 @@ final class Renderer: NSObject, MTKViewDelegate {
         } catch {
             fatalError("SuperResVideoPlayer: failed to build compute pipeline states: \(error)")
         }
-    }
-
-    /// Builds the render pipeline for `drawablePixelFormat`. Kept separate
-    /// from `buildPipelines()` so any future drawable-format change can rebuild
-    /// the colour attachment without recreating every compute pipeline.
-    private func buildRenderPipeline() {
-        guard let library = shaderLibrary,
-              let presenter = VideoPresentation(device: device, library: library, format: drawablePixelFormat) else {
-            fatalError("SuperResVideoPlayer: failed to build the video presentation pipeline.")
-        }
-        presentation = presenter
     }
 
     // MARK: MTKViewDelegate
@@ -343,12 +339,18 @@ final class Renderer: NSObject, MTKViewDelegate {
             releaseMediaResources()
             residentMediaID = nil
         }
-        if view.colorPixelFormat != drawablePixelFormat {
-            drawablePixelFormat = view.colorPixelFormat
-            buildRenderPipeline()
-        }
-        guard let drawable = view.currentDrawable,
+        let surface = view as? VideoSurface
+        let colorState = surface?.colorState
+        let snapshot = colorState?.snapshot
+        let display = snapshot?.color ?? .sdr
+        guard surface == nil || snapshot != nil,
+              let drawable = view.currentDrawable,
               let passDescriptor = view.currentRenderPassDescriptor,
+              let attachment = passDescriptor.colorAttachments[0].texture,
+              drawable.texture.pixelFormat == display.target.format,
+              attachment.pixelFormat == drawable.texture.pixelFormat,
+              colorState?.snapshot == snapshot,
+              let presentation = display.target == .linearP3 ? edrPresentation : sdrPresentation,
               let commandBuffer = commandQueue.makeCommandBuffer() else { return }
 
         // The layer can block during acquisition. Only now sample player
@@ -374,16 +376,26 @@ final class Renderer: NSObject, MTKViewDelegate {
             motion.timing.deferredDraws += 1
             return
         }
-        let limit = settings.display.maximumFPS > 0 ? min(settings.display.maximumFPS, MotionPlan.renderLimit)
-            : MotionPlan.renderLimit
-        let hz = settings.motionMode == .off && motion.plan.sourceFPS <= 60 ? min(60, limit) : limit
+        let hz = DisplayTiming.drawRate(screenHz: settings.display.maximumFPS, sourceFPS: motion.plan.sourceFPS,
+                                        mode: settings.motionMode, bypass: settings.hdrSource)
         let lead = settings.isPlaying && currentSample?.frame.hasTarget == true
             && motion.readout?.screenHz == settings.display.maximumFPS ? motion.displayTiming.lead : 0
-        let frame = settings.mediaID == nil ? nil : source.frameForDisplay(
+        let selection: MPVPlayer.DisplaySelection = settings.mediaID == nil ? .clear : source.frameForDisplay(
             forLoad: settings.sourceEpoch, at: tick, after: lastInputSerial,
             rate: settings.rate, playing: settings.isPlaying,
             acceptEarlyPair: cursor.canAdvanceEarly, displayHz: hz, lead: lead)
+        // Hold the last display result while libmpv drains a color
+        // transition. Never retag the previous pixels or flash a clear.
+        if case .hold = selection { return }
+        let frame = selection.frame
+        let inputColor = SurfaceColorState.Input(frame?.color, highPrecision: frame?.metalFormat == PipelineFormat.metal)
         if let frame {
+            if let snapshot, snapshot.input != inputColor {
+                // A new source or a precision fallback can reach the render
+                // queue before the main-thread metadata notification.
+                DispatchQueue.main.async { [weak surface] in surface?.requestColorUpdate() }
+                return
+            }
             if frame.metalFormat != pipelinePixelFormat {
                 // Retire any format-dependent targets before the next sample.
                 // In-flight commands retain their own textures and buffers.
@@ -394,7 +406,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
             // A color change may arrive before SwiftUI publishes the new
             // settings. Do not use an SDR plan on an unknown or HDR sample.
-            settings.hdrSource = settings.hdrSource || frame.color?.isHDR != false
+            settings.hdrSource = settings.hdrSource || frame.color?.bypassSDREffects != false
             if motion.configure(frame, settings: settings, now: tick) {
                 previousSample = nil
                 cursor = MotionCursor()
@@ -448,7 +460,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 return
             }
             encoder.endEncoding()
-            commandBuffer.present(drawable)
+            if colorState?.snapshot == snapshot { commandBuffer.present(drawable) }
             commandBuffer.commit()
             return
         }
@@ -531,13 +543,14 @@ final class Renderer: NSObject, MTKViewDelegate {
         // phase. Keep processing warm so releasing the key is immediate.
         presentation.draw(encoder: encoder, original: frameTexture, enhanced: textureToDisplay,
                           canvas: CGSize(width: canvas.width, height: canvas.height),
-                          comparison: settings.comparison)
+                          comparison: settings.comparison, signal: inputColor.signal, display: display)
         encoder.endEncoding()
 
         // A seek can also arrive during encoding. Submit already encoded
         // work so retained buffers and GPU counters retire, but never
         // present the old generation or include it in visible statistics.
-        guard let frame, source.isCurrent(frame, forLoad: settings.sourceEpoch, playing: settings.isPlaying) else {
+        guard let frame, colorState?.snapshot == snapshot,
+              source.isCurrent(frame, forLoad: settings.sourceEpoch, playing: settings.isPlaying) else {
             commandBuffer.commit()
             return
         }
@@ -569,9 +582,14 @@ final class Renderer: NSObject, MTKViewDelegate {
         // time plus our one-interval compensation. This is independent
         // of mpv's audio clock. Never substitute an arrival timestamp.
         let target = scheduledTime(for: id, settings: settings)
-        drawable.addPresentedHandler { [observePresentation] item in
+        let generation = frame.generation
+        if let snapshot { inspectDrawable?(commandBuffer, drawable, snapshot, generation) }
+        drawable.addPresentedHandler { [observePresentation, weak surface] item in
             let kind = feedback.present(id, submitted: submitted, presented: item.presentedTime, target: target)
             observePresentation?(kind)
+            if let snapshot, colorState?.record(snapshot, generation: generation, time: item.presentedTime) == true {
+                DispatchQueue.main.async { [weak surface] in surface?.didPresent(snapshot, generation: generation) }
+            }
         }
         if let futureTarget, futureTarget > submitted {
             commandBuffer.present(drawable, atTime: futureTarget)
@@ -669,6 +687,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         motion.timing.surfaceBytes += bytes
         if texture.iosurface == nil { motion.timing.uploadBytes += bytes }
         motion.timing.surfaceDrops = frame.surfaceDrops
+        motion.timing.boundarySkips = frame.boundarySkips
         cachedInterpolation = nil
         lastFrameSerial = frame.serial
         // A redraw may have replaced a video frame before this draw.
@@ -882,7 +901,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         if settings.motionMode == .off {
             smoothing = "off"
         } else if settings.hdrSource {
-            smoothing = "unavailable for HDR"
+            smoothing = "SDR only"
         } else if sample.nominalFPS == 0 {
             smoothing = "waiting for frame rate"
         } else if !sample.plan.enabled {

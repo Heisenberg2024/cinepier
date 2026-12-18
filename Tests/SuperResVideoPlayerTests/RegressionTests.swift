@@ -23,10 +23,14 @@ final class RegressionTests: XCTestCase {
         }
         player.setInterpolationEnabled(true)
         player.load(try MediaSource(file: URL(fileURLWithPath: path)))
-        var frames: [MPVPlayer.Frame] = []
+        // Keep the clock history without leasing a playback surface for
+        // every sample. Holding a full pool is covered by the pressure test.
+        var frames: [(serial: UInt64, inputSerial: UInt64, redraw: Bool, timeSeconds: Double, arrivalHostTime: Double)] = []
         for _ in 0..<160 {
             try await Task.sleep(nanoseconds: 15_000_000)
-            if let frame = player.latestFrame, frame.serial != frames.last?.serial { frames.append(frame) }
+            if let frame = player.latestFrame, frame.serial != frames.last?.serial {
+                frames.append((frame.serial, frame.inputSerial, frame.redraw, frame.timeSeconds, frame.arrivalHostTime))
+            }
         }
         XCTAssertGreaterThan(frames.count, 10)
         XCTAssertTrue(sawTextTrack)

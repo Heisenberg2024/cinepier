@@ -72,10 +72,26 @@ final class PlaybackSurfacePool {
         limits = [kCVPixelBufferPoolAllocationThresholdKey as String: capacity] as CFDictionary
     }
 
-    func acquire() -> CVPixelBuffer? {
-        var pixel: CVPixelBuffer?
-        guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, limits, &pixel) == kCVReturnSuccess
-        else { return nil }
+    struct AllocationError: Error {
+        let status: CVReturn
+    }
+
+    static func check(_ status: CVReturn, _ pixel: CVPixelBuffer?) throws -> CVPixelBuffer? {
+        if status == kCVReturnWouldExceedAllocationThreshold { return nil }
+        guard status == kCVReturnSuccess, let pixel else { throw AllocationError(status: status) }
         return pixel
+    }
+
+    func acquire() throws -> CVPixelBuffer? {
+        var pixel: CVPixelBuffer?
+        let status = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, limits, &pixel)
+        return try Self.check(status, pixel)
+    }
+
+    /// Paused VO redraws have no subsequent playback tick. Allow the GPU
+    /// and Vision to retire their leases, without polling indefinitely.
+    static func retryDelay(after attempts: Int) -> Int? {
+        guard (0..<12).contains(attempts) else { return nil }
+        return 50 << min(3, attempts)
     }
 }

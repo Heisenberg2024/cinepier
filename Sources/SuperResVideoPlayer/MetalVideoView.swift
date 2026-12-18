@@ -38,61 +38,19 @@ struct MetalVideoView: NSViewRepresentable {
         // Keep spare display ticks for fractional cadences, capped by
         // the active display mode. No 120 Hz loop for ordinary source-only playback.
         let sample = playerViewModel.currentMotion
-        let wantsMotion = playerViewModel.motionMode != .off
-        let sourceRate = (sample?.nominalFPS ?? 0) * playerViewModel.playbackRate
-        let limit = min(MotionPlan.renderLimit, sample?.screenHz ?? MotionPlan.renderLimit)
-        let rate = wantsMotion || sourceRate > 60 ? limit : min(60, limit)
+        let rate = DisplayTiming.drawRate(screenHz: sample?.screenHz ?? 0,
+                                          sourceFPS: (sample?.nominalFPS ?? 0) * playerViewModel.playbackRate,
+                                          mode: playerViewModel.motionMode,
+                                          bypass: playerViewModel.colorInfo?.bypassSDREffects ?? true)
         if nsView.preferredFramesPerSecond != rate { nsView.preferredFramesPerSecond = rate }
 
-        configureDynamicRange(on: nsView, hdr: playerViewModel.hdrOutputActive)
+        (nsView as? VideoSurface)?.requestColorUpdate()
 
         // Push a thread-safe snapshot of the view model's state to the
         // renderer. Renderer.draw(in:) runs on MTKView's render thread and
         // must not read @Published properties directly (data race with
         // main-thread writes) — this is its only supported handoff point.
         context.coordinator.sync(with: playerViewModel)
-    }
-
-    /// Tells the window server how to interpret the pixels we hand it.
-    ///
-    /// Playback presently supplies SDR. Only select PQ for a future
-    /// verified PQ signal. Changing the tag cannot convert SDR to HDR.
-    private func configureDynamicRange(on view: MTKView, hdr: Bool) {
-        // Compare by colour-space *name*, read back from this specific view.
-        //
-        // A static "already applied" latch is wrong: entering full screen
-        // builds a brand-new MTKView, and the latch then suppresses tagging
-        // it — so full screen fell back to sRGB and never recovered.
-        // Reference-comparing CGColorSpace is also wrong (always unequal).
-        let wanted: CFString = hdr ? CGColorSpace.itur_2100_PQ : CGColorSpace.sRGB
-        if let current = (view.layer as? CAMetalLayer)?.colorspace?.name,
-           CFStringCompare(current, wanted, []) == .compareEqualTo {
-            return
-        }
-        // The apply below is deferred, so without this several update passes
-        // queue up before the first one lands and each re-applies (and
-        // re-logs) the same change.
-        guard let view = view as? VideoSurface, !view.applyInFlight else { return }
-        view.applyInFlight = true
-
-        // Deferred off the SwiftUI update pass. Reconfiguring the view from
-        // inside `updateNSView` re-entrantly invalidates it, which is what
-        // was rebuilding the representable (and its coordinator) repeatedly.
-        //
-        // Note the pixel format is NOT touched — it is constant for exactly
-        // that reason. Only the colour space and the EDR opt-in change.
-        DispatchQueue.main.async { [weak view] in
-            guard let view else { return }
-            defer { view.applyInFlight = false }
-            view.colorspace = hdr
-                ? CGColorSpace(name: CGColorSpace.itur_2100_PQ)
-                : CGColorSpace(name: CGColorSpace.sRGB)
-            if let layer = view.layer as? CAMetalLayer {
-                layer.wantsExtendedDynamicRangeContent = hdr
-                let applied = layer.colorspace?.name as String? ?? "nil"
-                print("SuperResVideoPlayer: display layer → \(hdr ? "PQ + EDR" : "SDR"); layer colorspace is \(applied)")
-            }
-        }
     }
 
 }
@@ -121,7 +79,10 @@ struct OriginalKey {
 /// AppKit owns the screen and coordinate transforms. Publish a small value
 /// snapshot on changes instead of reading NSScreen in every draw callback.
 final class VideoSurface: MTKView {
-    fileprivate var applyInFlight = false
+    nonisolated let colorState = SurfaceColorState()
+    private var updatePending = false
+    private var headroomTimer: Timer?
+    private var wakeObserver: NSObjectProtocol?
     weak var renderer: Renderer?
     weak var model: PlayerViewModel?
     private var previewKey = OriginalKey()
@@ -132,6 +93,7 @@ final class VideoSurface: MTKView {
         super.viewDidMoveToWindow()
         removeObservers()
         guard let window else { return }
+        model?.attachDisplay(colorState)
         if model != nil {
             // Menu/control tracking and window dragging may consume a key-up
             // before a local event monitor can see it. End preview first.
@@ -152,6 +114,7 @@ final class VideoSurface: MTKView {
             }
         }
         let names: [Notification.Name] = [NSWindow.didChangeScreenNotification,
+                                          NSWindow.didChangeScreenProfileNotification,
                                           NSWindow.didEnterFullScreenNotification,
                                           NSWindow.didExitFullScreenNotification,
                                           NSApplication.didChangeScreenParametersNotification]
@@ -161,7 +124,79 @@ final class VideoSurface: MTKView {
                 [weak self] _ in self?.publishDisplay()
             })
         }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.publishDisplay() }
         publishDisplay()
+    }
+
+    /// Defer layer changes outside SwiftUI's update and AppKit's layout
+    /// callbacks. Re-read the current frame and screen when the work runs.
+    func requestColorUpdate() {
+        guard !updatePending else { return }
+        updatePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.updatePending = false
+            self.refreshColor()
+        }
+    }
+
+    private func refreshColor() {
+        guard let model, let renderer, let window, let layer = layer as? CAMetalLayer else { return }
+        let screen = window.screen
+        let screenID = (screen?.deviceDescription[.init("NSScreenNumber")] as? NSNumber)?.uint32Value
+        let frame = model.mpv.latestFrame
+        let info = frame?.color ?? model.colorInfo
+        let previous = colorState.snapshot
+        // A seek temporarily empties the frame queue. Keep the proven
+        // precision until the next image, avoiding a pair of layer swaps.
+        let high = frame?.metalFormat == PipelineFormat.metal ||
+            (frame == nil && previous?.input.edrEligible == true &&
+             previous?.input.signal == info.flatMap(VideoSignal.init))
+        let input = SurfaceColorState.Input(info, highPrecision: high)
+        let preference = model.hdrPreference
+        let candidate = DisplayColor.resolve(source: info, highPrecision: high && renderer.supportsEDR,
+                                             preference: preference,
+                                             potential: Double(screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1),
+                                             current: Double(screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1))
+        let next = candidate.target.colorSpace == nil ? DisplayColor.sdr : candidate
+        let extended = next.target == .linearP3
+        // On macOS current headroom can rise only *after* opting in. It
+        // changes with brightness and power even for a paused source.
+        if extended && headroomTimer == nil {
+            let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+                self?.requestColorUpdate()
+            }
+            headroomTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        } else if !extended {
+            headroomTimer?.invalidate()
+            headroomTimer = nil
+        }
+        let format = next.target.format
+        let needsLayer = layer.pixelFormat != format || colorPixelFormat != format ||
+            layer.colorspace?.name as String? != next.target.space as String ||
+            layer.wantsExtendedDynamicRangeContent != extended
+        guard needsLayer || previous?.color != next || previous?.input != input ||
+                previous?.screen != screenID || previous?.preference != preference else { return }
+        if needsLayer || previous?.screen != screenID || previous?.input != input {
+            model.updateOutput(nil, on: colorState)
+        }
+        colorState.replace(next, input: input, preference: preference, screen: screenID) {
+            guard needsLayer else { return }
+            if !extended { layer.wantsExtendedDynamicRangeContent = false }
+            if colorPixelFormat != format || layer.pixelFormat != format { colorPixelFormat = format }
+            colorspace = next.target.colorSpace
+            if extended { layer.wantsExtendedDynamicRangeContent = true }
+        }
+    }
+
+    func didPresent(_ snapshot: SurfaceColorState.Snapshot, generation: UInt64) {
+        guard let model, window != nil, colorState.isCurrent(snapshot),
+              model.mpv.latestFrame?.generation == generation,
+              model.hdrPreference == snapshot.preference else { return }
+        model.updateOutput(snapshot.color, on: colorState)
     }
 
     override func viewDidChangeBackingProperties() {
@@ -175,6 +210,7 @@ final class VideoSurface: MTKView {
     }
 
     private func publishDisplay() {
+        requestColorUpdate()
         guard let window, let screen = window.screen else { return }
         var pixels: PixelSize?
         var maximumFPS = screen.maximumFramesPerSecond
@@ -220,6 +256,13 @@ final class VideoSurface: MTKView {
     }
 
     private func removeObservers() {
+        colorState.invalidate()
+        headroomTimer?.invalidate()
+        headroomTimer = nil
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
         endPreview()
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
@@ -230,6 +273,8 @@ final class VideoSurface: MTKView {
     }
 
     deinit {
+        headroomTimer?.invalidate()
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         notifications.forEach { NotificationCenter.default.removeObserver($0) }
     }

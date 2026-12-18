@@ -25,6 +25,8 @@ enhancement pipeline for local and streaming video.
 - **AI Frame Interpolation** supports Auto, 2×, 3× and target rates of
   48, 60, 90 and 120 fps. Vision optical flow drives MetalFX midpoints
   and a motion-compensated Warp kernel. See [Motion controls](#motion-controls).
+- **Experimental HDR playback** uses available EDR headroom for eligible
+  PQ and HLG sources, with an SDR tone mapping option. See [Color output](#color-output).
 - **Audio & subtitle track selection** — multi-track files (MKVs with
   several audio languages, commentary, or embedded subtitles) get pickers
   in the controls bar, in the video's right-click menu, and in the **Video**
@@ -141,6 +143,30 @@ Offline export uses the same phase choices without live load or display
 changes. It preserves explicit 2× and 3× exports. Fractional targets space
 samples within each source interval and keep the original frame timestamps.
 No filler sample is inserted at a detected cut.
+
+### Color output
+
+For a recognized HDR source, choose **Auto** or **SDR** beside the color
+status. Auto requests extended linear Display P3 on a screen with EDR
+potential when the source is at least 10-bit, the software target is
+high precision and the signal is recognized. The player checks actual
+headroom while paused and during playback. The status reports EDR only
+after a frame with that output configuration reaches the compositor.
+SDR keeps the signal within standard range. Moving a window updates the
+output without changing the media, system brightness or display mode.
+
+libmpv converts YUV matrix and range to RGB. A metadata-only format
+filter prevents the tested software converter from clipping highlights
+before Metal. The player compares source and output properties and uses
+the original transfer function and primaries for the final shader.
+BT.709, BT.2020 and Display P3 are handled separately. The shader maps
+PQ or HLG highlights to available headroom, then encodes for the selected
+layer. Both sides of a split comparison share this transform.
+
+**Frame timing** shows source metadata and the presented layer. Playback
+bypasses the SDR enhancement, scaling and interpolation engines for HDR
+or an unknown transfer, keeping the user's settings for the next SDR
+video. Local HDR export remains unavailable.
 
 ## Open a stream
 
@@ -283,17 +309,20 @@ resolution remains optional and external to the package.
 ```
 MediaSource → optional website resolution → MPVPlayer
 libmpv (demux + decode + audio + A/V sync)
-   └─ software render API → 16-bit RGBA CVPixelBuffer (MPVPlayer.swift, dedicated queue)
+   └─ software render API → BGRA8 or RGBA16 CVPixelBuffer (MPVPlayer.swift, dedicated queue)
         └─ IOSurface → Metal texture              (PlaybackTextures.swift, MTKView draw loop)
              ├─ AI Frame Interpolation            (Vision optical flow → MetalFX / warp kernel)
              ├─ keep original for comparison     (same temporal phase)
              ├─ Image enhancement                (Classic / Neural)
              ├─ MetalFX Super Resolution          (spatial scaler)
-             └─ compare and draw                  (one viewport in Shaders.metal)
+             └─ compare, color map and draw       (one viewport in Shaders.metal)
 ```
 
 - `MPVPlayer` uses libmpv’s software render API on a dedicated queue.
-  It writes frames to CPU-visible pixel buffers. `PlaybackTextures`
+  It writes known 8-bit SDR to BGRA and requests 16-bit RGBA for higher
+  depths, wide gamut and unknown formats. The compatibility fallback
+  uses bgr0. Each aligned pixel buffer pool has a limit of five to eight
+  outstanding surfaces. `PlaybackTextures`
   binds their IOSurfaces directly as Metal textures. Color and Vision
   each keep at most four bindings. Command buffers retain the source
   pixels until GPU completion. A packed buffer without a usable IOSurface
@@ -305,6 +334,10 @@ libmpv (demux + decode + audio + A/V sync)
   The renderer keeps one source interval of delay, compensated in mpv
   while the surface draws. Pausing holds the last due input. A new file
   waits for its own playback restart before publishing video geometry.
+  Measured presentation delay can advance acquisition of a clocked pair
+  by up to 6 ms. For a 180 Hz display the view uses two drawables, while
+  a 120 Hz panel keeps three. The Neural reconstruction pass combines area
+  averaging and sharpening to avoid a full intermediate texture.
 - `Renderer` keeps the last two real frames and the motion field for that
   pair. It reuses a generated picture when a later refresh asks for the
   same source pair and phase. Image enhancement and spatial scaling then
@@ -343,12 +376,13 @@ libmpv (demux + decode + audio + A/V sync)
 - Cue grouping can split sentences. Translation quality depends on the
   on-device model. If its content filter rejects a cue, the app retains
   the source text and reports the number of skipped cues.
-- The software video render path requests 16-bit RGBA with an 8-bit
-  fallback. The display layer remains SDR. Source HDR metadata alone
-  cannot establish the transfer function of software-rendered RGB.
-  Playback bypasses image enhancement, spatial upscaling and interpolation
-  for identified HDR and while color metadata is pending. HDR highlights and colors may
-  be inaccurate. This build makes no HDR or Dolby Vision passthrough claim.
+- HDR is experimental. The tone curve uses a 203 cd/m² reference white
+  and a 1,000 cd/m² HLG reference display. macOS controls available EDR.
+  Unknown or unsupported signals fall back to SDR and may look incorrect.
+  The software API has no per-frame color tags. An in-stream encoding
+  change may briefly hold the last picture while ambiguous updates retire.
+  Composited bitmap subtitles can be affected by the tone curve. There is
+  no Dolby Vision passthrough or display calibration claim.
 
 ## File map
 
@@ -371,7 +405,9 @@ Sources/SuperResVideoPlayer/
   ContentView.swift            — UI: player, controls, subtitle overlay, status rows
   PlayerViewModel.swift        — app state; wires mpv/subtitles/translation/export
   MPVPlayer.swift              — libmpv embedding (render queue, event thread)
-  MetalVideoView.swift         — NSViewRepresentable hosting the MTKView
+  PipelineFormat.swift         — pixel formats and bounded software frame pool
+  MetalVideoView.swift         — MTKView, screen changes and EDR headroom
+  DisplayColor.swift           — source signal, output policy and layer revisions
   Renderer.swift               — frame history, interpolation routing, SR, stats, draw
   PlaybackFrames.swift         — timed source window and source cadence
   MotionScheduler.swift        — live use of SuperResCore/MotionPolicy.swift
@@ -382,7 +418,7 @@ Sources/SuperResVideoPlayer/
   AdaptivePicture.swift        — live decisions using SuperResCore/PicturePolicy.swift
   PictureFeedback.swift        — GPU completion timing, pressure and edge samples
   SpatialPass.swift            — validated MetalFX scaler and target texture
-  VideoPresentation.swift      — same-frame comparison and aspect-fit viewport
+  VideoPresentation.swift      — comparison, aspect fit and display color transforms
   PictureControls.swift        — shared menu choices and native segments
   ComparisonControls.swift     — accessible divider and comparison labels
   PlaybackTextures.swift       — bounded IOSurface bindings and GPU source lifetime
@@ -438,9 +474,11 @@ python3 script/test-network.py --matrix auto
 python3 script/test-network.py --auto-displays 1080
 python3 script/test-network.py --auto-fullscreen 1440 60
 python3 script/test-network.py --auto-soak 1800
+python3 script/test-network.py --color-displays
+python3 script/test-network.py --color-fullscreen
 ```
 
-The loopback suite uses Python 3, ffmpeg with H.264 encoding, ffprobe and OpenSSL
+The loopback suite uses Python 3, ffmpeg with libx264 and 10-bit libx265, ffprobe and OpenSSL
 with `req -addext` support. The test certificates live in a temporary
 directory outside the served files and never enter the system trust store.
 
@@ -485,6 +523,13 @@ expired requests, instead of just changes to the load level. Run the
 tests separately to avoid GPU contention.
 
 The display commands opt into visible tests on attached displays.
+`--color-displays` moves a paused window with lossless HEVC test bars,
+checks a continuous stream that changes transfer functions, and plays
+4K60 PQ over loopback. `--color-fullscreen` checks 4K60 PQ in native
+fullscreen. Both read a row of the test window's own drawable and
+require a positive presentation timestamp. The player uses framebuffer-only
+drawables in normal operation.
+
 `--displays` moves a non-activating 800 × 450 pt window between screens.
 `--fullscreen` temporarily enters and leaves native fullscreen on each
 display. Both play silent local and HTTP samples and count nonzero Metal

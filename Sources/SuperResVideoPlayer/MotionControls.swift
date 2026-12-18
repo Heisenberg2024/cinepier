@@ -17,14 +17,14 @@ extension PictureOptions where Value == MotionMode {
     static func motion(_ model: PlayerViewModel, sourceFPS: Double? = nil, displayHz: Int? = nil) -> Self {
         let source = sourceFPS ?? model.currentMotion?.nominalFPS ?? 0
         let hz = displayHz ?? model.currentMotion?.screenHz ?? 0
-        let hdr = model.colorInfo?.isHDR == true
+        let hdr = model.colorInfo?.bypassSDREffects == true
         let options = MotionMode.allCases.map { mode -> Choice in
             let plan = MotionPlan(mode: mode, nominalFPS: source, playbackRate: model.playbackRate, displayHz: hz)
             let reason: String?
             if mode == .off {
                 reason = nil
             } else if hdr {
-                reason = "Interpolation is off for the unverified HDR path."
+                reason = "Interpolation requires a recognized SDR transfer function."
             } else if source <= 0 || hz <= 0 {
                 reason = mode == .auto ? nil : "Waiting for a video frame rate and display."
             } else if plan.sourceFPS <= 2 {
@@ -92,6 +92,12 @@ struct MotionDetails: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Frame timing").font(.headline)
+            if let info = model.colorInfo {
+                row("Transfer · Primaries", "\(info.gamma ?? "N/A") · \(info.primaries ?? "N/A")")
+                row("Matrix · Range · Depth", "\(info.matrix ?? "N/A") · \(info.range ?? "N/A") · \(info.bitDepth) bit")
+                row("Presented", model.actualOutput?.description ?? "N/A")
+                Divider()
+            }
             if let data = model.currentMotion {
                 let frames = data.frames
                 let timing = data.timing
@@ -124,6 +130,9 @@ struct MotionDetails: View {
                         "\(number(Double(timing.surfaceBytes) / 1_048_576)) · \(number(Double(timing.uploadBytes) / 1_048_576))")
                     row("Intermediates (MiB) · Pool drops since load",
                         "\(number(timing.intermediateBytes.map { Double($0) / 1_048_576 })) · \(timing.surfaceDrops.map(String.init) ?? "N/A")")
+                    if let skips = timing.boundarySkips, skips > 0 {
+                        row("Skipped at color changes since load", String(skips))
+                    }
                     Text("Average time (ms)").fontWeight(.medium)
                     row("Decoder completion", "N/A")
                     row("mpv notification to RGB ready", ms(timing.notificationToFrame.mean))

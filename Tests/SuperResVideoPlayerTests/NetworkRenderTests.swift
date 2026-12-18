@@ -6,7 +6,7 @@ import SuperResCore
 @testable import SuperResVideoPlayer
 
 /// Fixed-size counters. No frame texture or command buffer escapes its completion.
-private final class GPUFrames: @unchecked Sendable {
+final class GPUFrames: @unchecked Sendable {
     struct Sample {
         var serial: UInt64 = 0
         var inputs = 0, metalFX = 0, warp = 0, completed = 0, errors = 0
@@ -544,19 +544,27 @@ extension NetworkPlaybackTests {
     }
 
     func testMotionSixtyOnSixtyKeepsUpAcrossJitterAtTheSourceBoundary() async throws {
+        try await checkAlignedSixty(video: "sixty", screen: 60)
+    }
+
+    func testHDRSixtyOnProMotionWithAutoSavedUsesTheActualDrawRate() async throws {
+        try await checkAlignedSixty(video: "pq60", screen: 120)
+    }
+
+    private func checkAlignedSixty(video: String, screen: Int) async throws {
         let base = try server()
         let model = try makeModel()
         defer { model.closeMedia(); model.mpv.shutdown() }
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let frames = GPUFrames()
         let renderer = Renderer(device: device, playerViewModel: model, observeFrame: { frames.record($0) })
-        renderer.setDisplay(DisplayGeometry(maximumFPS: 60))
+        renderer.setDisplay(DisplayGeometry(maximumFPS: screen))
         let view = makeView(device, width: 1280, height: 720)
         view.delegate = renderer
         model.imageMode = .off
         model.resolutionMode = .off
         model.motionMode = .auto
-        model.load(try MediaSource(network: base + "/sixty.mp4"), remember: false)
+        model.load(try MediaSource(network: base + "/" + video + ".mp4"), remember: false)
         try await waitFor("60 fps with a running presentation clock") {
             model.isPlaying && model.mpv.playbackTime > 0.5 && model.mpv.latestFrame?.hasTarget == true
         }
@@ -577,7 +585,9 @@ extension NetworkPlaybackTests {
         let count = last.inputs - initial.inputs
         let draws = last.completed - initial.completed
         let timing = try XCTUnwrap(model.currentMotion)
-        print("ALIGNED input=\(count) draws=\(draws) \(timing.diagnostics)")
+        XCTAssertEqual(model.colorInfo?.isHDR, video == "pq60")
+        XCTAssertEqual(timing.plan.displayHz, 60)
+        print("ALIGNED video=\(video) input=\(count) draws=\(draws) \(timing.diagnostics)")
         XCTAssertGreaterThanOrEqual(draws, 116)
         XCTAssertGreaterThanOrEqual(count, 114)
         XCTAssertEqual(last.errors, 0)
@@ -961,7 +971,7 @@ private final class WindowDraws: NSObject, MTKViewDelegate {
 }
 
 @MainActor
-private final class DisplayTransitions: NSObject, NSWindowDelegate {
+final class DisplayTransitions: NSObject, NSWindowDelegate {
     var isFullScreen = false
     func windowDidEnterFullScreen(_ notification: Notification) { isFullScreen = true }
     func windowDidExitFullScreen(_ notification: Notification) { isFullScreen = false }

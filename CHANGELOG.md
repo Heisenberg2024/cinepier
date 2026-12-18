@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Playback surfaces and experimental HDR
+
+- Reduced RGB storage for identified 8-bit SDR, capped the shared buffer
+  pool, and fused Neural area averaging into the sharpening pass. The
+  timing panel reports surface traffic, CPU fallback uploads, owned
+  intermediate textures and skipped updates at color changes.
+- Adjusted drawable buffering and timing using presentation callbacks.
+  Matching 60 fps source and draw rates keep timed prefetch when HDR
+  bypasses a saved interpolation setting.
+- Added experimental PQ and HLG tone mapping, BT.709, BT.2020 and
+  Display P3 handling, and automatic linear EDR on eligible screens.
+  The HDR selector also offers SDR output. Both comparison views use
+  the same final color transform. Export remains SDR.
+- Added lossless HEVC color bars, mixed-transfer playback, Metal pixel
+  readback and opt-in window and fullscreen tests. A color change no
+  longer invalidates a pending seek completion.
+
 ### Adaptive motion and frame timing
 
 - Added Auto and 48/60/90/120 fps motion targets alongside Off, 2× and 3×.

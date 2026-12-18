@@ -1,0 +1,87 @@
+import MetalKit
+import SuperResCore
+import XCTest
+@testable import SuperResVideoPlayer
+
+final class DisplayColorTests: XCTestCase {
+    private let pq = MPVPlayer.ColorInfo(gamma: "pq", primaries: "bt.2020", maxLuminance: 10000,
+                                         bitDepth: 10, pixelFormat: "p010", matrix: "bt.2020-ncl",
+                                         range: "limited", signalPreserved: true)
+
+    func testEDRRequiresKnownSourcePrecisionAndPotentialButUsesCurrentHeadroom() {
+        func result(_ current: Double, _ limit: Double = 16, _ preference: HDRPreference = .auto,
+                    source: MPVPlayer.ColorInfo? = nil, highPrecision: Bool = true) -> DisplayColor {
+            DisplayColor.resolve(source: source ?? pq, highPrecision: highPrecision,
+                                 preference: preference, potential: limit, current: current)
+        }
+        let starting = result(1)
+        XCTAssertEqual(starting.target, .linearP3)
+        XCTAssertEqual(starting.target.format, .rgba16Float)
+        XCTAssertEqual(starting.headroom, 1)
+        XCTAssertFalse(starting.extended)
+        XCTAssertEqual(result(2.5).headroom, 2.5)
+        XCTAssertEqual(result(10, 2.5).headroom, 2.5)
+        XCTAssertTrue(result(2.5).extended)
+        XCTAssertEqual(result(10, 1).target, .displayP3)
+        XCTAssertEqual(result(10, 16, .sdr).target, .displayP3)
+        XCTAssertEqual(result(10, 16, .sdr).headroom, 1)
+        XCTAssertEqual(result(5, highPrecision: false).headroom, 1)
+        for value in [0, 1.05, -1, .nan, .infinity] {
+            XCTAssertFalse(result(value).extended)
+            XCTAssertFalse(result(5, value).extended)
+        }
+        var fallback = pq
+        fallback.signalPreserved = false
+        XCTAssertEqual(result(8, source: fallback).target, .sRGB)
+        fallback = .init(gamma: "pq", primaries: "bt.2020", maxLuminance: 10000, bitDepth: 8,
+                         pixelFormat: "yuv420p", matrix: pq.matrix, range: "full", signalPreserved: true)
+        XCTAssertFalse(result(8, source: fallback).extended)
+        XCTAssertEqual(result(8, source: fallback).target, .displayP3)
+        let unknown = MPVPlayer.ColorInfo(gamma: nil, primaries: "bt.2020", maxLuminance: 1000,
+                                          bitDepth: 10, matrix: "bt.2020-ncl", range: "limited", signalPreserved: true)
+        XCTAssertEqual(result(8, source: unknown).target, .sRGB)
+        for matrix in ["dolbyvision", "bt.2020-cl", "bt.2100-pq", "unknown"] {
+            fallback = pq
+            fallback.matrix = matrix
+            XCTAssertFalse(result(8, source: fallback).extended)
+        }
+        fallback = pq
+        fallback.range = nil
+        XCTAssertFalse(result(8, source: fallback).extended)
+    }
+
+    func testWideSDRDoesNotRequestExtendedRange() {
+        for primaries in ["bt.2020", "display-p3", "bt.709"] {
+            let source = MPVPlayer.ColorInfo(gamma: "bt.1886", primaries: primaries, maxLuminance: 0,
+                                            bitDepth: 10, matrix: "bt.709", range: "limited", signalPreserved: true)
+            let output = DisplayColor.resolve(source: source, highPrecision: true, preference: .auto,
+                                              potential: 16, current: 4)
+            XCTAssertEqual(output.target, primaries == "bt.709" ? .sRGB : .displayP3)
+            XCTAssertEqual(output.target.format, .rgb10a2Unorm)
+            XCTAssertFalse(output.extended)
+        }
+    }
+
+    func testRetiredLayerCannotReportAnOldPresentation() throws {
+        let state = SurfaceColorState()
+        let a = DisplayColor.resolve(source: pq, highPrecision: true, preference: .auto, potential: 16, current: 3)
+        state.replace(a) {}
+        let first = try XCTUnwrap(state.snapshot)
+        XCTAssertFalse(state.record(first, generation: 1, time: 0))
+        XCTAssertTrue(state.record(first, generation: 1, time: 1))
+        XCTAssertFalse(state.record(first, generation: 1, time: 1.5))
+        state.requestPresentation()
+        XCTAssertFalse(state.record(first, generation: 1, time: 1.4))
+        XCTAssertTrue(state.record(first, generation: 1, time: 1.6))
+        state.replace(.sdr) { XCTAssertNil(state.snapshot) }
+        state.replace(a) {}
+        let next = try XCTUnwrap(state.snapshot)
+        XCTAssertFalse(state.record(first, generation: 1, time: 2))
+        XCTAssertTrue(state.record(next, generation: 2, time: 3))
+        XCTAssertFalse(state.record(next, generation: 1, time: 2.999))
+        XCTAssertTrue(state.isCurrent(next))
+        state.invalidate()
+        XCTAssertFalse(state.isCurrent(next))
+        XCTAssertNil(state.snapshot)
+    }
+}

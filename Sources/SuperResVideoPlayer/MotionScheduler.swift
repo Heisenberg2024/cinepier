@@ -107,14 +107,16 @@ final class MotionScheduler {
         if reset {
             displayTiming = DisplayTiming()
             if !changed { feedback = MotionFeedback() }
+            let drawHz = DisplayTiming.drawRate(screenHz: next.displayHz, sourceFPS: next.nominal * next.rate,
+                                                mode: next.mode, bypass: next.hdr)
             plan = MotionPlan(mode: next.hdr ? .off : next.mode, nominalFPS: next.nominal,
-                              playbackRate: next.rate, displayHz: next.displayHz, load: budget.level)
+                              playbackRate: next.rate, displayHz: drawHz, load: budget.level)
             opticalFlow.reset(releaseBuffers: !plan.enabled)
             feed = plan.enabled && next.playing
                 ? opticalFlow.makeFeed(generation: frame.generation, plan: plan, rate: next.rate, load: budget.level)
                 : nil
         }
-        if !reset, sample { displayTiming.observe(window, plan: plan) }
+        if !reset, sample { displayTiming.observe(window, plan: plan, screenHz: next.displayHz) }
         if changed || sample {
             readout = MotionReadout(sampledAt: now, mode: next.mode, nominalFPS: next.nominal, screenHz: next.displayHz,
                                     plan: plan, level: level, playing: next.playing,

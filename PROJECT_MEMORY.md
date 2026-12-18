@@ -6,13 +6,13 @@
 - 应用是 SwiftUI / AppKit，入口 `SuperResVideoPlayerApp` 共享 `PlayerViewModel`。播放时钟独立刷新，菜单订阅 MenuState。纯逻辑和测试分别在 SuperResCore 和 SuperResCoreTests，播放器集成测试在 SuperResVideoPlayerTests。
 - 基线仅处理本地路径。libmpv 用 vo=libmpv、hwdec=auto-copy，事件线程通知主队列，独立 renderQueue 将软件 RGB 写入 IOSurface 像素缓冲池。16 位 rgba64le 失败回退 bgr0；这一步需要 CPU 可见内存，非解码表面直出。基线用 CVMetalTextureCache 包装，命令完成前保留源缓冲。
 - Renderer 保留两帧和光流，按主机时钟延迟一个源帧，mpv 负责同步并补偿 audio-delay。Vision 光流异步丢弃过期结果。2x 优先 MetalFX 中点，3x 或回退使用 Warp。随后 Classic 或 Neural（MetalFX 2x、降采样、锐化），再做独立超分和等比绘制。主要开销是软件拷贝、Vision 延迟、重复处理和大尺寸中间纹理。文字字幕后置，位图字幕随画面处理。
-- HDR 仅识别元数据，图层是 SDR，未验证色调映射。Max 的 Real-ESRGAN 只用于离线导出，播放预览 Neural。MediaImporter 调用 FFmpeg，字幕用 Speech 和 FoundationModels，VideoExporter 独立走 AVFoundation、Metal、HEVC，禁止 HDR 导出。
+- 开发前的 HDR 仅识别元数据，图层为 SDR。第四阶段的播放变化见下文。Max 的 Real-ESRGAN 只用于离线导出，播放预览 Neural。MediaImporter 调用 FFmpeg，字幕用 Speech 和 FoundationModels，VideoExporter 独立走 AVFoundation、Metal、HEVC，禁止 HDR 导出。
 - 开发用 `bash run-tests.sh`、`SRV_BUILD_ONLY=1 bash make-app.sh`，构建缓存放在系统临时目录。`bash make-dist.sh` 用 Homebrew 依赖打包、附许可证、本地签名并生成 zip。不自动发布。
 
 ## TODO
 
 1. 网络后续需验证真实广域网播放、带画面和声音标记的同步、拔插与休眠唤醒。公开站点本轮仅授权查询元数据。macOS 26 需重新准备匹配的依赖和实测环境。
-2. 后续按阶段推进渲染与 HDR、交互预设及播放列表和打包。继续用带标记的实际运动和遮挡片段校验插帧质量。
+2. 后续按阶段推进交互预设及播放列表和打包。继续用带标记的实际运动和遮挡片段校验插帧质量。
 
 ## 复现基线
 
@@ -79,3 +79,9 @@ Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原�
 - 在第三阶段的同一条 libmpv 软件渲染链路上，确认是普通 8 位 SDR 的输入使用 BGRA8，其余优先 RGBA16。MPVPlayer 在事件线程读 video-params 的原生节点，尺寸、色彩和格式跟随帧发布。PlaybackSurfacePool 用 64 字节行对齐和 5–8 张硬上限，满时先清理过期调度历史，再让 VO 跳过一次更新。保持 IOSurface 直接绑定和 GPU 完成前保活。
 - Neural 将准确的 2×2 块均值合入锐化，省去一张纹理。MotionTimings 核算已绑定的 RGB 缓冲字节、上传回退、池满和自有中间纹理，不估算解码器、MetalFX 内部分配。
 - VideoSurface 在 180 Hz 及以上使用两张 drawable，120 Hz 留三张。DisplayTiming 只为有真实呈现时间及媒体目标的稳定样本提供至多 6 ms 提前量。原帧按目标时刻定时提交，插帧按显示节拍提交。内屏双缓冲和逐个定时提交生成帧的原型都出现实测呈现缺失。
+
+## 第四阶段色彩
+
+- 本机 libmpv 0.42 的软件 RGB 在默认 zimg 下可先转换并截断 PQ。MPVPlayer 在滤镜链后段只重标原色与传递函数，保留 YUV 矩阵和范围，核对处理前后的节点。禁用 zimg 的独立原型在本机 4K60 只有约 19 帧/秒，未采用。
+- VideoPresentation 在同一显示片元函数中处理传递函数、D65 线性色域变换、亮部压缩与编码。VideoSurface 在主线程跟踪屏幕、当前与潜在 EDR 余量。已识别 PQ/HLG 在符合条件时使用线性 P3 FP16，其他显示器或用户选择 SDR 时映射到标准范围。HDR 在实验阶段，不运行 SDR 增强、插帧或导出。只有已呈现的当前图层回调可以报告输出。
+- 本机测试入口为 `python3 script/test-network.py --color-displays`。小面积无声灰阶与色条，双屏窗口实际呈现与 drawable 像素读回，不能推断面板实测亮度。普通回归还覆盖 10 位 HEVC 本地及回环、软件码值、Metal 灰阶和色域、暂停与跳转。

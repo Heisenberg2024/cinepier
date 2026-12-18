@@ -23,6 +23,100 @@ PROFILES = [(720, 24), (1080, 24), (1080, 30), (1080, 60), (1440, 30), (1440, 60
             (2160, 24), (2160, 30), (2160, 60)]
 
 
+def color_fixtures(directory):
+    """Known nonlinear RGB, encoded as lossless 10-bit HEVC. Never use the
+    older transfer-tag-only samples to infer pixel values. Keep bright bars
+    confined to a small strip for the opt-in real-display test."""
+    colors = [(v, v, v) for v in (0, .25, .5, .75, 1)]
+    colors += [(.75, .25, .25), (.25, .75, .25), (.25, .25, .75)]
+    profiles = [
+        ("pq-limited", "smpte2084", "bt2020", "tv"),
+        ("pq-full", "smpte2084", "bt2020", "pc"),
+        ("hlg-limited", "arib-std-b67", "bt2020", "tv"),
+        ("hlg-full", "arib-std-b67", "bt2020", "pc"),
+        ("wide-sdr", "bt709", "bt2020", "tv"),
+        ("display-p3", "iec61966-2-1", "smpte432", "tv"),
+        ("bt709", "bt709", "bt709", "tv"),
+    ]
+    for tag, transfer, primaries, levels in profiles:
+        kr, kb = (.2627, .0593) if primaries == "bt2020" else (.2126, .0722)
+        matrix = "bt2020nc" if primaries == "bt2020" else "bt709"
+        bars = []
+        for r, g, b in colors:
+            y = kr * r + (1 - kr - kb) * g + kb * b
+            cb = (b - y) / (2 * (1 - kb))
+            cr = (r - y) / (2 * (1 - kr))
+            chroma = 896 if levels == "tv" else 1023
+            bars.append((round(64 + y * 876 if levels == "tv" else y * 1023),
+                         round(512 + chroma * cb), round(512 + chroma * cr)))
+        raw = b""
+        for index, scale in enumerate((1, 2, 2)):
+            band = b"".join(struct.pack("<H", p[index]) * (80 // scale) for p in bars)
+            black = struct.pack("<H", bars[0][index]) * (640 // scale) * (160 // scale)
+            raw += black + band * (40 // scale) + black
+        # A small luma code outside the bars identifies the actual image
+        # independently of potentially late video-params notifications.
+        marker = {"bt709": 0.05, "pq-limited": 0.15, "hlg-limited": 0.20, "hlg-full": 0.25}.get(tag, 0)
+        if marker:
+            code = round(64 + 876 * marker if levels == "tv" else 1023 * marker)
+            pixels = bytearray(raw)
+            for row in range(16):
+                pixels[row * 1280:row * 1280 + 32] = struct.pack("<H", code) * 16
+            raw = bytes(pixels)
+        params = f"setparams=range={levels}:color_trc={transfer}:color_primaries={primaries}:colorspace={matrix}"
+        path = tag + ".mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p10le",
+                        "-video_size", "640x360", "-framerate", "24", "-i", "-",
+                        "-vf", "tpad=stop_mode=clone:stop=71," + params,
+                        "-c:v", "libx265", "-preset", "ultrafast", "-tag:v", "hvc1",
+                        "-x265-params", "lossless=1:keyint=24:bframes=0:log-level=error:pools=2:frame-threads=2",
+                        "-movflags", "+faststart", path], input=raw, check=True, cwd=directory)
+        decoded = subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-frames:v", "1",
+                                           "-pix_fmt", "yuv420p10le", "-f", "rawvideo", "-"], cwd=directory)
+        metadata = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                                            "-show_entries", "stream=color_range,color_space,color_transfer,color_primaries",
+                                            "-of", "csv=p=0", path], text=True, cwd=directory)
+        if decoded != raw or metadata.strip().split(",") != [levels, matrix, transfer, primaries]:
+            raise RuntimeError(f"Unexpected color signal for {tag}: {metadata}")
+
+    # Sequential SPS changes, same dimensions and pixel depth. Remove
+    # persistent alternative-transfer SEI so it cannot override a later SPS.
+    mixed = directory / "switch.ts"
+    transfers = []
+    with mixed.open("wb") as stream:
+        for i, tag in enumerate(("bt709", "pq-limited", "hlg-full", "pq-limited", "hlg-limited", "bt709")):
+            subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", tag + ".mp4", "-frames:v", "24",
+                            "-map", "0:v", "-c", "copy", "-bsf:v", "hevc_mp4toannexb,filter_units=remove_types=39|40",
+                            "-output_ts_offset", str(i + .1), "-f", "mpegts", "-"], cwd=directory, stdout=stream, check=True)
+            transfers += [next(p[1] for p in profiles if p[0] == tag)] * 24
+    actual = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries",
+                                      "frame=color_transfer", "-of", "csv=p=0", mixed], text=True)
+    if actual.splitlines() != transfers:
+        raise RuntimeError("Unexpected HEVC transfer sequence")
+
+    subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", "pq-limited.mp4", "-vf", "fps=60",
+                    "-c:v", "libx265", "-preset", "ultrafast", "-tag:v", "hvc1",
+                    "-x265-params", "lossless=1:keyint=60:log-level=error:pools=2:frame-threads=2",
+                    "-movflags", "+faststart", "pq60.mp4"], check=True, cwd=directory)
+
+
+def uhd_color_fixture(directory):
+    # Keep the bright portion to a thin, fixed horizontal strip. A small,
+    # low-contrast patch moves in one corner to exercise actual frame changes.
+    graph = ("[0:v]crop=640:8:0:176,pad=640:360:0:176:black,scale=3840:2160:flags=neighbor[bg];"
+             "[1:v]format=yuv420p10le,lutyuv=y='64+val*0.1':u=512:v=512[fg];"
+             "[bg][fg]overlay=x=24:y=24:format=yuv420p10,"
+             "setparams=range=tv:color_trc=smpte2084:color_primaries=bt2020:colorspace=bt2020nc")
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", "pq60.mp4", "-f", "lavfi", "-i",
+                    "testsrc2=size=160x90:rate=60:duration=1", "-filter_complex", graph, "-frames:v", "60",
+                    "-c:v", "libx265", "-preset", "ultrafast", "-tag:v", "hvc1",
+                    "-x265-params", "lossless=1:keyint=60:bframes=0:log-level=error:pools=4:frame-threads=3",
+                    "pq-loop.mp4"], check=True, cwd=directory)
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-stream_loop", "89", "-i", "pq-loop.mp4",
+                    "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "90", "-c:v", "copy",
+                    "-c:a", "aac", "-movflags", "+faststart", "pq-uhd.mp4"], check=True, cwd=directory)
+
+
 def fixtures(directory, soak=0, matrix=False, auto_height=None, auto_rate=None, profiles=PROFILES):
     def ffmpeg(*args):
         subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", *args],
@@ -56,6 +150,7 @@ def fixtures(directory, soak=0, matrix=False, auto_height=None, auto_rate=None, 
            "-deadline", "realtime", "-cpu-used", "8", "-c:a", "libopus", "-sn", "clip.webm")
 
     if not matrix and not soak:
+        color_fixtures(directory)
         ffmpeg("-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=60:duration=6",
                "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=6",
                "-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-c:a", "aac",
@@ -310,7 +405,11 @@ def main():
         args[0] = "--soak"
     fullscreen = args == ["--fullscreen"]
     displays = args == ["--displays"] or fullscreen
-    if displays:
+    colors = args in (["--color-displays"], ["--color-fullscreen"])
+    color_fullscreen = args == ["--color-fullscreen"]
+    if colors:
+        args = ["--filter", "NetworkPlaybackTests.testColorWindowAcrossDisplays"]
+    elif displays:
         args = ["--filter", "NetworkPlaybackTests.testWindowAcrossDisplays"]
     elif args[:1] == ["--matrix"]:
         matrix = args[1] if len(args) > 1 else "smoke"
@@ -331,6 +430,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="srv-test-") as temp:
         directory = Path(temp)
         fixtures(directory, 60 if displays else soak, matrix, auto_height, auto_rate, profiles)
+        if colors:
+            uhd_color_fixture(directory)
         # Keep the temporary key outside the directory served over HTTP.
         with tempfile.TemporaryDirectory() as tls_dir, \
                 ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, \
@@ -373,6 +474,8 @@ def main():
                 env["SRV_AUTO_HEIGHT"] = str(auto_height)
             if auto_rate:
                 env["SRV_AUTO_RATE"] = str(auto_rate)
+            if colors:
+                env["SRV_COLOR_DISPLAYS"] = "fullscreen" if color_fullscreen else "window"
             if displays:
                 env["SRV_WINDOW_TEST"] = "fullscreen" if fullscreen else "window"
             if motion_load:

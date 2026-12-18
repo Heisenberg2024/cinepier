@@ -5,6 +5,29 @@ import SuperResCore
 @testable import SuperResVideoPlayer
 
 final class VideoStorageTests: XCTestCase {
+    func testDrawRateForSDRAndHDRMatchesEffectiveCadence() {
+        for screen in [60, 120, 180] {
+            for mode in [MotionMode.auto, .x2, .x3, .fps120, .off] {
+                XCTAssertEqual(DisplayTiming.drawRate(screenHz: screen, sourceFPS: 60, mode: mode, bypass: true), 60)
+                XCTAssertEqual(DisplayTiming.drawRate(screenHz: screen, sourceFPS: 60, mode: mode, bypass: false),
+                               mode == .off ? 60 : min(screen, 120))
+                XCTAssertEqual(DisplayTiming.drawRate(screenHz: screen, sourceFPS: 90, mode: mode, bypass: true),
+                               min(screen, 120))
+            }
+        }
+        XCTAssertEqual(DisplayTiming.drawRate(screenHz: 48, sourceFPS: 60, mode: .auto, bypass: true), 48)
+    }
+
+    func testPoolDistinguishesBackpressureFromPermanentErrors() throws {
+        XCTAssertNil(try PlaybackSurfacePool.check(kCVReturnWouldExceedAllocationThreshold, nil))
+        for status in [kCVReturnAllocationFailed, kCVReturnInvalidArgument, kCVReturnSuccess] {
+            XCTAssertThrowsError(try PlaybackSurfacePool.check(status, nil))
+        }
+        XCTAssertEqual(PlaybackSurfacePool.retryDelay(after: 0), 50)
+        XCTAssertEqual(PlaybackSurfacePool.retryDelay(after: 6), 400)
+        XCTAssertNil(PlaybackSurfacePool.retryDelay(after: 12))
+    }
+
     func testDrawableBudgetKeepsRoomForFullRateRendering() {
         for hz in [0, 60, 75, 90, 120, 144] {
             XCTAssertEqual(DisplayTiming.drawableCount(screenHz: hz), 3)
@@ -73,11 +96,43 @@ final class VideoStorageTests: XCTestCase {
                 CVPixelBufferUnlockBaseAddress(pixel, [])
                 leased.append(pixel)
             }
-            XCTAssertNil(pool.acquire())
+            XCTAssertNil(try pool.acquire())
             leased.removeFirst()
-            XCTAssertNotNil(pool.acquire())
+            XCTAssertNotNil(try pool.acquire())
             withExtendedLifetime(leased) {}
         }
         XCTAssertNil(PlaybackSurfacePool(size: PixelSize(Int.max, 1), storage: .rgba16))
+    }
+}
+
+extension NetworkPlaybackTests {
+    func testPausedSeekWhilePoolIsLeasedRetriesWithoutInflatingDropCount() async throws {
+        let base = try server()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        model.load(try MediaSource(network: base + "/sixty.mp4"), remember: false)
+        var leases: [MPVPlayer.Frame] = []
+        try await waitFor("eight retained frames") {
+            guard let frame = model.mpv.latestFrame else { return false }
+            if leases.last?.serial != frame.serial { leases.append(frame) }
+            return leases.count == 8
+        }
+        let initial = try XCTUnwrap(leases.last)
+        model.togglePlayPause()
+        try await waitFor("paused") { model.playbackState == .paused }
+        model.seek(toSeconds: 2)
+        try await waitFor("seek completes despite pool pressure") {
+            model.playbackState == .paused && model.mpv.latestFrame == nil
+        }
+        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertNil(model.mpv.latestFrame)
+        leases.removeAll()
+        try await waitFor("deferred paused redraw") { model.mpv.latestFrame != nil }
+        let recovered = try XCTUnwrap(model.mpv.latestFrame)
+        XCTAssertNotEqual(recovered.generation, initial.generation)
+        XCTAssertLessThanOrEqual(recovered.surfaceDrops - initial.surfaceDrops, 4)
+        XCTAssertEqual(model.playbackState, .paused)
+        XCTAssertEqual(model.mpv.playbackTime, 2, accuracy: 0.1)
+        XCTAssertNil(model.playbackErrorMessage)
     }
 }

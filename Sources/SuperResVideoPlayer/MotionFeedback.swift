@@ -149,6 +149,7 @@ struct MotionTimings: Sendable {
     // non-IOSurface fallback. Neither counter estimates decoder bandwidth.
     var surfaceBytes = 0, uploadBytes = 0
     var surfaceDrops: UInt64?
+    var boundarySkips: UInt64?
     var intermediateBytes: Int?
     var displayLead = 0.0
     var notificationToFrame = MotionFeedback.Average()
@@ -165,14 +166,22 @@ struct DisplayTiming {
     static let maximumLead = 0.006
     private(set) var lead = 0.0
 
+    /// Keep MTKView, the timed-source prefetch decision and the motion
+    /// scheduler on the same cadence, including saved Auto on HDR.
+    static func drawRate(screenHz: Int, sourceFPS: Double, mode: MotionMode, bypass: Bool) -> Int {
+        let limit = screenHz > 0 ? min(MotionPlan.renderLimit, screenHz) : MotionPlan.renderLimit
+        let motion = !bypass && mode != .off
+        return motion || sourceFPS > 60 * 1.0011 ? limit : min(60, limit)
+    }
+
     static func drawableCount(screenHz: Int) -> Int {
         // A 180 Hz mode has a spare scan every two 120 Hz draws. At 120 Hz,
         // two drawables starved native UHD interpolation on the built-in panel.
         screenHz >= MotionPlan.renderLimit * 3 / 2 ? 2 : 3
     }
 
-    mutating func observe(_ sample: MotionFeedback.Window, plan: MotionPlan) {
-        guard plan.displayHz >= 120, plan.uniformMidpoints || !plan.enabled,
+    mutating func observe(_ sample: MotionFeedback.Window, plan: MotionPlan, screenHz: Int? = nil) {
+        guard (screenHz ?? plan.displayHz) >= 120, plan.uniformMidpoints || !plan.enabled,
               plan.sourceFPS > 0, plan.sourceFPS <= 60.1, sample.presented >= 12,
               sample.notPresented * 50 <= sample.presented, sample.failures == 0,
               sample.clockError.mean != nil, let latency = sample.submitToPresent.mean,
