@@ -1,0 +1,106 @@
+import Metal
+import Foundation
+import SuperResCore
+
+/// Sparse GPU sampling of texture variation. This is a signal for protecting
+/// drawn edges, not semantic classification or a second model inference.
+struct DetailProbe {
+    private let pipeline: MTLComputePipelineState
+
+    init?(device: MTLDevice, library: MTLLibrary) {
+        guard let function = library.makeFunction(name: "sampleDetailKernel"),
+              let state = try? device.makeComputePipelineState(function: function) else { return nil }
+        pipeline = state
+    }
+
+    /// Each sample owns its two counters until completion. No synchronous
+    /// texture reads, fences or reused storage across in-flight frames.
+    func encode(_ texture: MTLTexture, on commands: MTLCommandBuffer) -> MTLBuffer? {
+        guard let counts = pipeline.device.makeBuffer(length: 8, options: .storageModeShared),
+              let encoder = commands.makeComputeCommandEncoder() else { return nil }
+        counts.contents().storeBytes(of: UInt64(0), as: UInt64.self)
+        encoder.setComputePipelineState(pipeline)
+        encoder.setTexture(texture, index: 0)
+        encoder.setBuffer(counts, offset: 0, index: 0)
+        encoder.dispatchThreads(MTLSize(width: 64, height: 36, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: 8, height: 4, depth: 1))
+        encoder.endEncoding()
+        return counts
+    }
+
+    /// Only read from a successful command completion.
+    static func isLineArt(_ sample: MTLBuffer) -> Bool {
+        let total = 64.0 * 36
+        let flat = Double(sample.contents().load(as: UInt32.self)) / total
+        let edges = Double(sample.contents().load(fromByteOffset: 4, as: UInt32.self)) / total
+        return flat > 0.62 && edges > 0.03 && flat + edges > 0.82
+    }
+}
+
+/// A render epoch owns one mailbox. Replacing it on seek, media change or
+/// policy reset means late completions can only update their old mailbox.
+final class RenderFeedback: @unchecked Sendable {
+    struct Window {
+        fileprivate var gpuTotal = 0.0, count = 0
+        var meanGPU: Double? { count > 0 ? gpuTotal / Double(count) : nil }
+        fileprivate(set) var lineArt: Bool?
+        fileprivate(set) var failed = false
+    }
+    private let lock = NSLock()
+    private var window = Window()
+
+    func record(milliseconds: Double, processed: Bool, lineArt: Bool?, success: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard success else { window.failed = true; return }
+        if processed, milliseconds.isFinite, milliseconds > 0 {
+            window.gpuTotal += milliseconds
+            window.count += 1
+        }
+        if let lineArt { window.lineArt = lineArt }
+    }
+
+    func take() -> Window {
+        lock.lock()
+        defer { window = Window(); lock.unlock() }
+        return window
+    }
+}
+
+final class PicturePressure {
+    private let lock = NSLock()
+    private var memory: QualityLoad.Pressure = .normal
+    private let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical],
+                                                                 queue: .global(qos: .utility))
+    init() {
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            let data = self.source.data
+            self.lock.lock()
+            self.memory = data.contains(.critical) ? .critical : data.contains(.warning) ? .serious : .normal
+            self.lock.unlock()
+        }
+        source.resume()
+    }
+
+    deinit { source.cancel() }
+
+    func current(on device: MTLDevice) -> QualityLoad.Pressure {
+        lock.lock()
+        var result = memory
+        lock.unlock()
+        let budget = device.recommendedMaxWorkingSetSize
+        if budget > 0 {
+            let ratio = Double(device.currentAllocatedSize) / Double(budget)
+            if ratio >= 0.9 { result = .critical }
+            else if ratio >= 0.75 { result = max(result, .serious) }
+        }
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: return result
+        case .fair: return max(result, .elevated)
+        case .serious: return max(result, .serious)
+        case .critical: return .critical
+        @unknown default: return result
+        }
+    }
+}

@@ -41,13 +41,14 @@ final class Renderer: NSObject, MTKViewDelegate {
     // snapshot via `sync(with:)`; the render thread only ever reads the
     // lock-guarded copy.
     struct RenderSettings {
-        var superResolutionEnabled = true
-        var upscaleFactor: Double = 1.5
+        var picture = PictureRequest(image: .off, scale: .off, strength: 0)
+        var display = DisplayGeometry()
         var frameInterpolationMultiplier = 1
         var isPlaying = false
-        var imageEnhancementEnabled = false
-        var enhancementUsesNeural = false
-        var enhancementStrength: Double = 0.5
+        var rate = 1.0
+        var hdrSource = false
+        var decoderDrops: Int64?
+        var outputDrops: Int64?
         var frameSource: MPVPlayer?
         var mediaID: UUID?
         /// True while mpv is emitting PQ rather than SDR — MetalFX needs to
@@ -66,16 +67,14 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// Call from the main thread whenever the view model's state may have
     /// changed (SwiftUI's updateNSView is the natural hook).
     func sync(with viewModel: PlayerViewModel) {
-        let snapshot = RenderSettings(
-            superResolutionEnabled: viewModel.superResolutionEnabled,
-            upscaleFactor: viewModel.upscaleFactor,
+        var snapshot = RenderSettings(
+            picture: viewModel.pictureRequest,
             frameInterpolationMultiplier: viewModel.frameInterpolationMultiplier,
             isPlaying: viewModel.isPlaying,
-            imageEnhancementEnabled: viewModel.imageEnhancementEnabled,
-            // .max is export-only (Core ML, ~100ms+/frame); playback
-            // previews it with the MetalFX neural path.
-            enhancementUsesNeural: viewModel.enhancementEngine != .classic,
-            enhancementStrength: viewModel.enhancementStrength,
+            rate: viewModel.playbackRate,
+            hdrSource: viewModel.colorInfo?.isHDR == true,
+            decoderDrops: viewModel.metrics.decoderDrops,
+            outputDrops: viewModel.metrics.outputDrops,
             frameSource: viewModel.mpv,
             mediaID: viewModel.playbackState == .failed ? nil : viewModel.mediaSource?.id,
             hdrOutputActive: viewModel.hdrOutputActive,
@@ -83,7 +82,14 @@ final class Renderer: NSObject, MTKViewDelegate {
         )
         viewModel.mpv.setInterpolationEnabled(viewModel.frameInterpolationMultiplier > 1)
         settingsLock.lock()
+        snapshot.display = _settings.display
         _settings = snapshot
+        settingsLock.unlock()
+    }
+
+    func setDisplay(_ display: DisplayGeometry) {
+        settingsLock.lock()
+        _settings.display = display
         settingsLock.unlock()
     }
 
@@ -94,10 +100,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     // MARK: Super Resolution (MetalFX spatial scaler) state
-    private var spatialScaler: MTLFXSpatialScaler?
-    private var scaledOutputTexture: MTLTexture?
-    private var lastScalerInputSize: (width: Int, height: Int) = (0, 0)
-    private var lastUpscaleFactor: Double = 0
+    private var spatialScaler: SpatialPass?
+    private var failedScale: (size: PixelSize, factor: Double, retryAt: Double)?
+    private var scalerCreations = 0
+    private var lastReadout: PictureReadout?
+    private var adaptive: AdaptivePicture!
     private var metalFXUpscaleSupported: Bool = true
     /// Whether the live scaler was built for HDR input.
     private var scalerConfiguredForHDR = false
@@ -126,6 +133,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let pixelBuffer: CVPixelBuffer
         let texture: MTLTexture
         let serial: UInt64
+        let nominalInterval: Double?
         let itemTimeSeconds: Double
         let arrivalHostTime: Double
     }
@@ -140,13 +148,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     private struct ProcessingKey: Equatable {
         let serial: UInt64
         let phase: Double?
-        let superResolution: Bool
-        let scale: Double
-        let enhancement: Bool
-        let neural: Bool
-        let strength: Double
+        let plan: PicturePlan
     }
-    private var processedFrame: (key: ProcessingKey, texture: MTLTexture)?
+    private var processedFrame: (key: ProcessingKey, texture: MTLTexture, plan: PicturePlan)?
 
     /// Caches the last synthesized in-between frame, keyed on the source
     /// pair's timestamps and the temporal phase. At 120Hz refresh with
@@ -266,6 +270,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     private func buildPipelines() {
         let library = Self.loadShaderLibrary(device: device)
         self.shaderLibrary = library
+        adaptive = AdaptivePicture(device: device, library: library)
+        metalFXUpscaleSupported = MTLFXSpatialScalerDescriptor.supportsDevice(device)
 
         buildRenderPipeline()
 
@@ -308,8 +314,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     // MARK: MTKViewDelegate
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-        // Scalers/warp textures are rebuilt lazily in draw(in:) based on the
-        // current source frame size, not the drawable size.
+        // Auto evaluates the actual drawable in draw(in:) and waits for a
+        // stable discrete scale before replacing a scaler.
     }
 
     func draw(in view: MTKView) {
@@ -322,11 +328,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             // for the next movie. Keep the hardware checks authoritative.
             let canScale = MTLFXSpatialScalerDescriptor.supportsDevice(device)
             let canInterpolate = MTLFXFrameInterpolatorDescriptor.supportsDevice(device)
-            if canScale != metalFXUpscaleSupported || canInterpolate != metalFXInterpolationUsable {
-                metalFXUpscaleSupported = canScale
-                metalFXInterpolationUsable = canInterpolate
-                reportSupportState()
-            }
+            metalFXUpscaleSupported = canScale
+            metalFXInterpolationUsable = canInterpolate
+            reportSupportState()
         }
 
         // MetalFX colour-processing mode is baked into its descriptors.
@@ -335,8 +339,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             cachedInterpolation = nil
             scalerConfiguredForHDR = settings.hdrOutputActive
             spatialScaler = nil          // colour processing mode is baked in
-            scaledOutputTexture = nil
-            lastScalerInputSize = (0, 0)
+            failedScale = nil
+            adaptive.reset()
             // The Neural enhancer also owns a MetalFX scaler whose colour
             // processing mode is baked into its descriptor.
             if let library = shaderLibrary {
@@ -359,9 +363,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             frameInterpolator.resetHistory()
             pipelinePixelFormat = sourceFormat
             spatialScaler = nil
-            scaledOutputTexture = nil
+            failedScale = nil
             warpOutputTexture = nil
-            lastScalerInputSize = (0, 0)
+            adaptive.reset()
             lastWarpSize = (0, 0)
             // These bake the format into their MetalFX descriptors.
             frameInterpolator = FrameInterpolator(device: device, pixelFormat: sourceFormat)
@@ -410,38 +414,45 @@ final class Renderer: NSObject, MTKViewDelegate {
         // share the same warp texture, so object identity is insufficient.
         let generated = statMetalFX + statWarp > generatedBefore ? lastResolvedKind : nil
         let serial = frameTexture === previousSample?.texture ? previousSample?.serial : nil
+        let input = PixelSize(frameTexture.width, frameTexture.height)
+        let canvas = PixelSize(drawable.texture.width, drawable.texture.height)
+        let now = CACurrentMediaTime()
+        var plan = adaptive.resolve(settings: settings, source: input, drawable: canvas,
+                                    generation: lastMediaGeneration ?? 0, inputSerial: lastInputSerial,
+                                    nominalInterval: currentSample?.nominalInterval,
+                                    metalFX: metalFXUpscaleSupported, now: now)
+        if !prepareScaler(input: input, factor: plan.scale, now: now) { plan.scale = 1 }
         let processingKey = ProcessingKey(serial: serial ?? lastFrameSerial,
                                           phase: lastResolvedKind == .real ? nil : cachedInterpolation?.t,
-                                          superResolution: settings.superResolutionEnabled,
-                                          scale: settings.upscaleFactor,
-                                          enhancement: settings.imageEnhancementEnabled,
-                                          neural: settings.enhancementUsesNeural,
-                                          strength: settings.enhancementStrength)
-        let cached = generated == nil && processedFrame?.key == processingKey ? processedFrame?.texture : nil
-        var textureToDisplay: MTLTexture = cached ?? frameTexture
-
-        // AI Image Enhancer: same-resolution denoise + adaptive sharpen,
-        // applied before Super Resolution so the upscaler gets the cleaner
-        // image.
-        if cached == nil, settings.imageEnhancementEnabled, settings.enhancementStrength > 0 {
-            if let enhanced = enhancementProcessor?.process(frameTexture,
-                                                            neural: settings.enhancementUsesNeural,
-                                                            strength: settings.enhancementStrength,
-                                                            upscaling: settings.superResolutionEnabled && metalFXUpscaleSupported,
-                                                            commandBuffer: commandBuffer) {
+                                          plan: plan)
+        let cached = generated == nil && processedFrame?.key == processingKey ? processedFrame : nil
+        var textureToDisplay = cached?.texture ?? frameTexture
+        if let cached {
+            plan = cached.plan
+        } else {
+            if plan.engine != .off,
+               let enhanced = enhancementProcessor?.process(frameTexture, neural: plan.engine == .neural,
+                                                            strength: plan.strength, upscaling: plan.scale > 1,
+                                                            lineArt: plan.lineArt, commandBuffer: commandBuffer) {
                 textureToDisplay = enhanced
+                plan.engine = enhancementProcessor?.usedNeural == true ? .neural : .classic
+            } else {
+                enhancementProcessor?.releaseTextures()
+                plan.engine = .off
+                plan.strength = 0
+                plan.lineArt = false
+            }
+            if let scaler = spatialScaler {
+                if let scaled = scaler.encode(textureToDisplay, on: commandBuffer) {
+                    textureToDisplay = scaled
+                } else {
+                    failedScale = (input, plan.scale, now + 5)
+                    spatialScaler = nil
+                    plan.scale = 1
+                }
             }
         }
-
-        if cached == nil, settings.superResolutionEnabled, metalFXUpscaleSupported {
-            if let upscaled = upscale(textureToDisplay,
-                                       factor: settings.upscaleFactor,
-                                       commandBuffer: commandBuffer) {
-                textureToDisplay = upscaled
-            }
-        }
-
-        updateStats(input: frameTexture, output: textureToDisplay, settings: settings)
+        adaptive.measure(commandBuffer, raw: currentSample?.texture ?? frameTexture, now: now, processed: cached == nil)
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) else {
             cachedInterpolation = nil
@@ -466,7 +477,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
 
-        processedFrame = (processingKey, textureToDisplay)
+        processedFrame = (processingKey, textureToDisplay, plan)
+        let readout = PictureReadout(input: input, output: PixelSize(textureToDisplay.width, textureToDisplay.height),
+                                     plan: plan, load: adaptive.level, scalerCreations: scalerCreations)
+        updateStats(readout, settings: settings)
         if let observeFrame {
             let reused = cached != nil
             let serial = lastInputSerial
@@ -500,8 +514,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         warpOutputTexture = nil
         lastWarpSize = (0, 0)
         spatialScaler = nil
-        scaledOutputTexture = nil
-        lastScalerInputSize = (0, 0)
+        failedScale = nil
+        scalerCreations = 0
+        lastReadout = nil
+        adaptive.reset()
         enhancementProcessor?.releaseTextures()
         colorTextures.removeAll()
     }
@@ -535,6 +551,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             lastStatsPushTime = CACurrentMediaTime()
             lastInputSerial = 0
             lastMediaGeneration = frame.generation
+            lastReadout = nil
         }
         guard frame.serial != lastFrameSerial,
               let texture = colorTextures.texture(for: frame.pixelBuffer, format: pipelinePixelFormat) else {
@@ -552,7 +569,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             print("SuperResVideoPlayer: first video frame received (\(texture.width)x\(texture.height)) [renderer #\(instanceID)]")
         }
 
-        let newSample = FrameSample(pixelBuffer: frame.pixelBuffer, texture: texture, serial: frame.serial, itemTimeSeconds: frame.timeSeconds, arrivalHostTime: frame.arrivalHostTime)
+        let newSample = FrameSample(pixelBuffer: frame.pixelBuffer, texture: texture, serial: frame.serial, nominalInterval: frame.nominalInterval, itemTimeSeconds: frame.timeSeconds, arrivalHostTime: frame.arrivalHostTime)
 
         // Ignore duplicate/backwards timestamps (can happen right after a seek).
         if let current = currentSample,
@@ -704,116 +721,65 @@ final class Renderer: NSObject, MTKViewDelegate {
         return output
     }
 
-    // MARK: MetalFX Super Resolution (unchanged from the initial version)
+    // MARK: MetalFX Super Resolution
 
-    private func upscale(_ input: MTLTexture, factor: Double, commandBuffer: MTLCommandBuffer) -> MTLTexture? {
-        let inputWidth = input.width
-        let inputHeight = input.height
-
-        // Clamp so the output stays within the GPU's texture-dimension limit
-        // (large/8K frames would otherwise exceed it and disable SR). Some
-        // upscaling beats none.
-        let effectiveFactor = VideoMath.clampedUpscaleFactor(
-            inputWidth: inputWidth, inputHeight: inputHeight, requestedFactor: factor)
-        // Already at/over the limit — nothing to upscale into; show native.
-        guard effectiveFactor > 1.01 else { return nil }
-
-        let outputSize = VideoMath.upscaledDimensions(
-            inputWidth: inputWidth,
-            inputHeight: inputHeight,
-            requestedFactor: effectiveFactor)
-        let outputWidth = outputSize.width
-        let outputHeight = outputSize.height
-
-        let sizeChanged = lastScalerInputSize.width != inputWidth || lastScalerInputSize.height != inputHeight
-        let factorChanged = lastUpscaleFactor != factor
-
-        if spatialScaler == nil || sizeChanged || factorChanged {
-            guard rebuildScaler(inputWidth: inputWidth, inputHeight: inputHeight,
-                                 outputWidth: outputWidth, outputHeight: outputHeight) else {
-                metalFXUpscaleSupported = false
-                reportSupportState()
-                return nil
-            }
-            lastScalerInputSize = (inputWidth, inputHeight)
-            lastUpscaleFactor = factor
-        }
-
-        guard let scaler = spatialScaler, let output = scaledOutputTexture else {
-            return nil
-        }
-
-        scaler.colorTexture = input
-        scaler.outputTexture = output
-        scaler.encode(commandBuffer: commandBuffer)
-
-        return output
-    }
-
-    private func rebuildScaler(inputWidth: Int, inputHeight: Int, outputWidth: Int, outputHeight: Int) -> Bool {
-        let descriptor = MTLFXSpatialScalerDescriptor()
-        descriptor.inputWidth = inputWidth
-        descriptor.inputHeight = inputHeight
-        descriptor.outputWidth = outputWidth
-        descriptor.outputHeight = outputHeight
-        descriptor.colorTextureFormat = pipelinePixelFormat
-        descriptor.outputTextureFormat = pipelinePixelFormat
-        // MetalFX's perceptual mode assumes an SDR-encoded signal; feeding
-        // it PQ that way crushes highlights. `.hdr` is the mode built for
-        // high dynamic range input.
-        descriptor.colorProcessingMode = scalerConfiguredForHDR ? .hdr : .perceptual
-
-        guard MTLFXSpatialScalerDescriptor.supportsDevice(device) else {
-            print("SuperResVideoPlayer: MetalFX Spatial Scaler is not supported on this GPU. Falling back to native resolution.")
+    private func prepareScaler(input: PixelSize, factor: Double, now: Double) -> Bool {
+        guard factor > 1 else {
+            spatialScaler = nil
             return false
         }
-
-        guard let scaler = descriptor.makeSpatialScaler(device: device) else {
-            print("SuperResVideoPlayer: failed to create MTLFXSpatialScaler.")
+        if let scaler = spatialScaler, scaler.input == input, scaler.factor == factor { return true }
+        spatialScaler = nil
+        if let failure = failedScale, failure.size == input, failure.factor == factor, now < failure.retryAt {
             return false
         }
-
-        let outputDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: pipelinePixelFormat,
-            width: outputWidth,
-            height: outputHeight,
-            mipmapped: false
-        )
-        outputDescriptor.usage = [.shaderRead, .shaderWrite, .renderTarget]
-        outputDescriptor.storageMode = .private
-
-        guard let outputTexture = device.makeTexture(descriptor: outputDescriptor) else {
-            print("SuperResVideoPlayer: failed to allocate MetalFX output texture.")
+        guard let scaler = SpatialPass(device: device, input: input, factor: factor,
+                                       format: pipelinePixelFormat, hdr: scalerConfiguredForHDR) else {
+            // A failed size or temporary allocation failure is not a
+            // permanent device capability. Avoid retrying on every draw.
+            failedScale = (input, factor, now + 5)
             return false
         }
-
         spatialScaler = scaler
-        scaledOutputTexture = outputTexture
+        failedScale = nil
+        scalerCreations += 1
         return true
     }
 
     /// Unique source frames consumed and new synthesis work encoded.
     /// Presentation callbacks and repeated draws are separate measurements.
-    private func updateStats(input: MTLTexture, output: MTLTexture, settings: RenderSettings) {
+    private func updateStats(_ readout: PictureReadout, settings: RenderSettings) {
+        let input = readout.input, output = readout.output
+        let generation = lastMediaGeneration
+        let mediaID = settings.mediaID
+        let changed = lastReadout != readout
+        if changed {
+            lastReadout = readout
+            DispatchQueue.main.async { [weak playerViewModel] in
+                guard let model = playerViewModel, model.mediaSource?.id == mediaID,
+                      model.mpv.latestFrame?.generation == generation else { return }
+                model.currentPicture = readout
+            }
+        }
         let now = CACurrentMediaTime()
         let interval = now - lastStatsPushTime
-        guard interval >= 1.0 else { return }
-        lastStatsPushTime = now
-        func rate(_ frames: Int) -> Int { Int((Double(frames) / interval).rounded()) }
-
+        guard interval >= 1.0 || changed else { return }
+        func rate(_ frames: Int) -> Int { interval >= 1.0 ? Int((Double(frames) / interval).rounded()) : 0 }
         let sr: String
-        if !settings.superResolutionEnabled {
-            sr = "off"
-        } else if !metalFXUpscaleSupported {
+        if !metalFXUpscaleSupported && settings.picture.scale != .off {
             sr = "unsupported"
         } else if output.width > input.width {
             sr = String(format: "MetalFX %.1fx", Double(output.width) / Double(input.width))
+        } else if settings.picture.scale == .auto {
+            sr = "native"
         } else {
-            sr = "on (no-op)"
+            sr = settings.picture.scale == .off || settings.hdrSource ? "off" : "unavailable"
         }
 
         let smoothing: String
-        if settings.frameInterpolationMultiplier > 1 {
+        if settings.frameInterpolationMultiplier > 1 && interval < 1 {
+            smoothing = "\(settings.frameInterpolationMultiplier)x target"
+        } else if settings.frameInterpolationMultiplier > 1 {
             let synth = statMetalFX + statWarp
             let engine: String
             if statMetalFX > 0 && statWarp > 0 { engine = "MetalFX + warp" }
@@ -825,24 +791,23 @@ final class Renderer: NSObject, MTKViewDelegate {
             smoothing = "off"
         }
 
-        let enhance: String
-        if settings.imageEnhancementEnabled && settings.enhancementStrength > 0 {
-            let engine = settings.enhancementUsesNeural
-                ? ((enhancementProcessor?.neuralSupported ?? false) ? "Neural" : "Classic*")
-                : "Classic"
-            enhance = String(format: "%@ %.0f%%", engine, settings.enhancementStrength * 100)
-        } else {
-            enhance = "off"
+        let plan = readout.plan
+        let enhance = plan.engine == .off ? "off" : String(format: "%@ %.0f%%", plan.engine.rawValue.capitalized, plan.strength * 100)
+        let detail = plan.lineArt ? " (lines)" : ""
+        let limit = readout.load > 0 ? " · reduced" : ""
+        let gpu = adaptive.gpuMilliseconds.map { String(format: " · GPU %.1f ms", $0) } ?? ""
+        let text = "\(input.width)×\(input.height) → \(output.width)×\(output.height) · Enhance: \(enhance)\(detail) · Super Res: \(sr)\(limit) · Smoothing: \(smoothing)\(gpu)"
+        if interval >= 1 {
+            lastStatsPushTime = now
+            statReal = 0
+            statMetalFX = 0
+            statWarp = 0
         }
-        let text = "\(input.width)×\(input.height) → \(output.width)×\(output.height) · Enhance: \(enhance) · Super Res: \(sr) · Smoothing: \(smoothing)"
-        statReal = 0
-        statMetalFX = 0
-        statWarp = 0
 
-        let generation = lastMediaGeneration
         DispatchQueue.main.async { [weak playerViewModel] in
-            guard let model = playerViewModel, model.mpv.latestFrame?.generation == generation else { return }
-            model.pipelineStatus = text
+            guard let model = playerViewModel, model.mediaSource?.id == mediaID,
+                  model.mpv.latestFrame?.generation == generation else { return }
+            if model.pipelineStatus != text { model.pipelineStatus = text }
         }
     }
 

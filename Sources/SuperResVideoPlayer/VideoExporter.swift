@@ -51,7 +51,7 @@ final class VideoExporter: @unchecked Sendable {
         var upscaleFactor: Double
         var frameInterpolationMultiplier: Int
         var imageEnhancementEnabled: Bool
-        var enhancementEngine: EnhancerEngine
+        var enhancementEngine: ImageMode
         var enhancementStrength: Double
         /// If set, stop after this many seconds of source video — used by
         /// the "test export" to compare engines without a full render.
@@ -61,6 +61,27 @@ final class VideoExporter: @unchecked Sendable {
         /// the source has already been remuxed/transcoded down to a single
         /// audio track.
         var audioTrackIndex: Int = 0
+        var automaticScale = false
+
+        /// Freeze Auto once, before creating the writer. Moving a window
+        /// or receiving thermal notifications must not change export size.
+        func resolved(for source: PixelSize) -> Self {
+            var result = self
+            let target = source.width >= source.height ? PixelSize(3840, 2160) : PixelSize(2160, 3840)
+            let request = PictureRequest(image: enhancementEngine, scale: .auto, strength: enhancementStrength)
+            let plan = PicturePlan.resolve(request, source: source, canvas: target)
+            if imageEnhancementEnabled, enhancementEngine == .auto {
+                result.imageEnhancementEnabled = plan.engine != .off
+                result.enhancementEngine = plan.engine == .neural ? .neural : .classic
+                result.enhancementStrength = plan.strength
+            }
+            if superResolutionEnabled, automaticScale {
+                result.superResolutionEnabled = plan.scale > 1
+                result.upscaleFactor = plan.scale
+                result.automaticScale = false
+            }
+            return result
+        }
     }
 
     private let workQueue = DispatchQueue(label: "SuperResVideoPlayer.VideoExport", qos: .userInitiated)
@@ -287,11 +308,11 @@ final class VideoExporter: @unchecked Sendable {
         let firstPTS = CMSampleBufferGetPresentationTimeStamp(firstSample)
 
         // Enhancement state.
+        let configuration = configuration.resolved(for: PixelSize(inputWidth, inputHeight))
         let multiplier = max(1, configuration.frameInterpolationMultiplier)
         let frameInterpolator = FrameInterpolator(device: device)
         var metalFXUsable = (multiplier == 2)
-        var spatialScaler: MTLFXSpatialScaler?
-        var scalerOutput: MTLTexture?
+        var spatialScaler: SpatialPass?
         var warpOutput: MTLTexture?
 
         // "Max" engine (Real-ESRGAN via Core ML), export-only. Fails fast
@@ -303,41 +324,15 @@ final class VideoExporter: @unchecked Sendable {
             maxEnhancer = try NeuralEnhancer(device: device)
         }
 
-        var outWidth = inputWidth
-        var outHeight = inputHeight
-        superResolutionSetup: if configuration.superResolutionEnabled {
-            let outputSize = VideoMath.upscaledDimensions(
-                inputWidth: inputWidth,
-                inputHeight: inputHeight,
-                requestedFactor: configuration.upscaleFactor)
-            let wantWidth = outputSize.width
-            let wantHeight = outputSize.height
-            guard wantWidth > inputWidth || wantHeight > inputHeight else {
-                // The source is already at Metal's texture limit.
-                break superResolutionSetup
-            }
-            let descriptor = MTLFXSpatialScalerDescriptor()
-            descriptor.inputWidth = inputWidth
-            descriptor.inputHeight = inputHeight
-            descriptor.outputWidth = wantWidth
-            descriptor.outputHeight = wantHeight
-            descriptor.colorTextureFormat = .bgra8Unorm
-            descriptor.outputTextureFormat = .bgra8Unorm
-            descriptor.colorProcessingMode = .perceptual
-            if MTLFXSpatialScalerDescriptor.supportsDevice(device),
-               let scaler = descriptor.makeSpatialScaler(device: device) {
-                let outDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .bgra8Unorm, width: wantWidth, height: wantHeight, mipmapped: false)
-                outDescriptor.usage = [.shaderRead, .shaderWrite, .renderTarget]
-                outDescriptor.storageMode = .private
-                if let outTexture = device.makeTexture(descriptor: outDescriptor) {
-                    spatialScaler = scaler
-                    scalerOutput = outTexture
-                    outWidth = wantWidth
-                    outHeight = wantHeight
-                }
+        if configuration.superResolutionEnabled {
+            spatialScaler = SpatialPass(device: device, input: PixelSize(inputWidth, inputHeight),
+                                        factor: configuration.upscaleFactor, format: .bgra8Unorm, hdr: false)
+            guard spatialScaler != nil else {
+                throw VideoExportError.processingFailed("MetalFX cannot scale this video at the selected size. Choose a lower factor or turn Super Resolution off.")
             }
         }
+        let outWidth = spatialScaler?.output.width ?? inputWidth
+        let outHeight = spatialScaler?.output.height ?? inputHeight
 
         // MARK: Writer
 
@@ -445,11 +440,11 @@ final class VideoExporter: @unchecked Sendable {
                                     commandBuffer: commandBuffer) ?? texture
         }
 
-        func upscaleIfNeeded(_ texture: MTLTexture, commandBuffer: MTLCommandBuffer) -> MTLTexture {
-            guard let scaler = spatialScaler, let output = scalerOutput else { return texture }
-            scaler.colorTexture = texture
-            scaler.outputTexture = output
-            scaler.encode(commandBuffer: commandBuffer)
+        func upscaleIfNeeded(_ texture: MTLTexture, commandBuffer: MTLCommandBuffer) throws -> MTLTexture {
+            guard let scaler = spatialScaler else { return texture }
+            guard let output = scaler.encode(texture, on: commandBuffer) else {
+                throw VideoExportError.processingFailed("Unsupported texture for the export scaler.")
+            }
             return output
         }
 
@@ -607,7 +602,7 @@ final class VideoExporter: @unchecked Sendable {
                             }
                             enhancementCommands = next
                         }
-                        let finalTexture = upscaleIfNeeded(try enhanceIfNeeded(synthTexture, commandBuffer: enhancementCommands),
+                        let finalTexture = try upscaleIfNeeded(enhanceIfNeeded(synthTexture, commandBuffer: enhancementCommands),
                                                            commandBuffer: enhancementCommands)
                         let outBuffer = try renderToOutputBuffer(finalTexture, commandBuffer: enhancementCommands)
                         staged.append((outBuffer, CMTimeSubtract(prev.pts + CMTimeMultiplyByFloat64(span, multiplier: t), timeOffset)))
@@ -618,7 +613,7 @@ final class VideoExporter: @unchecked Sendable {
             }
 
             guard let commandBuffer = commandQueue.makeCommandBuffer() else { return }
-            let finalTexture = upscaleIfNeeded(try enhanceIfNeeded(texture, commandBuffer: commandBuffer),
+            let finalTexture = try upscaleIfNeeded(enhanceIfNeeded(texture, commandBuffer: commandBuffer),
                                                commandBuffer: commandBuffer)
             let outBuffer = try renderToOutputBuffer(finalTexture, commandBuffer: commandBuffer)
             staged.append((outBuffer, CMTimeSubtract(pts, timeOffset)))

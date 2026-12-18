@@ -1,3 +1,4 @@
+import MetalFX
 import SuperResCore
 import XCTest
 import AVFoundation
@@ -379,6 +380,32 @@ final class RegressionTests: XCTestCase {
         while output.copyNextSampleBuffer() != nil { frames += 1 }
         XCTAssertEqual(frames, 4)
         XCTAssertEqual(reader.status, .completed)
+    }
+
+    func testAutomaticLocalExportUsesOneFixedSizeAndPreservesAudio() async throws {
+        guard let file = ProcessInfo.processInfo.environment["SRV_TEST_PLAYBACK_FILE"],
+              ProcessInfo.processInfo.environment["SRV_TEST_HTTP"] != nil,
+              let device = MTLCreateSystemDefaultDevice(), MTLFXSpatialScalerDescriptor.supportsDevice(device) else {
+            throw XCTSkip("Requires the synthetic network fixtures and MetalFX")
+        }
+        let folder = try temporaryDirectory()
+        let output = folder.appendingPathComponent("auto.mp4")
+        var config = exportConfiguration
+        config.superResolutionEnabled = true
+        config.automaticScale = true
+        config.imageEnhancementEnabled = true
+        config.enhancementEngine = .auto
+        config.enhancementStrength = 0.65
+        config.durationLimitSeconds = 0.5
+        try await VideoExporter().export(source: URL(fileURLWithPath: file), to: output,
+                                         configuration: config) { _ in }
+        let asset = AVURLAsset(url: output)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let audio = try await asset.loadTracks(withMediaType: .audio)
+        let track = try XCTUnwrap(tracks.first)
+        let size = try await track.load(.naturalSize)
+        XCTAssertEqual(size, CGSize(width: 1280, height: 720))
+        XCTAssertEqual(audio.count, 1)
     }
 
     func testLocalInterpolationExportKeepsAudioAndFrameTimes() async throws {

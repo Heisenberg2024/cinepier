@@ -1,5 +1,5 @@
 import Metal
-import MetalFX
+import SuperResCore
 
 /// The "AI Image Enhancer": cleans and sharpens a frame **without changing
 /// its resolution**. Two engines:
@@ -31,9 +31,8 @@ final class EnhancementProcessor {
     private let downsamplePipeline: MTLComputePipelineState
 
     private var casOutput: MTLTexture?
-    private var neuralUpscaled: MTLTexture?
     private var neuralDownscaled: MTLTexture?
-    private var neuralScaler: MTLFXSpatialScaler?
+    private var neuralScaler: SpatialPass?
     private var lastSize: (width: Int, height: Int) = (0, 0)
     private(set) var neuralSupported = true
     private(set) var usedNeural = false
@@ -61,7 +60,6 @@ final class EnhancementProcessor {
     func releaseTextures() {
         lastSize = (0, 0)
         neuralScaler = nil
-        neuralUpscaled = nil
         neuralDownscaled = nil
         casOutput = nil
     }
@@ -81,11 +79,8 @@ final class EnhancementProcessor {
         let sharpness: Float = (upscaling ? 0.48 : 1) * (lineArt ? 0.50 : 1)
         var reconstructed = input
         if neural, neuralSupported,
-           let scaler = neuralScaler, let upscaled = neuralUpscaled,
-           let downscaled = neuralDownscaled {
-            scaler.colorTexture = input
-            scaler.outputTexture = upscaled
-            scaler.encode(commandBuffer: commandBuffer)
+           let downscaled = neuralDownscaled,
+           let upscaled = neuralScaler?.encode(input, on: commandBuffer) {
             if downsample(from: upscaled, to: downscaled, commandBuffer: commandBuffer) {
                 reconstructed = downscaled
                 usedNeural = true
@@ -127,53 +122,33 @@ final class EnhancementProcessor {
 
     private func ensureResources(width: Int, height: Int, wantNeural: Bool) {
         if lastSize != (width, height) {
+            releaseTextures()
             lastSize = (width, height)
-            // A size-specific failure (for example an oversized 8K frame or
-            // temporary allocation pressure) must not permanently disable
-            // Neural enhancement for later, smaller videos.
             neuralSupported = true
-            casOutput = makeTexture(width: width, height: height, renderTarget: false)
-            neuralScaler = nil
-            neuralUpscaled = nil
-            neuralDownscaled = nil
+            casOutput = makeTexture(width: width, height: height)
         }
-
-        if wantNeural, neuralSupported, neuralScaler == nil {
-            // The neural path reconstructs at 2x internally; that intermediate
-            // texture must stay within the GPU's 16384-per-side limit. For
-            // frames wider/taller than 8192 (e.g. 8K VR), fall back to the
-            // Classic engine rather than failing.
-            guard width * 2 <= 16384, height * 2 <= 16384,
-                  MTLFXSpatialScalerDescriptor.supportsDevice(device) else {
+        guard wantNeural else {
+            neuralScaler = nil
+            neuralDownscaled = nil
+            return
+        }
+        if neuralSupported, neuralScaler == nil {
+            guard let pass = SpatialPass(device: device, input: PixelSize(width, height),
+                                         factor: 2, format: pixelFormat, hdr: hdrInput),
+                  let downscaled = makeTexture(width: width, height: height) else {
                 neuralSupported = false
                 return
             }
-            let descriptor = MTLFXSpatialScalerDescriptor()
-            descriptor.inputWidth = width
-            descriptor.inputHeight = height
-            descriptor.outputWidth = width * 2
-            descriptor.outputHeight = height * 2
-            descriptor.colorTextureFormat = pixelFormat
-            descriptor.outputTextureFormat = pixelFormat
-            descriptor.colorProcessingMode = hdrInput ? .hdr : .perceptual
-            guard let scaler = descriptor.makeSpatialScaler(device: device),
-                  let upscaled = makeTexture(width: width * 2, height: height * 2, renderTarget: true),
-                  let downscaled = makeTexture(width: width, height: height, renderTarget: false) else {
-                neuralSupported = false
-                return
-            }
-            neuralScaler = scaler
-            neuralUpscaled = upscaled
+            neuralScaler = pass
             neuralDownscaled = downscaled
         }
     }
 
-    private func makeTexture(width: Int, height: Int, renderTarget: Bool) -> MTLTexture? {
+    private func makeTexture(width: Int, height: Int) -> MTLTexture? {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: pixelFormat, width: width, height: height, mipmapped: false
         )
-        descriptor.usage = renderTarget ? [.shaderRead, .shaderWrite, .renderTarget]
-                                        : [.shaderRead, .shaderWrite]
+        descriptor.usage = [.shaderRead, .shaderWrite]
         descriptor.storageMode = .private
         return device.makeTexture(descriptor: descriptor)
     }

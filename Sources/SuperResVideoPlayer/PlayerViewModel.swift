@@ -4,14 +4,6 @@ import UniformTypeIdentifiers
 import Speech
 import SuperResCore
 
-/// Which implementation the AI Image Enhancer uses.
-enum EnhancerEngine: String, CaseIterable, Identifiable {
-    case classic   // adaptive denoise + sharpen kernel (cheapest)
-    case neural    // MetalFX supersampling (2x → area average)
-    case max       // Real-ESRGAN via Core ML — export only; playback previews with .neural
-    var id: String { rawValue }
-}
-
 /// Owns the libmpv playback engine (`MPVPlayer`), exposes playback state to
 /// SwiftUI, and vends decoded video frames to the Metal renderer. mpv plays
 /// every container/codec its bundled ffmpeg supports (MKV, WebM, FLAC, ...)
@@ -120,7 +112,9 @@ final class PlayerViewModel: ObservableObject {
     /// Color characteristics of the current video (HDR vs SDR, bit depth).
     /// Surfaced so the user knows whether an HDR source is passed through to
     /// an HDR-capable display or tone-mapped for SDR output.
-    @Published private(set) var colorInfo: MPVPlayer.ColorInfo?
+    @Published private(set) var colorInfo: MPVPlayer.ColorInfo? {
+        didSet { if oldValue?.isHDR != colorInfo?.isHDR { menuState.changed() } }
+    }
 
     /// True while the HDR signal is being passed through to the display
     /// rather than tone-mapped. Drives the layer's colour space.
@@ -133,7 +127,7 @@ final class PlayerViewModel: ObservableObject {
         guard let colorInfo, colorInfo.isHDR else { return nil }
         return hdrOutputActive
             ? "\(colorInfo.description) — HDR output"
-            : "\(colorInfo.description) — SDR software output (HDR colour mapping unverified)"
+            : "\(colorInfo.description) — SDR software output · Picture enhancement and scaling off · HDR colour mapping unverified"
     }
 
     /// One-line description of whatever long-running background work is in
@@ -145,6 +139,7 @@ final class PlayerViewModel: ObservableObject {
     /// resolution and real vs. synthesized frame counts — ground truth that
     /// Super Resolution / frame interpolation are actually running.
     @Published var pipelineStatus: String?
+    @Published var currentPicture: PictureReadout?
 
     // MARK: Video export state
 
@@ -161,22 +156,22 @@ final class PlayerViewModel: ObservableObject {
     private var exportImporter: MediaImporter?
 
     /// AI Image Enhancer: same-resolution cleanup applied before Super
-    /// Resolution. See `EnhancerEngine` for the three implementations.
+    /// Resolution. Auto decisions are scoped to the current frame source.
     /// These enhancement/quality settings persist across launches (see
     /// `Defaults` and `restoreSettings()`).
-    @Published var imageEnhancementEnabled = false {
+    @Published var imageEnhancementEnabled = true {
         didSet {
             preferences.set(imageEnhancementEnabled, .imageEnhancementEnabled)
             if oldValue != imageEnhancementEnabled { menuState.changed() }
         }
     }
-    @Published var enhancementEngine: EnhancerEngine = .classic {
+    @Published var enhancementEngine: ImageMode = .auto {
         didSet {
             preferences.set(enhancementEngine.rawValue, .enhancementEngine)
             if oldValue != enhancementEngine { menuState.changed() }
         }
     }
-    @Published var enhancementStrength: Double = 0.5 {
+    @Published var enhancementStrength: Double = 0.65 {
         didSet { preferences.set(enhancementStrength, .enhancementStrength) }
     }
 
@@ -188,12 +183,42 @@ final class PlayerViewModel: ObservableObject {
         }
     }
 
-    /// Target upscale factor applied by MetalFX when Super Resolution is on.
-    @Published var upscaleFactor: Double = 1.5 {
-        didSet {
-            preferences.set(upscaleFactor, .upscaleFactor)
-            if oldValue != upscaleFactor { menuState.changed() }
+    var imageMode: ImageMode {
+        get { imageEnhancementEnabled ? enhancementEngine : .off }
+        set {
+            if newValue != .off { enhancementEngine = newValue }
+            imageEnhancementEnabled = newValue != .off
         }
+    }
+
+    @Published private var scaleWhenEnabled: ScaleMode = .auto {
+        didSet {
+            preferences.set(scaleWhenEnabled.rawValue, .scaleMode)
+            if oldValue != scaleWhenEnabled { menuState.changed() }
+        }
+    }
+
+    var resolutionMode: ScaleMode {
+        get { superResolutionEnabled ? scaleWhenEnabled : .off }
+        set {
+            if newValue != .off { scaleWhenEnabled = newValue }
+            superResolutionEnabled = newValue != .off
+        }
+    }
+
+    // A fixed numeric choice always selects a manual tier. The enabled
+    // state remains independent, including when restoring old preferences.
+    var upscaleFactor: Double {
+        get { scaleWhenEnabled.factor ?? 1 }
+        set {
+            if let mode = ScaleMode.allCases.first(where: { $0.factor == newValue && $0 != .off }) {
+                scaleWhenEnabled = mode
+            }
+        }
+    }
+
+    var pictureRequest: PictureRequest {
+        PictureRequest(image: imageMode, scale: resolutionMode, strength: enhancementStrength)
     }
 
     /// AI Frame Interpolation smoothing multiplier: 1 = off, 2 = one
@@ -207,7 +232,17 @@ final class PlayerViewModel: ObservableObject {
     }
 
     /// Set by `Renderer` if MetalFX spatial scaling is unsupported on this GPU.
-    @Published var superResolutionUnsupported = false
+    @Published var superResolutionUnsupported = false {
+        didSet { if oldValue != superResolutionUnsupported { menuState.changed() } }
+    }
+
+    private let hasMaxModel = NeuralEnhancer.isModelAvailable
+    var maxAvailable: Bool { hasMaxModel && canProcessLocalFile && colorInfo?.isHDR != true }
+    var maxHelp: String {
+        if !hasMaxModel { return "Max is for local export and requires the optional Real-ESRGAN model. Playback previews Neural." }
+        if !canProcessLocalFile { return "Max requires a local video for export. Playback previews Neural." }
+        return "Max uses Real-ESRGAN only during export. Playback previews Neural."
+    }
 
     /// Set by `Renderer` if the native MTLFXFrameInterpolator is unavailable
     /// (interpolation still works via the custom warp fallback).
@@ -324,7 +359,7 @@ final class PlayerViewModel: ObservableObject {
     /// Keys + typed accessors for the settings that persist across launches.
     private enum Key: String {
         case imageEnhancementEnabled, enhancementEngine, enhancementStrength
-        case superResolutionEnabled, upscaleFactor, frameInterpolationMultiplier
+        case superResolutionEnabled, upscaleFactor, scaleMode, frameInterpolationMultiplier
         case volume, subtitleLanguage
     }
 
@@ -355,19 +390,20 @@ final class PlayerViewModel: ObservableObject {
         if preferences.has(.imageEnhancementEnabled) {
             imageEnhancementEnabled = preferences.bool(.imageEnhancementEnabled)
         }
-        if let raw = preferences.string(.enhancementEngine), let engine = EnhancerEngine(rawValue: raw) {
+        if let raw = preferences.string(.enhancementEngine), let engine = ImageMode(rawValue: raw), engine != .off {
             enhancementEngine = engine
         }
         if preferences.has(.enhancementStrength) {
-            enhancementStrength = preferences.double(.enhancementStrength)
+            let value = preferences.double(.enhancementStrength)
+            enhancementStrength = value.isFinite ? min(1, max(0, value)) : 0.65
         }
         if preferences.has(.superResolutionEnabled) {
             superResolutionEnabled = preferences.bool(.superResolutionEnabled)
         }
-        if preferences.has(.upscaleFactor) {
-            // Guard against a value outside the picker's options.
-            let saved = preferences.double(.upscaleFactor)
-            if [1.3, 1.5, 2.0].contains(saved) { upscaleFactor = saved }
+        if let raw = preferences.string(.scaleMode), let mode = ScaleMode(rawValue: raw), mode != .off {
+            scaleWhenEnabled = mode
+        } else if preferences.has(.upscaleFactor) {
+            upscaleFactor = preferences.double(.upscaleFactor)
         }
         if preferences.has(.frameInterpolationMultiplier) {
             let saved = preferences.integer(.frameInterpolationMultiplier)
@@ -764,6 +800,7 @@ final class PlayerViewModel: ObservableObject {
         }
         mpv.stop()
         pipelineStatus = nil
+        currentPicture = nil
         embeddedSubtitleText = ""
         metrics = PlaybackMetrics()
         guard source.isStream, shouldRetry, let delay = settings.retryDelay(after: retryAttempt) else {
@@ -825,6 +862,7 @@ final class PlayerViewModel: ObservableObject {
         isScrubbing = false
         embeddedSubtitleText = ""
         pipelineStatus = nil
+        currentPicture = nil
         currentTime = 0
         duration = 0
         playbackErrorMessage = nil
@@ -1107,7 +1145,8 @@ final class PlayerViewModel: ObservableObject {
             enhancementStrength: enhancementStrength,
             durationLimitSeconds: durationLimit,
             // Export the audio track the user selected in the Audio picker.
-            audioTrackIndex: selectedAudioStreamIndex
+            audioTrackIndex: selectedAudioStreamIndex,
+            automaticScale: resolutionMode == .auto
         )
         let exporter = VideoExporter()
         videoExporter = exporter

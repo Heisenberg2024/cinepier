@@ -227,3 +227,25 @@ kernel void blendEnhancementKernel(texture2d<float, access::read> original [[tex
     output.write(float4(mix(original.read(gid).rgb, enhanced.read(gid).rgb,
                             saturate(strength)), 1.0), gid);
 }
+
+/// 64 by 36 probe cells, sampled from the unprocessed source at low cadence.
+/// Two counters distinguish uniform frames, textured scenes and flat fills
+/// with crisp contours. Use the same normalized spacing for all resolutions.
+kernel void sampleDetailKernel(texture2d<float, access::read> source [[texture(0)]],
+                               device atomic_uint *counts [[buffer(0)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    uint2 size = uint2(source.get_width(), source.get_height());
+    uint2 pos = min(size - 1, uint2((float2(gid) + 0.5) * float2(size) / float2(64, 36)));
+    uint2 step = max(uint2(1), size / uint2(320, 180));
+    uint2 first = max(pos, step) - step;
+    uint2 last = min(size - 1, pos + step);
+    float3 center = source.read(pos).rgb;
+    float3 dx = max(abs(center - source.read(uint2(first.x, pos.y)).rgb),
+                    abs(center - source.read(uint2(last.x, pos.y)).rgb));
+    float3 dy = max(abs(center - source.read(uint2(pos.x, first.y)).rgb),
+                    abs(center - source.read(uint2(pos.x, last.y)).rgb));
+    float3 delta = max(dx, dy);
+    float contrast = max(max(delta.r, delta.g), delta.b);
+    if (contrast < 0.025) atomic_fetch_add_explicit(&counts[0], 1u, memory_order_relaxed);
+    if (contrast > 0.19) atomic_fetch_add_explicit(&counts[1], 1u, memory_order_relaxed);
+}

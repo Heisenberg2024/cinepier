@@ -48,6 +48,77 @@ private final class GPUFrames: @unchecked Sendable {
 }
 
 extension NetworkPlaybackTests {
+    func testAutomaticScaleFollowsScreensWithoutReloadingOrRebuildingForEveryResize() async throws {
+        let base = try server()
+        guard let device = MTLCreateSystemDefaultDevice(),
+              MTLFXSpatialScalerDescriptor.supportsDevice(device) else { throw XCTSkip("Needs MetalFX") }
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        let renderer = Renderer(device: device, playerViewModel: model)
+        let view = makeView(device, width: 1600, height: 900)
+        view.delegate = renderer
+        model.imageMode = .auto
+        model.resolutionMode = .auto
+        model.load(try MediaSource(network: base + "/clip.mp4"), remember: false, startPaused: true)
+        try await waitFor("initial paused frame") { model.mpv.latestFrame != nil && model.playbackState == .paused }
+        let startup = try XCTUnwrap(model.mpv.latestFrame)
+        let id = model.mediaSource?.id
+        // Establish an idle baseline after mpv's first loaded and subtitle
+        // redraws, without any display or renderer setting changes.
+        var lastChange = CACurrentMediaTime(), serial = startup.serial
+        try await waitFor("stable initial mpv image") {
+            guard let frame = model.mpv.latestFrame else { return false }
+            if frame.serial != serial {
+                serial = frame.serial
+                lastChange = CACurrentMediaTime()
+                print("AUTO initial serial=\(frame.serial) redraw=\(frame.redraw) media=\(model.mpv.playbackTime)")
+            }
+            return CACurrentMediaTime() - lastChange >= 0.3
+        }
+        XCTAssertEqual(model.mpv.latestFrame?.generation, startup.generation)
+        let time = model.mpv.playbackTime
+        func draw() {
+            renderer.sync(with: model)
+            view.draw()
+        }
+        func waitForSize(_ width: Int) async throws {
+            try await waitFor("processed size \(width)") {
+                draw()
+                return model.currentPicture?.output.width == width
+            }
+        }
+        try await waitForSize(1280)
+        let first = try XCTUnwrap(model.currentPicture)
+        XCTAssertEqual(first.plan.engine, .classic)
+        XCTAssertEqual(first.scalerCreations, 1)
+        for i in 0..<12 {
+            renderer.setDisplay(DisplayGeometry(screen: PixelSize(i % 2 == 0 ? 640 : 960, 540)))
+            draw()
+        }
+        renderer.setDisplay(DisplayGeometry(screen: PixelSize(960,540)))
+        try await waitForSize(960)
+        XCTAssertEqual(model.currentPicture?.scalerCreations, 2)
+        renderer.setDisplay(DisplayGeometry(screen: PixelSize(640,360)))
+        try await waitForSize(640)
+        model.resolutionMode = .x13
+        try await waitForSize(832)
+        XCTAssertEqual(model.currentPicture?.scalerCreations, 3)
+        model.imageMode = .neural
+        try await waitFor("manual Neural") {
+            draw()
+            return model.currentPicture?.plan.engine == .neural
+        }
+        XCTAssertEqual(model.currentPicture?.scalerCreations, 3)
+        XCTAssertEqual(model.mpv.latestFrame?.serial, serial)
+        XCTAssertEqual(model.mpv.latestFrame?.generation, startup.generation)
+        XCTAssertEqual(model.mpv.playbackTime, time, accuracy: 0.001)
+        XCTAssertEqual(model.mediaSource?.id, id)
+        XCTAssertEqual(model.playbackState, .paused)
+        model.closeMedia()
+        draw()
+        XCTAssertNil(model.currentPicture)
+    }
+
     func testClassicWarpAndCacheResetOnNetworkSwitch() async throws {
         let base = try server()
         let model = try makeModel()

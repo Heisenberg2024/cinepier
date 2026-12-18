@@ -246,72 +246,7 @@ struct ContentView: View {
 
             Divider()
 
-            HStack {
-                Toggle("AI Image Enhancer", isOn: $playerViewModel.imageEnhancementEnabled)
-
-                Spacer()
-
-                Picker("Engine", selection: $playerViewModel.enhancementEngine) {
-                    Text("Classic").tag(EnhancerEngine.classic)
-                    Text("Neural").tag(EnhancerEngine.neural)
-                    Text("Max").tag(EnhancerEngine.max)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 190)
-                .disabled(!playerViewModel.imageEnhancementEnabled)
-
-                Slider(value: $playerViewModel.enhancementStrength, in: 0...1)
-                    .frame(width: 110)
-                    .disabled(!playerViewModel.imageEnhancementEnabled)
-                Text("\(Int(playerViewModel.enhancementStrength * 100))%")
-                    .font(.caption)
-                    .monospacedDigit()
-                    .frame(width: 36, alignment: .trailing)
-            }
-
-            if playerViewModel.imageEnhancementEnabled && playerViewModel.enhancementEngine == .max {
-                Text(NeuralEnhancer.isModelAvailable
-                     ? "Max (Real-ESRGAN) applies during export — playback previews with the Neural engine."
-                     : "Max needs an optional Real-ESRGAN model that isn't installed. Use Classic or Neural, which need nothing extra.")
-                    .font(.caption)
-                    .foregroundStyle(NeuralEnhancer.isModelAvailable ? Color.secondary : Color.orange)
-            }
-
-            HStack {
-                Toggle("Super Resolution", isOn: $playerViewModel.superResolutionEnabled)
-
-                Spacer()
-
-                Text("Scale:")
-                    .foregroundStyle(.secondary)
-                Picker("Scale", selection: $playerViewModel.upscaleFactor) {
-                    Text("1.3x").tag(1.3)
-                    Text("1.5x").tag(1.5)
-                    Text("2.0x").tag(2.0)
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 220)
-                .disabled(!playerViewModel.superResolutionEnabled)
-            }
-
-            if playerViewModel.superResolutionUnsupported {
-                Text("Not supported on this Mac's GPU — the toggle above has no effect.")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-
-            HStack {
-                Text("AI Frame Interpolation")
-                Spacer()
-                Picker("Smoothing", selection: $playerViewModel.frameInterpolationMultiplier) {
-                    Text("Off").tag(1)
-                    Text("2x").tag(2)
-                    Text("3x").tag(3)
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 220)
-            }
+            PictureControls(model: playerViewModel)
 
             if playerViewModel.frameInterpolationMultiplier > 1 && playerViewModel.nativeFrameInterpolationUnsupported {
                 Text("Native MetalFX interpolation isn't supported here — using the custom warp fallback instead.")
@@ -548,33 +483,8 @@ struct SettingsMenuContent: View {
         }
 
         // --- Enhancement pipeline ----------------------------------------
-        Toggle("AI Image Enhancer", isOn: Binding(
-            get: { viewModel.imageEnhancementEnabled },
-            set: { viewModel.imageEnhancementEnabled = $0 }
-        ))
-        Picker("Enhancer Engine", selection: Binding(
-            get: { viewModel.enhancementEngine },
-            set: { viewModel.enhancementEngine = $0 }
-        )) {
-            Text("Classic").tag(EnhancerEngine.classic)
-            Text("Neural").tag(EnhancerEngine.neural)
-            Text("Max").tag(EnhancerEngine.max)
-        }
-        .disabled(!viewModel.imageEnhancementEnabled)
-
-        Toggle("Super Resolution", isOn: Binding(
-            get: { viewModel.superResolutionEnabled },
-            set: { viewModel.superResolutionEnabled = $0 }
-        ))
-        Picker("Upscale Factor", selection: Binding(
-            get: { viewModel.upscaleFactor },
-            set: { viewModel.upscaleFactor = $0 }
-        )) {
-            Text("1.3x").tag(1.3)
-            Text("1.5x").tag(1.5)
-            Text("2.0x").tag(2.0)
-        }
-        .disabled(!viewModel.superResolutionEnabled)
+        ImageModePicker(model: viewModel)
+        ScaleModePicker(model: viewModel)
 
         Picker("AI Frame Interpolation", selection: Binding(
             get: { viewModel.frameInterpolationMultiplier },

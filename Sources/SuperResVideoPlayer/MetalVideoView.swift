@@ -1,4 +1,5 @@
 import SwiftUI
+import SuperResCore
 import MetalKit
 
 /// Bridges an MTKView (driven by `Renderer`) into SwiftUI.
@@ -23,8 +24,8 @@ struct MetalVideoView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> MTKView {
-        let view = MTKView()
-        view.device = context.coordinator.device
+        let view = VideoSurface(frame: .zero, device: context.coordinator.device)
+        view.renderer = context.coordinator
         view.delegate = context.coordinator
         // Must match Renderer's render-pipeline colour attachment.
         // NOT PipelineFormat.metal — CAMetalLayer rejects rgba16Unorm.
@@ -94,6 +95,62 @@ struct MetalVideoView: NSViewRepresentable {
         }
     }
 
+}
+
+/// AppKit owns the screen and coordinate transforms. Publish a small value
+/// snapshot on changes instead of reading NSScreen in every draw callback.
+final class VideoSurface: MTKView {
+    weak var renderer: Renderer?
+    private var notifications: [NSObjectProtocol] = []
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        removeObservers()
+        guard let window else { return }
+        let names: [Notification.Name] = [NSWindow.didChangeScreenNotification,
+                                          NSWindow.didEnterFullScreenNotification,
+                                          NSWindow.didExitFullScreenNotification,
+                                          NSApplication.didChangeScreenParametersNotification]
+        for name in names {
+            let owner = name == NSApplication.didChangeScreenParametersNotification ? nil : window
+            notifications.append(NotificationCenter.default.addObserver(forName: name, object: owner, queue: .main) {
+                [weak self] _ in self?.publishDisplay()
+            })
+        }
+        publishDisplay()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        publishDisplay()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        publishDisplay()
+    }
+
+    private func publishDisplay() {
+        guard let window, let screen = window.screen else { return }
+        var pixels: PixelSize?
+        if let number = screen.deviceDescription[.init("NSScreenNumber")] as? NSNumber,
+           let mode = CGDisplayCopyDisplayMode(number.uint32Value) {
+            pixels = PixelSize(mode.pixelWidth, mode.pixelHeight)
+        }
+        renderer?.setDisplay(DisplayGeometry(screen: pixels, points: bounds.size,
+                                              backing: window.backingScaleFactor,
+                                              fullScreen: window.styleMask.contains(.fullScreen),
+                                              maximumFPS: screen.maximumFramesPerSecond))
+    }
+
+    private func removeObservers() {
+        notifications.forEach { NotificationCenter.default.removeObserver($0) }
+        notifications.removeAll()
+    }
+
+    deinit {
+        notifications.forEach { NotificationCenter.default.removeObserver($0) }
+    }
 }
 
 /// Holds the single `Renderer` for the app so SwiftUI rebuilding the video
