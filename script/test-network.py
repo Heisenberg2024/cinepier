@@ -23,7 +23,7 @@ PROFILES = [(720, 24), (1080, 24), (1080, 30), (1080, 60), (1440, 30), (1440, 60
             (2160, 24), (2160, 30), (2160, 60)]
 
 
-def fixtures(directory, soak=0, matrix=False, auto_height=None):
+def fixtures(directory, soak=0, matrix=False, auto_height=None, auto_rate=None):
     def ffmpeg(*args):
         subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", *args],
                        check=True, cwd=directory)
@@ -82,7 +82,7 @@ def fixtures(directory, soak=0, matrix=False, auto_height=None):
         # Loop packets, not a playback list. This exercises one continuous
         # demuxer session, including eviction, without reinitializing the GPU.
         height = auto_height or 720
-        rate = 24 if height == 720 else 30
+        rate = auto_rate or (24 if height == 720 else 30)
         pattern = f"testsrc2=size={height * 16 // 9}x{height}:rate={rate}:duration=8"
         if auto_height:
             # Low-contrast fine texture exercises the general preset, while
@@ -275,11 +275,14 @@ def main():
     args = sys.argv[1:]
     soak = 0
     matrix = None
-    auto_height = None
+    auto_height = auto_rate = None
     if args[:1] in (["--auto-displays"], ["--auto-fullscreen"]):
-        if len(args) > 2 or (len(args) == 2 and args[1] not in ("720", "1080", "1440", "2160")):
-            raise SystemExit("Use --auto-displays or --auto-fullscreen [720|1080|1440|2160]")
-        auto_height = int(args[1]) if len(args) == 2 else 1080
+        if len(args) > 3 or any(not re.fullmatch(r"[0-9]{2,4}", arg) for arg in args[1:]):
+            raise SystemExit("Use --auto-displays or --auto-fullscreen [height [fps]]")
+        auto_height = int(args[1]) if len(args) >= 2 else 1080
+        auto_rate = int(args[2]) if len(args) == 3 else (24 if auto_height == 720 else 30)
+        if (auto_height, auto_rate) not in PROFILES:
+            raise SystemExit("Choose a display profile from " + str(PROFILES))
         args = [args[0].replace("--auto-", "--")]
     elif args[:1] == ["--auto-soak"]:
         auto_height = 1080
@@ -300,7 +303,7 @@ def main():
         args = ["--filter", "NetworkPlaybackTests.testContinuousNetworkPlayback"]
     with tempfile.TemporaryDirectory(prefix="srv-test-") as temp:
         directory = Path(temp)
-        fixtures(directory, 60 if displays else soak, matrix, auto_height)
+        fixtures(directory, 60 if displays else soak, matrix, auto_height, auto_rate)
         # Keep the temporary key outside the directory served over HTTP.
         with tempfile.TemporaryDirectory() as tls_dir, \
                 ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, \
@@ -341,6 +344,8 @@ def main():
             env["PKG_CONFIG_PATH"] = os.pathsep.join(filter(None, [archive_pc, env.get("PKG_CONFIG_PATH")]))
             if auto_height:
                 env["SRV_AUTO_HEIGHT"] = str(auto_height)
+            if auto_rate:
+                env["SRV_AUTO_RATE"] = str(auto_rate)
             if displays:
                 env["SRV_WINDOW_TEST"] = "fullscreen" if fullscreen else "window"
             if soak:

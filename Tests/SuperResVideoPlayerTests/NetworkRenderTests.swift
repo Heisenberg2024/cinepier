@@ -958,7 +958,9 @@ extension NetworkPlaybackTests {
                 let picture = try XCTUnwrap(model.currentPicture)
                 let processed = final.processed - initial.processed
                 let cost = processed > 0 ? String(format: "%.3f", 1000 * (final.processedSeconds - initial.processedSeconds) / Double(processed)) : "N/A"
-                let details = "source=\(picture.input.width)x\(picture.input.height) " +
+                let nominal = try XCTUnwrap(model.mpv.latestFrame?.nominalInterval)
+                let sourceFPS = 1 / nominal
+                let details = "fps=\(sourceFPS) source=\(picture.input.width)x\(picture.input.height) " +
                     "output=\(final.width)x\(final.height) image=\(picture.plan.engine.rawValue) " +
                     "strength=\(picture.plan.strength) scale=\(picture.plan.scale) load=\(picture.load) " +
                     "lines=\(picture.plan.lineArt) scalers=\(picture.scalerCreations) compare=\(model.compareMode) processingMs=\(cost)"
@@ -970,8 +972,10 @@ extension NetworkPlaybackTests {
                 if let autoHeight {
                     XCTAssertEqual(picture.input, PixelSize(autoHeight * 16 / 9, autoHeight))
                     let canvas = PixelSize(min(Int(size.width), mode.pixelWidth), min(Int(size.height), mode.pixelHeight))
+                    let requestedFPS = env["SRV_AUTO_RATE"].flatMap(Double.init) ?? (autoHeight == 720 ? 24 : 30)
+                    XCTAssertEqual(sourceFPS, requestedFPS, accuracy: 0.01)
                     let expected = PicturePlan.resolve(model.pictureRequest, source: picture.input, canvas: canvas,
-                                                       fullScreen: fullscreen, fps: autoHeight == 720 ? 24 : 30,
+                                                       fullScreen: fullscreen, fps: sourceFPS,
                                                        load: picture.load, metalFX: MTLFXSpatialScalerDescriptor.supportsDevice(device),
                                                        lineArt: picture.plan.lineArt)
                     XCTAssertEqual(picture.plan, expected)
