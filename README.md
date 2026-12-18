@@ -8,6 +8,8 @@ enhancement pipeline for local and streaming video.
   Format support depends on the installed or bundled mpv and FFmpeg builds.
 - **AI Image Enhancer** — clean up and reconstruct detail *without changing
   resolution*, applied before Super Resolution.
+  - **Auto** picks Classic, Neural or a bypass and caps the selected
+    strength according to content and workload.
   - **Classic** — one compute pass for edge-aware denoise and contrast-adaptive
     sharpening.
   - **Neural** uses MetalFX spatial scaling at 2x, area averaging back
@@ -16,8 +18,10 @@ enhancement pipeline for local and streaming video.
   - **Max** — Real-ESRGAN (`realesr-animevideov3`) via Core ML, **export
     only**. To install the model, run
     `bash convert-model.sh`.
-- **Super Resolution** — real-time upscaling (1.3x / 1.5x / 2.0x) with
-  Apple's **MetalFX Spatial Scaler**.
+- **Super Resolution** uses Apple's **MetalFX Spatial Scaler** at 1.3×,
+  1.5× or 2×. Auto follows the window and display, including Retina pixels.
+- **Compare** the original and enhanced picture with the **V** key or a
+  draggable horizontal or vertical divider. See [Picture controls](#picture-controls).
 - **AI Frame Interpolation** — 2x/3x motion smoothing uses Vision optical
   flow to drive Apple's native **MTLFXFrameInterpolator** (2x midpoints) or a
   custom motion-compensated warp kernel (3x, and fallback).
@@ -44,6 +48,58 @@ enhancement pipeline for local and streaming video.
 - A live **pipeline stats** readout (input→output resolution, real vs.
   synthesized frames per second, which interpolation engine is active) so
   you can verify the enhancements are actually running.
+
+## Picture controls
+
+New installations start with **Auto** for Image Enhancement and Super
+Resolution. Existing manual choices are preserved. Each control can be set
+independently without reloading the movie. Motion stays at its own setting.
+
+- **Off** bypasses the selected stage. **Auto** chooses an available engine
+  and treats **Limit** as a ceiling. **Strength** in manual mode blends the
+  complete enhancement with the original, including Neural reconstruction.
+  Zero bypasses image enhancement. Super Resolution can still be enabled.
+- Auto uses gentle Classic cleanup on low-resolution sources. For HD it can
+  use Neural. A sparse GPU check for flat regions with strong edges favors
+  lighter Classic settings on line drawings. This is a texture heuristic.
+  UHD normally skips image cleanup. The readout shows the active engine,
+  actual strength and processed size.
+- Auto scaling uses the video area in drawable pixels, the current display
+  mode, backing scale, window or fullscreen layout, source rate, playback
+  speed and load. It waits for a stable size before replacing a scaler.
+  Sustained missed input frames, slow GPU commands and thermal or memory
+  pressure reduce automatic processing. Recovery requires sustained headroom.
+- **Max (Export)** uses the optional Core ML model for local exports. Playback
+  previews Neural, with Classic fallback. Offline Auto freezes its choice for
+  the whole export. Automatic upscale targets fit within 3840×2160 or the
+  portrait equivalent. Larger originals keep their dimensions.
+
+For a **5120×2880** fullscreen drawable, these are the initial targets for
+16:9 sources with MetalFX and processing headroom. The final pass scales the
+processed image to fit the screen.
+
+| Source | Auto super resolution | Processed pixels |
+| --- | --- | --- |
+| 720p | 2× | 2560×1440 |
+| 1080p | 2× | 3840×2160 |
+| 1440p30 | 2× | 5120×2880 |
+| 1440p60 | 1.5× | 3840×2160 |
+| 2160p24 / 30 | 1.3× | 4992×2808 |
+| 2160p60 | Native | 3840×2160 |
+
+### Compare the same frame
+
+Hold **V** in the playback window for the original picture. Release it to
+return to the current comparison. **Compare** offers Enhanced, Original,
+Left / Right and Top / Bottom. Drag the divider across the picture. The
+original is on the left or above. Black bars stay outside the comparison.
+The Video menu and the picture's context menu also offer these modes.
+
+Both sides share the same decoded frame or motion-interpolated instant,
+viewport and color path. Original previews the picture before spatial
+processing. Motion continues and the enhanced result stays warm. Comparing
+does not alter saved choices or exported pixels. **All AI Off** switches off
+enhancement, scaling and interpolation together and saves those choices.
 
 ## Open a stream
 
@@ -189,9 +245,10 @@ libmpv (demux + decode + audio + A/V sync)
    └─ software render API → 16-bit RGBA CVPixelBuffer (MPVPlayer.swift, dedicated queue)
         └─ IOSurface → Metal texture              (PlaybackTextures.swift, MTKView draw loop)
              ├─ AI Frame Interpolation            (Vision optical flow → MetalFX / warp kernel)
+             ├─ keep original for comparison     (same temporal phase)
              ├─ Image enhancement                (Classic / Neural)
              ├─ MetalFX Super Resolution          (spatial scaler)
-             └─ draw to screen                    (full-screen triangle, Shaders.metal)
+             └─ compare and draw                  (one viewport in Shaders.metal)
 ```
 
 - `MPVPlayer` uses libmpv’s software render API on a dedicated queue.
@@ -204,7 +261,15 @@ libmpv (demux + decode + audio + A/V sync)
   pair. It reuses a generated picture when a later refresh asks for the
   same source pair and phase. Image enhancement and spatial scaling then
   process the selected picture. Closing or replacing media drops per-video
-  texture allocations on the render thread. Seeking keeps reusable targets.
+  texture allocations on the render thread. Seeking clears motion history
+  and depth targets while keeping compatible spatial scalers. The renderer
+  checks the media load before accepting a frame. Redraws and new inputs
+  have separate counters.
+- Auto measures GPU command duration for new work, skips cached draws
+  in its average and responds to missed frames and pressure. It waits for
+  a sustained change and applies a cooldown before recovery. The GPU number
+  includes presentation work on those commands. It does not measure power
+  or overall GPU utilization.
 - For local subtitles, FFmpeg extracts the selected audio track to a
   temporary mono 16 kHz WAV file. The app groups transcribed words into
   cues using pauses and line length. Translation processes eight cues
@@ -231,7 +296,9 @@ libmpv (demux + decode + audio + A/V sync)
 - The software video render path requests 16-bit RGBA with an 8-bit
   fallback. The display layer remains SDR. Source HDR metadata alone
   cannot establish the transfer function of software-rendered RGB.
-  HDR highlights and colors may be inaccurate.
+  Playback bypasses image enhancement and spatial upscaling for identified
+  HDR and while color metadata is pending. HDR highlights and colors may
+  be inaccurate. This build makes no HDR or Dolby Vision passthrough claim.
 
 ## File map
 
@@ -256,6 +323,12 @@ Sources/SuperResVideoPlayer/
   MPVPlayer.swift              — libmpv embedding (render queue, event thread)
   MetalVideoView.swift         — NSViewRepresentable hosting the MTKView
   Renderer.swift               — frame history, interpolation routing, SR, stats, draw
+  AdaptivePicture.swift        — live decisions using SuperResCore/PicturePolicy.swift
+  PictureFeedback.swift        — GPU completion timing, pressure and edge samples
+  SpatialPass.swift            — validated MetalFX scaler and target texture
+  VideoPresentation.swift      — same-frame comparison and aspect-fit viewport
+  PictureControls.swift        — shared menu choices and native segments
+  ComparisonControls.swift     — accessible divider and comparison labels
   PlaybackTextures.swift       — bounded IOSurface bindings and GPU source lifetime
   FrameInterpolator.swift      — MTLFXFrameInterpolator wrapper (2x midpoints)
   OpticalFlow.swift            — Vision optical flow → Metal motion texture (playback)
@@ -288,8 +361,9 @@ included in this repository or in `make-dist.sh` bundles.
 
 ## Regression checks
 
-[Phase 1 validation on M3 Max](Validation/Phase1/README.md) includes measured
-playback, display and continuous-run data with the conditions of each test.
+[Picture and comparison tests on M3 Max](Validation/Phase2/README.md)
+cover GPU output, display changes and Auto playback. The
+[network baseline](Validation/Phase1/README.md) remains available separately.
 
 ```sh
 bash run-tests.sh
@@ -299,9 +373,13 @@ python3 script/test-network.py --matrix full
 python3 script/test-network.py --matrix motion
 python3 script/test-network.py --displays
 python3 script/test-network.py --fullscreen
+python3 script/test-network.py --matrix auto
+python3 script/test-network.py --auto-displays 1080
+python3 script/test-network.py --auto-fullscreen 1440 60
+python3 script/test-network.py --auto-soak 1800
 ```
 
-The loopback suite uses Python 3, ffmpeg with H.264 encoding and OpenSSL
+The loopback suite uses Python 3, ffmpeg with H.264 encoding, ffprobe and OpenSSL
 with `req -addext` support. The test certificates live in a temporary
 directory outside the served files and never enter the system trust store.
 
@@ -321,7 +399,7 @@ To repeat the focused Release checks for the player, Metal and export, run
 
 ```sh
 python3 script/test-network.py --configuration release --filter \
-  'PlaybackTextureTests|InterpolationPixelTests|NetworkPlaybackTests.test(DirectPlaybackCapabilities|LiveHLS|ReleaseWorkingSet|NetworkRenderer|ReplaceStalled|OnlyLatestPaused|WebsiteSwitches|DefaultTLS|HTTPS|TrustedTLS|UntrustedTLS)|RegressionTests.test(LocalInterpolation|GPUExport)'
+  'PlaybackTextureTests|InterpolationPixelTests|EnhancementStrengthTests|PicturePolicyTests|PictureSettingsTests|AutoQualityTests|ComparisonTests|NetworkPlaybackTests.test(AutomaticScale|Comparison|ClassicWarp|FailedMotion|TurningMotion|NetworkHDR|PausedProcessing|DirectPlaybackCapabilities|LiveHLS|ReleaseWorkingSet|NetworkRenderer|ReplaceStalled|OnlyLatestPaused|WebsiteSwitches|DefaultTLS|HTTPS|TrustedTLS|UntrustedTLS)|RegressionTests.test(AutomaticLocal|LocalInterpolation|GPUExport|MPVFrameClock)'
 ```
 
 The matrix compares a local file with the same file over HTTP at 720p24,
@@ -338,6 +416,17 @@ The display commands opt into visible tests on attached displays.
 display. Both play silent local and HTTP samples and count nonzero Metal
 presentation timestamps separately from generated frames. The tests do
 not change display settings, system volume or power state.
+
+Use `--matrix auto` for Auto alone at 60 scheduled draws per second and
+Auto with 2× motion at 120. This uses the same flat, high-contrast test
+pattern as the manual runs. The visible `--auto-displays` and
+`--auto-fullscreen` variants take a height and optional source frame
+rate from the same nine profiles. Defaults are 720p24 or 30 fps at other
+heights, with 1080p30 if neither argument is provided. They add fine
+texture and split comparison. The fullscreen test also checks V press,
+release and cancellation in its own window. `--auto-soak 1800` uses
+1080p30, Auto enhancement and SR, 2× motion and a 5K offscreen drawable
+at 60 scheduled draws per second. It checks both media and wall time.
 
 The test script sets the Homebrew libarchive search path. The suite covers
 transactional export replacement, cancellation, container sniffing, unknown-duration

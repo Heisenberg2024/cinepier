@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Adaptive picture and comparison
+
+- Added independent Auto choices for image enhancement and MetalFX scaling.
+  The player considers display pixels, video size, frame rate, actual GPU
+  time, missed frames and system pressure. Existing manual choices survive
+  the update. Auto export fixes the scale once from source dimensions.
+- Made strength blend the entire Classic or Neural result and reduced
+  sharpening around high-contrast lines and before a second scaling pass.
+  Max remains a local export option with the optional Core ML model.
+- Added hold-V preview, draggable left/right and top/bottom comparison
+  and a single control to disable the three picture and motion effects.
+  Both sides share one motion phase and color path.
+- Guarded rendering against stale loads, repeat-frame overcounting and
+  failed GPU commands. Motion textures are released on disable and seek.
+  HDR and pending color information bypass spatial enhancements.
+- Added GPU pixel checks, resource recovery cases, fixed-size export tests,
+  Retina display transitions and a continuous Auto playback test.
+
 ### Network playback
 
 - Added a common media source model for local files, mounted files, direct URLs,
