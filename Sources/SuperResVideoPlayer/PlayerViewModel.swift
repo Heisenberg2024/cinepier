@@ -79,6 +79,17 @@ final class PlayerViewModel: ObservableObject {
     var canPlayPause: Bool { isLoaded }
     var canSeek: Bool { isLoaded && duration > 0 && seekable }
     var canProcessLocalFile: Bool { isLoaded && duration > 0 && currentVideoURL != nil }
+    /// Output headroom and the SDR preview do not change source encoding.
+    /// Remember an HDR segment even when playback returns to SDR.
+    @Published private var sourceExportRestriction: String? {
+        didSet { if oldValue != sourceExportRestriction { menuState.changed() } }
+    }
+    var videoExportRestriction: String? {
+        guard mediaSource?.localFile != nil else { return localOnlyReason }
+        if let sourceExportRestriction { return sourceExportRestriction }
+        guard canProcessLocalFile, colorInfo != nil else { return "Waiting for video and color information." }
+        return nil
+    }
     var localOnlyReason: String {
         mediaSource?.localFile == nil ? "Export and AI subtitle generation require a local file." : ""
     }
@@ -113,6 +124,9 @@ final class PlayerViewModel: ObservableObject {
     /// Source metadata is independent of what the active layer presented.
     @Published private(set) var colorInfo: MPVPlayer.ColorInfo? {
         didSet {
+            if colorInfo?.isHDR == true, sourceExportRestriction == nil {
+                sourceExportRestriction = VideoExporter.hdrExportReason
+            }
             if oldValue?.bypassSDREffects != colorInfo?.bypassSDREffects { menuState.changed() }
             if let oldValue, let colorInfo, oldValue.sameEncoding(as: colorInfo) { return }
             if actualOutput != nil {
@@ -290,8 +304,9 @@ final class PlayerViewModel: ObservableObject {
     }
 
     private let hasMaxModel = NeuralEnhancer.isModelAvailable
-    var maxAvailable: Bool { hasMaxModel && canProcessLocalFile && colorInfo?.isHDR != true }
+    var maxAvailable: Bool { hasMaxModel && videoExportRestriction == nil }
     var maxHelp: String {
+        if let sourceExportRestriction { return sourceExportRestriction }
         if !hasMaxModel { return "Max is for local export and requires the optional Real-ESRGAN model. Playback previews Neural." }
         if !canProcessLocalFile { return "Max requires a local video for export. Playback previews Neural." }
         return "Max uses Real-ESRGAN only during export. Playback previews Neural."
@@ -884,6 +899,7 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func closeMedia() {
+        if isExportingVideo { cancelVideoExport() }
         mpv.stop()
         resetMedia()
     }
@@ -933,6 +949,7 @@ final class PlayerViewModel: ObservableObject {
         subtitleTracks = []
         currentAudioTrackID = 0
         currentSubtitleTrackID = 0
+        sourceExportRestriction = nil
         colorInfo = nil
         // A new video invalidates any subtitles (and in-flight
         // transcription) generated for the previous one.
@@ -1150,11 +1167,12 @@ final class PlayerViewModel: ObservableObject {
     /// to preview the current engine settings quickly.
     func exportEnhancedVideo(durationLimit: Double? = nil) {
         guard canProcessLocalFile, let source = currentVideoURL, !isExportingVideo else { return }
-        guard colorInfo?.isHDR != true else {
-            playbackErrorMessage = "HDR export is not supported yet because the export pipeline is SDR-only. Playback HDR handling is unaffected."
+        if let reason = videoExportRestriction {
+            playbackErrorMessage = reason
             return
         }
 
+        let selectedRequest = requestID
         let panel = NSSavePanel()
         let baseName = (videoTitle as NSString).deletingPathExtension
         let stem = baseName.isEmpty ? "Enhanced" : baseName
@@ -1168,12 +1186,15 @@ final class PlayerViewModel: ObservableObject {
         panel.allowedContentTypes = [.mpeg4Movie]
 
         panel.begin { [weak self] response in
-            guard let self, response == .OK, let destination = panel.url else { return }
-            self.startVideoExport(source: source, destination: destination, durationLimit: durationLimit)
+            guard let self, response == .OK, let destination = panel.url,
+                  !self.isExportingVideo, self.requestID == selectedRequest,
+                  self.currentVideoURL == source else { return }
+            self.startVideoExport(to: destination, durationLimit: durationLimit)
         }
     }
 
-    private func startVideoExport(source: URL, destination: URL, durationLimit: Double? = nil) {
+    func startVideoExport(to destination: URL, durationLimit: Double? = nil) {
+        guard canProcessLocalFile, let source = currentVideoURL, !isExportingVideo else { return }
         guard source.resolvingSymlinksInPath().standardizedFileURL !=
                 destination.resolvingSymlinksInPath().standardizedFileURL else {
             playbackErrorMessage = "Choose a destination other than the source video."
@@ -1181,10 +1202,11 @@ final class PlayerViewModel: ObservableObject {
         }
         // Recheck after the save panel closes: video metadata can finish
         // loading while the panel is open.
-        guard colorInfo?.isHDR != true else {
-            playbackErrorMessage = "HDR export is not supported yet because the export pipeline is SDR-only. Playback HDR handling is unaffected."
+        if let reason = videoExportRestriction {
+            playbackErrorMessage = reason
             return
         }
+        let token = requestID
         isExportingVideo = true
         exportProgress = 0
         playbackErrorMessage = nil
@@ -1205,6 +1227,7 @@ final class PlayerViewModel: ObservableObject {
         let exporter = VideoExporter()
         videoExporter = exporter
         let importer = MediaImporter()
+        let preparation = importer.exportRequest()
         exportImporter = importer
 
         // Free up decode/GPU bandwidth while exporting.
@@ -1213,16 +1236,21 @@ final class PlayerViewModel: ObservableObject {
         Task { @MainActor [self] in
             defer {
                 self.isExportingVideo = false
-                self.statusMessage = nil
+                if self.requestID == token { self.statusMessage = nil }
                 self.videoExporter = nil
                 self.exportImporter = nil
             }
+            func checkRequest() throws {
+                guard self.requestID == token, self.videoExporter != nil else { throw VideoExportError.cancelled }
+                if let reason = self.sourceExportRestriction { throw VideoExportError.unsupportedSource(reason) }
+            }
             func runExport(from readableSource: URL, using activeExporter: VideoExporter) async throws {
+                try checkRequest()
                 self.statusMessage = "Exporting video… 0.00% (interpolation makes this slower than real time)"
                 let exportStart = Date()
                 try await activeExporter.export(source: readableSource, to: destination,
                                                 configuration: configuration) { [weak self] progress in
-                    guard let self, self.isExportingVideo else { return }
+                    guard let self, self.requestID == token, self.videoExporter === activeExporter else { return }
                     self.exportProgress = progress
                     var text = String(format: "Exporting video… %.2f%%", progress * 100)
                     if progress > 0.001 {
@@ -1235,14 +1263,16 @@ final class PlayerViewModel: ObservableObject {
             }
 
             do {
+                try checkRequest()
                 var readableSource = source
                 // AVAssetReader can't open MKV/WebM/... — repackage first
                 // (stream copy where possible, so this is usually fast).
                 if MediaImporter.needsAudioExtraction(source) {
-                    self.statusMessage = "Repackaging video for export…"
+                    self.statusMessage = "Checking source colors before repackaging…"
                     readableSource = try await importer.remuxVideoToMP4(
-                        from: source, audioStreamIndex: configuration.audioTrackIndex) { [weak self] progress in
-                        guard let self, self.isExportingVideo else { return }
+                        from: source, audioStreamIndex: configuration.audioTrackIndex,
+                        request: preparation) { [weak self] progress in
+                        guard let self, self.requestID == token, self.videoExporter === exporter else { return }
                         self.statusMessage = "Repackaging video for export… \(Int(progress * 100))%"
                     }
                     // The remuxed file carries only the selected track, so
@@ -1258,21 +1288,30 @@ final class PlayerViewModel: ObservableObject {
                     // so transcode to a baseline H.264 8-bit intermediate
                     // and retry once.
                     guard case .unreadableSource = error, MediaImporter.isFFmpegAvailable else { throw error }
+                    try checkRequest()
                     print("SuperResVideoPlayer: export reader failed (\(error.localizedDescription)); transcoding to a compatible format and retrying")
-                    self.statusMessage = "Preparing source for export…"
+                    self.statusMessage = "Checking source colors before conversion…"
                     let compatible = try await importer.transcodeForExport(
-                        from: readableSource, audioStreamIndex: configuration.audioTrackIndex) { [weak self] progress in
-                        guard let self, self.isExportingVideo else { return }
+                        from: readableSource, audioStreamIndex: configuration.audioTrackIndex,
+                        request: preparation) { [weak self] progress in
+                        guard let self, self.requestID == token, self.videoExporter === exporter else { return }
                         self.statusMessage = "Preparing source for export… \(Int(progress * 100))%"
                     }
                     // Single audio track from here on (see remux above).
                     configuration.audioTrackIndex = 0
+                    try checkRequest()
                     let retryExporter = VideoExporter()
                     self.videoExporter = retryExporter
                     try await runExport(from: compatible, using: retryExporter)
                 }
+                guard self.requestID == token else { return }
                 NSWorkspace.shared.activateFileViewerSelecting([destination])
             } catch {
+                guard self.requestID == token, self.videoExporter != nil else { return }
+                if let exportError = error as? VideoExportError, case .unsupportedSource(let reason) = exportError {
+                    // The offline reader can reach an HDR section ahead of mpv.
+                    self.sourceExportRestriction = reason
+                }
                 if let exportError = error as? VideoExportError, case .cancelled = exportError { return }
                 if let importError = error as? MediaImportError, case .cancelled = importError { return }
                 self.playbackErrorMessage = error.localizedDescription
@@ -1282,6 +1321,7 @@ final class PlayerViewModel: ObservableObject {
 
     func cancelVideoExport() {
         videoExporter?.cancel()
+        videoExporter = nil
         exportImporter?.cancel()
     }
 

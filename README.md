@@ -166,7 +166,10 @@ layer. Both sides of a split comparison share this transform.
 **Frame timing** shows source metadata and the presented layer. Playback
 bypasses the SDR enhancement, scaling and interpolation engines for HDR
 or an unknown transfer, keeping the user's settings for the next SDR
-video. Local HDR export remains unavailable.
+video. Export stays disabled once the current media has signaled HDR,
+even during a later SDR segment. Selecting SDR for the display does not
+convert the source for export. Local subtitle generation is independent
+of this restriction.
 
 ## Open a stream
 
@@ -373,8 +376,13 @@ libmpv (demux + decode + audio + A/V sync)
   Export uses full-resolution motion estimation. Detection of cuts and
   stationary caption strokes is heuristic. Occlusions, rapid camera motion
   and changing bitmap subtitles can still produce artifacts.
-- Export preserves rotation metadata and works in 8-bit SDR. HDR export
-  remains disabled pending a verified color conversion path.
+- Export preserves rotation metadata and works in 8-bit SDR. The exporter
+  checks the video track's format descriptions and decoded frame tags
+  before enhancement. When a local file needs repackaging or a compatibility
+  transcode, ffprobe checks the original video frames before conversion
+  can lose HDR tags. This first pass can take time even for a short test
+  export. Playback never waits for it. Missing or incorrect source tags
+  can limit detection.
 - Cue grouping can split sentences. Translation quality depends on the
   on-device model. If its content filter rejects a cue, the app retains
   the source text and reports the number of skipped cues.

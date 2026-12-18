@@ -64,6 +64,15 @@ extension NetworkPlaybackTests {
                 XCTAssertEqual(info.bitDepth, 10)
                 XCTAssertTrue(info.signalPreserved, sample.name)
                 XCTAssertEqual(info.isHDR, ["pq", "hlg"].contains(sample.transfer))
+                XCTAssertEqual(model.canProcessLocalFile, !remote, "Subtitle availability stays independent of EDR")
+                XCTAssertEqual(model.videoExportRestriction == nil, !remote && !info.isHDR, sample.name)
+                if info.isHDR && !remote {
+                    model.hdrPreference = .sdr
+                    XCTAssertTrue(model.videoExportRestriction?.contains("HDR") == true)
+                    model.exportEnhancedVideo(durationLimit: 1)
+                    XCTAssertTrue(model.playbackErrorMessage?.contains("HDR") == true)
+                    XCTAssertFalse(model.isExportingVideo)
+                }
                 model.seek(toSeconds: 1.5)
                 try await waitFor("seek to \(sample.name)") {
                     guard let frame = model.mpv.latestFrame else { return false }
@@ -83,6 +92,75 @@ extension NetworkPlaybackTests {
                 XCTAssertLessThan(peak, 0.006, sample.name)
             }
         }
+    }
+
+    func testExportDiscoveryBelongsOnlyToCurrentPlaybackRequest() async throws {
+        _ = try server()
+        let directory = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["SRV_TEST_PLAYBACK_FILE"]))
+            .deletingLastPathComponent()
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let input = temporary.appendingPathComponent("input.mp4")
+        let destination = temporary.appendingPathComponent("existing.mp4")
+        let previous = Data("keep".utf8)
+        try previous.write(to: destination)
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        let sdr = try Data(contentsOf: directory.appendingPathComponent("bt709.mp4"))
+        let hdr = try Data(contentsOf: directory.appendingPathComponent("pq-limited.mp4"))
+        for closeImmediately in [false, true] {
+            try sdr.write(to: input, options: .atomic)
+            model.load(try MediaSource(file: input), remember: false, startPaused: true)
+            try await waitFor("paused SDR video") {
+                model.canProcessLocalFile && model.colorInfo?.gamma == "bt.1886" && model.mpv.latestFrame != nil
+            }
+            XCTAssertNil(model.videoExportRestriction)
+            // mpv retains the open SDR file. Only the offline reader sees
+            // the replacement, simulating HDR discovery ahead of playback.
+            try hdr.write(to: input, options: .atomic)
+            model.startVideoExport(to: destination)
+            XCTAssertTrue(model.isExportingVideo)
+            if closeImmediately { model.closeMedia() }
+            try await waitFor("export stopped") { !model.isExportingVideo }
+            XCTAssertEqual(try Data(contentsOf: destination), previous)
+            if closeImmediately {
+                XCTAssertNil(model.playbackErrorMessage)
+                XCTAssertNil(model.statusMessage)
+                XCTAssertFalse(model.maxHelp.contains("HDR"))
+            } else {
+                XCTAssertTrue(model.playbackErrorMessage?.contains("HDR") == true)
+                XCTAssertEqual(model.colorInfo?.gamma, "bt.1886")
+                XCTAssertTrue(model.canProcessLocalFile)
+                XCTAssertTrue(model.videoExportRestriction?.contains("HDR") == true)
+                XCTAssertTrue(model.maxHelp.contains("HDR"))
+                XCTAssertFalse(model.maxAvailable)
+            }
+        }
+    }
+
+    func testSDRSectionAfterHDRDoesNotReenableVideoExport() async throws {
+        _ = try server()
+        let directory = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["SRV_TEST_PLAYBACK_FILE"]))
+            .deletingLastPathComponent()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        let source = try MediaSource(file: directory.appendingPathComponent("bt709.mp4"))
+        model.load(source, remember: false, startPaused: true)
+        try await waitFor("local SDR video") { model.canProcessLocalFile && model.colorInfo?.gamma == "bt.1886" }
+        let sdr = try XCTUnwrap(model.colorInfo)
+        XCTAssertNil(model.videoExportRestriction)
+        // Only metadata changes. Reuse the exact callbacks installed by the
+        // view model so a later SDR section cannot undo a previous HDR tag.
+        model.mpv.onColorInfoChanged?(.init(gamma: "pq", primaries: "bt.2020", maxLuminance: 1000, bitDepth: 10))
+        XCTAssertNotNil(model.videoExportRestriction)
+        model.mpv.onColorInfoChanged?(sdr)
+        XCTAssertEqual(model.colorInfo, sdr)
+        XCTAssertTrue(model.canProcessLocalFile)
+        XCTAssertTrue(model.videoExportRestriction?.contains("HDR") == true)
+        model.load(source, remember: false, startPaused: true)
+        try await waitFor("new SDR playback") { model.canProcessLocalFile && model.colorInfo?.gamma == "bt.1886" }
+        XCTAssertNil(model.videoExportRestriction)
     }
 
     func testColorSwitchInsideOneStreamRetiresHistoryAndMatchesPicture() async throws {

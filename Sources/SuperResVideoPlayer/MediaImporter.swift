@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import SuperResCore
 
 enum MediaImportError: LocalizedError {
     case ffmpegNotFound
@@ -22,14 +23,9 @@ enum MediaImportError: LocalizedError {
     }
 }
 
-/// Extracts the audio track of containers the Speech framework can't read.
-///
-/// Playback is handled natively by libmpv (`MPVPlayer`) — *no video
-/// conversion happens anywhere*. This class exists only because the AI
-/// Subtitle Generator uses Apple's Speech framework, which reads files
-/// through AVFoundation and therefore can't open MKV/WebM/etc. Pulling just
-/// the audio track into a temporary 16 kHz WAV is fast and leaves the video
-/// untouched. Results are cached keyed on the source's path/size/mtime.
+/// Extracts audio for speech recognition and prepares local video for
+/// offline export. Playback goes directly to libmpv. Export alone checks
+/// frame transfer metadata before an FFmpeg remux or transcode.
 ///
 /// `@unchecked Sendable`: process and cancellation state are guarded by
 /// `processLock`, and work is dispatched onto a serial queue — the safety
@@ -76,8 +72,34 @@ final class MediaImporter: @unchecked Sendable {
     private let processLock = NSLock()
     private let executableResolver: (String) -> String?
 
-    init(executableResolver: ((String) -> String?)? = nil) {
+    // A dedicated importer lives for the whole export. Other importers
+    // (e.g. subtitle extraction) can prune this shared directory in parallel.
+    // Serialize reservation and eviction of the same file, never the scan.
+    private static let cacheLock = NSLock()
+    private static let activeExports = NSCountedSet()
+    private var protectedPaths = Set<String>()
+
+    private func protectForExport(_ urls: [URL]) {
+        let paths = urls.map { $0.resolvingSymlinksInPath().path }
+        Self.cacheLock.withLock {
+            for path in paths where protectedPaths.insert(path).inserted {
+                Self.activeExports.add(path)
+            }
+        }
+    }
+
+    deinit {
+        Self.cacheLock.withLock {
+            for path in protectedPaths { Self.activeExports.remove(path) }
+        }
+    }
+
+    private let cacheDirectory: URL
+
+    init(executableResolver: ((String) -> String?)? = nil, cacheDirectory: URL? = nil) {
         self.executableResolver = executableResolver ?? Self.findExecutable
+        self.cacheDirectory = cacheDirectory ?? FileManager.default.temporaryDirectory
+            .appendingPathComponent("SuperResVideoPlayer-Media", isDirectory: true)
     }
     private var runningProcess: Process?
 
@@ -113,6 +135,15 @@ final class MediaImporter: @unchecked Sendable {
         processLock.unlock()
     }
 
+    struct ExportRequest {
+        fileprivate let generation: UInt64
+    }
+
+    /// Capture on the initiating actor before handing off to the worker.
+    func exportRequest() -> ExportRequest {
+        ExportRequest(generation: currentCancellationGeneration())
+    }
+
     private func currentCancellationGeneration() -> UInt64 {
         processLock.lock()
         defer { processLock.unlock() }
@@ -145,9 +176,9 @@ final class MediaImporter: @unchecked Sendable {
     /// can always decode. Used as an export fallback when the reader can't
     /// handle the source directly (e.g. 10-bit HEVC). The export pipeline
     /// currently consumes BGRA8, so this fallback matches that constraint.
-    func transcodeForExport(from url: URL, audioStreamIndex: Int = 0,
+    func transcodeForExport(from url: URL, audioStreamIndex: Int = 0, request: ExportRequest,
                             onProgress: @escaping (Double) -> Void) async throws -> URL {
-        let operationGeneration = currentCancellationGeneration()
+        let operationGeneration = request.generation
         return try await withCheckedThrowingContinuation { continuation in
             workQueue.async {
                 do {
@@ -168,12 +199,17 @@ final class MediaImporter: @unchecked Sendable {
         guard let ffmpeg = executableResolver("ffmpeg") else {
             throw MediaImportError.ffmpegNotFound
         }
-        let kind = audioStreamIndex == 0 ? "compat" : "compat-a\(audioStreamIndex)"
-        let outputURL = try cachedOutputURL(for: url, kind: kind, ext: "mp4")
+        let kind = audioStreamIndex == 0 ? "sdr1-compat" : "sdr1-compat-a\(audioStreamIndex)"
+        let input = try ExportInput(url)
+        let outputURL = try cachedOutputURL(for: url, kind: kind, ext: "mp4", identity: input.identity)
         if FileManager.default.fileExists(atPath: outputURL.path) {
+            try checkCancellation(operationGeneration)
+            try input.requireUnchanged()
             return outputURL
         }
         let info = probe(url: url, generation: operationGeneration)
+        try checkExportColors(url, info: info, generation: operationGeneration)
+        try input.requireUnchanged()
         let partialURL = outputURL.deletingPathExtension().appendingPathExtension("\(UUID().uuidString).part.mp4")
         defer { try? FileManager.default.removeItem(at: partialURL) }
 
@@ -195,6 +231,7 @@ final class MediaImporter: @unchecked Sendable {
             throw error
         }
         try checkCancellation(operationGeneration)
+        try input.requireUnchanged()
         if !FileManager.default.fileExists(atPath: outputURL.path) {
             try FileManager.default.moveItem(at: partialURL, to: outputURL)
         }
@@ -206,9 +243,9 @@ final class MediaImporter: @unchecked Sendable {
     /// Stream-copies H.264/HEVC video (lossless, fast); transcodes other
     /// codecs via the VideoToolbox hardware encoder. Audio goes to AAC
     /// unless already MP4-compatible.
-    func remuxVideoToMP4(from url: URL, audioStreamIndex: Int = 0,
+    func remuxVideoToMP4(from url: URL, audioStreamIndex: Int = 0, request: ExportRequest,
                          onProgress: @escaping (Double) -> Void) async throws -> URL {
-        let operationGeneration = currentCancellationGeneration()
+        let operationGeneration = request.generation
         return try await withCheckedThrowingContinuation { continuation in
             workQueue.async {
                 do {
@@ -231,13 +268,18 @@ final class MediaImporter: @unchecked Sendable {
         }
 
         // Keyed per audio track — see extractAudioSync.
-        let kind = audioStreamIndex == 0 ? "video" : "video-a\(audioStreamIndex)"
-        let outputURL = try cachedOutputURL(for: url, kind: kind, ext: "mp4")
+        let kind = audioStreamIndex == 0 ? "sdr1-video" : "sdr1-video-a\(audioStreamIndex)"
+        let input = try ExportInput(url)
+        let outputURL = try cachedOutputURL(for: url, kind: kind, ext: "mp4", identity: input.identity)
         if FileManager.default.fileExists(atPath: outputURL.path) {
+            try checkCancellation(operationGeneration)
+            try input.requireUnchanged()
             return outputURL
         }
 
         let info = probe(url: url, generation: operationGeneration)
+        try checkExportColors(url, info: info, generation: operationGeneration)
+        try input.requireUnchanged()
         let copyableVideo: Set<String> = ["h264", "hevc"]
         let copyableAudio: Set<String> = ["aac", "mp3", "alac", "ac3", "eac3"]
         let videoCopy = info.videoCodec.map { copyableVideo.contains($0) } ?? false
@@ -283,12 +325,14 @@ final class MediaImporter: @unchecked Sendable {
             // Stream copy can fail on quirky packets — retry with a full
             // transcode before giving up.
             try? FileManager.default.removeItem(at: partialURL)
+            try input.requireUnchanged()
             try runFFmpeg(arguments: arguments(videoCopy: false, audioCopy: false),
                           ffmpegPath: ffmpeg, durationSeconds: info.duration,
                           operationGeneration: operationGeneration, onProgress: onProgress)
         }
 
         try checkCancellation(operationGeneration)
+        try input.requireUnchanged()
         if !FileManager.default.fileExists(atPath: outputURL.path) {
             try FileManager.default.moveItem(at: partialURL, to: outputURL)
         }
@@ -454,6 +498,67 @@ final class MediaImporter: @unchecked Sendable {
     }
 
 
+    /// Repackaging HEVC as hvc1 can discard later in-band transfer changes.
+    /// Inspect the original before that conversion or an 8-bit retry. Only
+    /// local offline export pays this cost, once per prepared cache entry.
+    private func checkExportColors(_ url: URL, info: ProbeInfo, generation: UInt64) throws {
+        try checkCancellation(generation)
+        if VideoMath.isHDRTransferFunction(info.colorTransfer) {
+            throw VideoExportError.unsupportedSource(VideoExporter.hdrExportReason)
+        }
+        guard url.isFileURL, let ffprobe = executableResolver("ffprobe") else {
+            throw VideoExportError.processingFailed("Checking video colors before conversion requires a local file and ffprobe.")
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: ffprobe)
+        process.arguments = ["-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0", "-show_entries",
+                             "frame=color_transfer:frame_side_data=", "-of", "default=nw=1", url.path]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        try start(process, generation: generation)
+        defer { clearRunningProcess() }
+
+        // Keep only an incomplete line across reads. Continue draining on
+        // cancellation or early HDR detection so the child can always exit.
+        var line = [UInt8]()
+        var sawFrame = false
+        var foundHDR = false
+        func inspectLine() {
+            defer { line.removeAll(keepingCapacity: true) }
+            let entry = String(decoding: line, as: UTF8.self)
+            let key = "color_transfer="
+            guard entry.hasPrefix(key) else { return }
+            sawFrame = true
+            foundHDR = VideoMath.isHDRTransferFunction(String(entry.dropFirst(key.count)))
+        }
+        while true {
+            let bytes = pipe.fileHandleForReading.availableData
+            if bytes.isEmpty { break }
+            if foundHDR { continue }
+            for byte in bytes {
+                if byte == 10 || byte == 13 {
+                    inspectLine()
+                    if foundHDR { break }
+                } else if line.count < 128 {
+                    line.append(byte)
+                }
+            }
+            if foundHDR {
+                processLock.lock()
+                if process.isRunning { process.terminate() }
+                processLock.unlock()
+            }
+        }
+        if !line.isEmpty { inspectLine() }
+        process.waitUntilExit()
+        try checkCancellation(generation)
+        if foundHDR { throw VideoExportError.unsupportedSource(VideoExporter.hdrExportReason) }
+        guard process.terminationStatus == 0, sawFrame else {
+            throw VideoExportError.processingFailed("Could not check video colors before conversion.")
+        }
+    }
+
     /// Asks ffprobe what's inside the file. Failing softly just means the
     /// audio gets transcoded rather than stream-copied.
     private func probe(url: URL, generation: UInt64) -> ProbeInfo {
@@ -537,33 +642,61 @@ final class MediaImporter: @unchecked Sendable {
 
     // MARK: Cache
 
-    private func cachedOutputURL(for url: URL, kind: String, ext: String) throws -> URL {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("SuperResVideoPlayer-Media", isDirectory: true)
+    /// ffprobe and ffmpeg open the pathname separately. Reject a changed
+    /// file even if an atomic replacement kept its size and timestamp.
+    private struct ExportInput {
+        let url: URL
+        let identity: String
+
+        init(_ url: URL) throws {
+            guard url.isFileURL else { throw VideoExportError.processingFailed("Export requires a local file.") }
+            let values = try FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)
+            guard let device = values[.systemNumber] as? NSNumber,
+                  let inode = values[.systemFileNumber] as? NSNumber,
+                  let size = values[.size] as? NSNumber,
+                  let modified = values[.modificationDate] as? Date else {
+                throw VideoExportError.processingFailed("Could not verify the source file for export.")
+            }
+            self.url = url
+            identity = "\(device)|\(inode)|\(size)|\(modified.timeIntervalSince1970)"
+        }
+
+        func requireUnchanged() throws {
+            guard (try? ExportInput(url).identity) == identity else {
+                throw VideoExportError.processingFailed("The source file changed. Reopen the video before exporting.")
+            }
+        }
+    }
+
+    private func cachedOutputURL(for url: URL, kind: String, ext: String, identity: String? = nil) throws -> URL {
+        let directory = cacheDirectory
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 
-        // Keep the cache from growing without bound (remuxed .mp4s can be
-        // large). Evict oldest files first, before writing a new one.
-        Self.pruneCache(directory: directory, maxTotalBytes: 3_000_000_000)
-
-        // Key on path + size + mtime so an edited/replaced source file
-        // doesn't serve a stale cached extraction.
-        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-        let size = (attributes?[.size] as? Int) ?? 0
-        let mtime = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let key = "\(url.path)|\(size)|\(mtime)|\(kind)"
+        // Preserve audio cache keys. Prepared video also includes the file ID.
+        let key: String
+        if let identity {
+            key = "\(url.path)|\(identity)|\(kind)"
+        } else {
+            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+            let size = (attributes?[.size] as? Int) ?? 0
+            let mtime = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            key = "\(url.path)|\(size)|\(mtime)|\(kind)"
+        }
         let digest = SHA256.hash(data: Data(key.utf8))
             .map { String(format: "%02x", $0) }
             .joined()
             .prefix(16)
 
-        return directory.appendingPathComponent("\(digest)-\(kind).\(ext)")
+        let output = directory.appendingPathComponent("\(digest)-\(kind).\(ext)")
+        if identity != nil { protectForExport([url, output]) }
+        Self.pruneCache(directory: directory, maxTotalBytes: 3_000_000_000, excluding: url)
+        return output
     }
 
     /// Evicts the oldest cache files (by modification date) until the total
     /// size is within `maxTotalBytes`. Skips in-progress `.part.*` files so
     /// an active extraction isn't deleted out from under itself.
-    private static func pruneCache(directory: URL, maxTotalBytes: Int) {
+    static func pruneCache(directory: URL, maxTotalBytes: Int, excluding source: URL) {
         let fm = FileManager.default
         let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]
         guard let items = try? fm.contentsOfDirectory(at: directory,
@@ -581,10 +714,15 @@ final class MediaImporter: @unchecked Sendable {
         guard total > maxTotalBytes else { return }
 
         files.sort { $0.date < $1.date }   // oldest first
+        // A compatible transcode can be reading a remux from this cache.
+        let active = source.resolvingSymlinksInPath().standardizedFileURL
         for file in files {
             if total <= maxTotalBytes { break }
-            if (try? fm.removeItem(at: file.url)) != nil {
-                total -= file.size
+            let candidate = file.url.resolvingSymlinksInPath().standardizedFileURL
+            if candidate == active { continue }
+            cacheLock.withLock {
+                guard !activeExports.contains(candidate.path) else { return }
+                if (try? fm.removeItem(at: file.url)) != nil { total -= file.size }
             }
         }
     }

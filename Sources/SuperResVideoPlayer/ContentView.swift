@@ -186,13 +186,14 @@ struct ContentView: View {
                     Button("Test 10s") {
                         playerViewModel.exportEnhancedVideo(durationLimit: 10)
                     }
-                    .disabled(!playerViewModel.canProcessLocalFile)
-                    .help("Export just the first 10 seconds — quick way to compare enhancer engines.")
+                    .disabled(playerViewModel.videoExportRestriction != nil)
+                    .help(playerViewModel.videoExportRestriction ?? "Export the first 10 seconds to compare results.")
 
                     Button("Export Video…") {
                         playerViewModel.exportEnhancedVideo()
                     }
-                    .disabled(!playerViewModel.canProcessLocalFile)
+                    .disabled(playerViewModel.videoExportRestriction != nil)
+                    .help(playerViewModel.videoExportRestriction ?? "Export the enhanced video.")
                 }
                 Button("Open URL…", systemImage: "link") {
                     playerViewModel.showingOpenURL = true

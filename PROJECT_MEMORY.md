@@ -85,4 +85,5 @@ Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原�
 
 - 本机 libmpv 0.42 的软件 RGB 在默认 zimg 下可先转换并截断 PQ。MPVPlayer 在滤镜链后段只重标原色与传递函数，保留 YUV 矩阵和范围，核对处理前后的节点。禁用 zimg 的独立原型在本机 4K60 只有约 19 帧/秒，未采用。
 - VideoPresentation 在同一显示片元函数中处理传递函数、D65 线性色域变换、亮部压缩与编码。VideoSurface 在主线程跟踪屏幕、当前与潜在 EDR 余量。已识别 PQ/HLG 在符合条件时使用线性 P3 FP16，其他显示器或用户选择 SDR 时映射到标准范围。HDR 在实验阶段，不运行 SDR 增强、插帧或导出。只有已呈现的当前图层回调可以报告输出。
+- 本次播放出现过 HDR 后保持视频导出禁用，换片时清除。用户选择 SDR 只影响呈现。字幕生成沿用原有判定。VideoExporter 检查轨道的全部格式描述、样本和像素缓冲上的传递函数，在 SDR 处理前拒绝 PQ 与 HLG。实测转 hvc1 可丢失后续 SPS 色彩变化。MediaImporter 对重封装和兼容转码在生成 sdr1 缓存前用本地 ffprobe 流式检查原片全部帧，取消时终止。包括短片预览在内的首次准备会变慢，播放不做预扫描。拒绝原因按 requestID 回写。转换前在主执行器捕获 ExportRequest，扫描和转换后核对设备、文件号、大小和修改时间，缓存回收按进程内引用计数排除导出用的输入与中间文件。
 - 本机测试入口为 `python3 script/test-network.py --color-displays`。小面积无声灰阶与色条，双屏窗口实际呈现与 drawable 像素读回，不能推断面板实测亮度。普通回归还覆盖 10 位 HEVC 本地及回环、软件码值、Metal 灰阶和色域、暂停与跳转。

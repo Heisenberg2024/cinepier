@@ -132,6 +132,26 @@ final class VideoExporter: @unchecked Sendable {
         let pixelAspectRatio: [String: Int]
     }
 
+    static let hdrExportReason = "HDR video cannot be exported with the SDR encoder. Display tone mapping only affects playback."
+
+    /// A track can have multiple sample descriptions. An SDR opening does
+    /// not establish that the entire track is suitable for BGRA processing.
+    static func requireSDR(formats: [CMFormatDescription]) throws {
+        for format in formats { try requireSDR(format: format) }
+    }
+
+    static func requireSDR(format: CMFormatDescription?, image: CVPixelBuffer? = nil) throws {
+        let transfer = format.flatMap {
+            CMFormatDescriptionGetExtension($0, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String
+        }
+        let frameTransfer = image.flatMap {
+            CVBufferCopyAttachment($0, kCVImageBufferTransferFunctionKey, nil) as? String
+        }
+        guard !VideoMath.isHDRTransferFunction(transfer), !VideoMath.isHDRTransferFunction(frameTransfer) else {
+            throw VideoExportError.unsupportedSource(hdrExportReason)
+        }
+    }
+
     func export(
         source: URL,
         to destination: URL,
@@ -161,16 +181,7 @@ final class VideoExporter: @unchecked Sendable {
         let nominalFPS = try await videoTrack.load(.nominalFrameRate)
         let preferredTransform = try await videoTrack.load(.preferredTransform)
         let videoFormats = try await videoTrack.load(.formatDescriptions)
-        let transferFunction = videoFormats.lazy.compactMap { format -> String? in
-            guard let rawExtensions = CMFormatDescriptionGetExtensions(format) else { return nil }
-            let extensions = rawExtensions as NSDictionary
-            return extensions[kCMFormatDescriptionExtension_TransferFunction] as? String
-        }.first
-        guard !VideoMath.isHDRTransferFunction(transferFunction) else {
-            throw VideoExportError.unsupportedSource(
-                "HDR export needs color-managed tone mapping; playback is unaffected.")
-        }
-
+        try Self.requireSDR(formats: videoFormats)
         let extensions = videoFormats.first.flatMap { CMFormatDescriptionGetExtensions($0) } as NSDictionary?
         let colorProperties = [
             AVVideoColorPrimariesKey: extensions?[kCMFormatDescriptionExtension_ColorPrimaries] as? String ?? AVVideoColorPrimaries_ITU_R_709_2,
@@ -576,6 +587,9 @@ final class VideoExporter: @unchecked Sendable {
             defer { frameTextureBackings.removeAll(keepingCapacity: true) }
             try checkCancelled()
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sample) else { return }
+            // Dynamic tags can first appear on decoded samples. Check before
+            // wrapping textures or staging an interpolated frame.
+            try Self.requireSDR(format: CMSampleBufferGetFormatDescription(sample), image: pixelBuffer)
             let pts = CMSampleBufferGetPresentationTimeStamp(sample)
             guard let texture = wrapTexture(pixelBuffer, format: .bgra8Unorm),
                   let colorBacking = frameTextureBackings.last else {

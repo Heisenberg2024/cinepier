@@ -19,6 +19,11 @@
   Display P3 handling, and automatic linear EDR on eligible screens.
   The HDR selector also offers SDR output. Both comparison views use
   the same final color transform. Export remains SDR.
+- Disabled video export for known HDR sources across output changes
+  and later SDR sections. The exporter checks all available video formats
+  and frame transfer tags before applying SDR effects. Local export also
+  checks the original before FFmpeg can discard later HDR tags. An HDR
+  refusal disables further export for that playback request only.
 - Added lossless HEVC color bars, mixed-transfer playback, Metal pixel
   readback and opt-in window and fullscreen tests. A color change no
   longer invalidates a pending seek completion.

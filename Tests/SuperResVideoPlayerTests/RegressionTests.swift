@@ -376,6 +376,241 @@ final class RegressionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: source), Data("original".utf8))
     }
 
+    func testExportPreparationCancelledBeforeAsyncEntryCannotStartProcesses() async throws {
+        let directory = try temporaryDirectory()
+        let source = directory.appendingPathComponent("input.mkv")
+        let launched = directory.appendingPathComponent("started")
+        try Data("original".utf8).write(to: source)
+        let executable = try executable(in: directory, name: "unexpected", body: "touch '\(launched.path)'\n")
+        let importer = MediaImporter(executableResolver: { _ in executable })
+        let request = importer.exportRequest()
+        importer.cancel()
+        for remux in [true, false] {
+            do {
+                if remux {
+                    _ = try await importer.remuxVideoToMP4(from: source, request: request) { _ in }
+                } else {
+                    _ = try await importer.transcodeForExport(from: source, request: request) { _ in }
+                }
+                XCTFail("Must reject cancelled preparation")
+            } catch MediaImportError.cancelled {}
+            catch { XCTFail("Expected cancellation, got \(error)") }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: launched.path))
+    }
+
+    func testExportPreparationDetectsReplacementDuringScanAndConversion() async throws {
+        for duringScan in [true, false] {
+            let directory = try temporaryDirectory()
+            let source = directory.appendingPathComponent("input.mkv")
+            let replacement = directory.appendingPathComponent("replacement.mkv")
+            let launched = directory.appendingPathComponent("converting")
+            let content = Data("matching size".utf8)
+            try content.write(to: source)
+            try content.write(to: replacement)
+            let stamp = Date(timeIntervalSince1970: 1_600_000_000)
+            for file in [source, replacement] {
+                try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: file.path)
+            }
+            let swap = "/bin/mv -f '\(replacement.path)' '\(source.path)'"
+            let probe = try executable(in: directory, name: "ffprobe", body: """
+            case "$*" in
+              *frame=color_transfer*) \(duringScan ? swap : "true"); echo color_transfer=bt709 ;;
+              *) echo '{}' ;;
+            esac
+            """)
+            let ffmpeg = try executable(in: directory, name: "ffmpeg", body: """
+            touch '\(launched.path)'
+            \(duringScan ? "true" : swap)
+            for output do :; done
+            printf content > "$output"
+            """)
+            let importer = MediaImporter(executableResolver: { $0 == "ffprobe" ? probe : ffmpeg })
+            do {
+                let url = try await importer.remuxVideoToMP4(from: source, request: importer.exportRequest()) { _ in }
+                try? FileManager.default.removeItem(at: url)
+                XCTFail("The file changed during preparation")
+            } catch VideoExportError.processingFailed(let reason) {
+                XCTAssertTrue(reason.contains("changed"))
+            }
+            XCTAssertEqual(FileManager.default.fileExists(atPath: launched.path), !duringScan)
+        }
+    }
+
+    func testExportPreparationProtectsRemuxDuringCacheEviction() throws {
+        let directory = try temporaryDirectory()
+        let active = directory.appendingPathComponent("remux.mp4")
+        let discardable = directory.appendingPathComponent("old.mp4")
+        for url in [active, discardable] { try Data(repeating: 42, count: 64).write(to: url) }
+        MediaImporter.pruneCache(directory: directory, maxTotalBytes: 32, excluding: active)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: active.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: discardable.path))
+    }
+
+    func testExportPreparationSurvivesAnotherImportersCacheCleanup() async throws {
+        let directory = try temporaryDirectory()
+        let cache = directory.appendingPathComponent("cache")
+        let source = directory.appendingPathComponent("input.mkv")
+        try Data("source".utf8).write(to: source)
+        let probe = try executable(in: directory, name: "ffprobe", body: """
+        case "$*" in
+          *frame=color_transfer*) echo color_transfer=bt709 ;;
+          *) echo '{}' ;;
+        esac
+        """)
+        let ffmpeg = try executable(in: directory, name: "ffmpeg", body: """
+        for output do :; done
+        printf content > "$output"
+        """)
+        func importer() -> MediaImporter {
+            MediaImporter(executableResolver: { $0 == "ffprobe" ? probe : ffmpeg }, cacheDirectory: cache)
+        }
+        var first: MediaImporter? = importer()
+        var second: MediaImporter? = importer()
+        func prepare(_ importer: MediaImporter?) async throws -> URL {
+            let active = try XCTUnwrap(importer)
+            return try await active.remuxVideoToMP4(from: source, request: active.exportRequest()) { _ in }
+        }
+        let remux = try await prepare(first)
+        let same = try await prepare(second)
+        XCTAssertEqual(remux, same)
+        withExtendedLifetime(first) {}
+        first = nil
+        let other = directory.appendingPathComponent("subtitles.mkv")
+        MediaImporter.pruneCache(directory: cache, maxTotalBytes: 0, excluding: other)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: remux.path))
+        withExtendedLifetime(second) {}
+        second = nil
+        MediaImporter.pruneCache(directory: cache, maxTotalBytes: 0, excluding: other)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: remux.path))
+    }
+
+    func testExportPreparationCancelsColorScanBeforeFFmpeg() async throws {
+        let directory = try temporaryDirectory()
+        let source = directory.appendingPathComponent("input.mkv")
+        let marker = directory.appendingPathComponent("scanning")
+        let launched = directory.appendingPathComponent("converted")
+        try Data("source".utf8).write(to: source)
+        let probe = try executable(in: directory, name: "ffprobe", body: """
+        case "$*" in
+          *frame=color_transfer*) touch '\(marker.path)'; exec /bin/sleep 20 ;;
+          *) echo '{}' ;;
+        esac
+        """)
+        let ffmpeg = try executable(in: directory, name: "ffmpeg", body: "touch '\(launched.path)'\n")
+        let importer = MediaImporter(executableResolver: { $0 == "ffprobe" ? probe : ffmpeg })
+        let task = Task { try await importer.remuxVideoToMP4(from: source, request: importer.exportRequest()) { _ in } }
+        let deadline = Date().addingTimeInterval(5)
+        while !FileManager.default.fileExists(atPath: marker.path), Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+        importer.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Cancelled color check must not start a conversion")
+        } catch MediaImportError.cancelled {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: launched.path))
+    }
+
+    func testExportPreparationCatchesFinalTransferWithoutNewline() async throws {
+        let directory = try temporaryDirectory()
+        let source = directory.appendingPathComponent("input.mkv")
+        try Data("source".utf8).write(to: source)
+        let probe = try executable(in: directory, name: "ffprobe", body: """
+        case "$*" in
+          *frame=color_transfer*) echo color_transfer=bt709; printf color_transfer=arib-std-b67 ;;
+          *) echo '{}' ;;
+        esac
+        """)
+        let importer = MediaImporter(executableResolver: { $0 == "ffprobe" ? probe : "/usr/bin/false" })
+        do {
+            _ = try await importer.remuxVideoToMP4(from: source, request: importer.exportRequest()) { _ in }
+            XCTFail("Last HLG tag must stop conversion")
+        } catch VideoExportError.unsupportedSource(let reason) {
+            XCTAssertEqual(reason, VideoExporter.hdrExportReason)
+        }
+    }
+
+    func testExportPreparationRejectsMixedTransferBeforeRetagging() async throws {
+        guard let path = ProcessInfo.processInfo.environment["SRV_TEST_PLAYBACK_FILE"] else {
+            throw XCTSkip("Needs generated HEVC color fixtures")
+        }
+        let directory = URL(fileURLWithPath: path).deletingLastPathComponent()
+        let importer = MediaImporter()
+        for file in ["switch.ts", "pq-limited.mp4", "hlg-full.mp4"] {
+            let source = directory.appendingPathComponent(file)
+            for remux in [true, false] {
+                do {
+                    let result: URL
+                    if remux {
+                        result = try await importer.remuxVideoToMP4(from: source, request: importer.exportRequest()) { _ in }
+                    } else {
+                        result = try await importer.transcodeForExport(from: source, request: importer.exportRequest()) { _ in }
+                    }
+                    try? FileManager.default.removeItem(at: result)
+                    XCTFail("HDR must be detected before preparing \(file) for the SDR encoder")
+                } catch VideoExportError.unsupportedSource(let reason) {
+                    XCTAssertEqual(reason, VideoExporter.hdrExportReason)
+                }
+            }
+        }
+        let sdr = directory.appendingPathComponent("bt709.mp4")
+        let remuxed = try await importer.remuxVideoToMP4(from: sdr, request: importer.exportRequest()) { _ in }
+        defer { try? FileManager.default.removeItem(at: remuxed) }
+        let compatible = try await importer.transcodeForExport(from: sdr, request: importer.exportRequest()) { _ in }
+        defer { try? FileManager.default.removeItem(at: compatible) }
+        for result in [remuxed, compatible] {
+            let tracks = try await AVURLAsset(url: result).loadTracks(withMediaType: .video)
+            let formats = try await XCTUnwrap(tracks.first).load(.formatDescriptions)
+            try VideoExporter.requireSDR(formats: formats)
+        }
+    }
+
+    func testExportRejectsLaterHDRDescriptionsAndFrameAttachments() async throws {
+        guard let path = ProcessInfo.processInfo.environment["SRV_TEST_PLAYBACK_FILE"] else {
+            throw XCTSkip("Needs generated HEVC color fixtures")
+        }
+        let directory = URL(fileURLWithPath: path).deletingLastPathComponent()
+        func description(_ name: String) async throws -> CMFormatDescription {
+            let asset = AVURLAsset(url: directory.appendingPathComponent(name + ".mp4"))
+            let tracks = try await asset.loadTracks(withMediaType: .video)
+            let formats = try await XCTUnwrap(tracks.first).load(.formatDescriptions)
+            return try XCTUnwrap(formats.first)
+        }
+        let sdr = try await description("bt709")
+        try VideoExporter.requireSDR(formats: [sdr, sdr])
+        var pixels: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 32, 32, kCVPixelFormatType_32BGRA, nil, &pixels), kCVReturnSuccess)
+        let image = try XCTUnwrap(pixels)
+        try VideoExporter.requireSDR(format: sdr, image: image)
+        let folder = try temporaryDirectory()
+        let destination = folder.appendingPathComponent("existing.mp4")
+        let original = Data("keep".utf8)
+        try original.write(to: destination)
+        for (name, tag) in [("pq-limited", kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ),
+                            ("hlg-full", kCVImageBufferTransferFunction_ITU_R_2100_HLG)] {
+            let hdr = try await description(name)
+            XCTAssertThrowsError(try VideoExporter.requireSDR(formats: [sdr, hdr]))
+            XCTAssertThrowsError(try VideoExporter.requireSDR(format: hdr, image: image))
+            CVBufferSetAttachment(image, kCVImageBufferTransferFunctionKey, tag, .shouldPropagate)
+            XCTAssertThrowsError(try VideoExporter.requireSDR(format: sdr, image: image))
+            CVBufferRemoveAttachment(image, kCVImageBufferTransferFunctionKey)
+            try VideoExporter.requireSDR(format: sdr, image: image)
+            let config = VideoExporter.Configuration(superResolutionEnabled: false, upscaleFactor: 1,
+                frameInterpolationMultiplier: 1, imageEnhancementEnabled: false, enhancementEngine: .off,
+                enhancementStrength: 0, durationLimitSeconds: nil)
+            do {
+                try await VideoExporter().export(source: directory.appendingPathComponent(name + ".mp4"),
+                    to: destination, configuration: config) { _ in XCTFail("No work should be scheduled for HDR") }
+                XCTFail("Unexpected HDR export")
+            } catch VideoExportError.unsupportedSource(let reason) {
+                XCTAssertTrue(reason.contains("HDR"))
+            }
+            XCTAssertEqual(try Data(contentsOf: destination), original)
+        }
+    }
+
     func testGPUExportPreservesFrameCountAndRotation() async throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("No Metal device") }
         let directory = try temporaryDirectory()
