@@ -28,7 +28,7 @@ Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原�
 - PlaybackStateMachine 分离暂停意图、缓冲、跳转、结束及失败。引擎按条目 ID、请求代次、画面代次过滤回调。Seek 只允许一个未完成命令，在 PLAYBACK_RESTART 后放行或执行最后一个待发目标。首帧在已交付音轨快照后开放。暂停切换分离音视频时若重启后更新标志已经清空，仅对当前代次的空帧槽补绘一次。用带请求头、签名参数及红蓝标记的 480p/720p 样本核验。文件卷属性检查在后台。
 - NetworkConfiguration 按条目设置自动、低延迟、均衡和大缓存。点播默认为 96 MiB、前读 20 秒、重试 2 次，显式直播为 24 MiB、2 秒、1 次；后向时间按字节估算，磁盘默认关。网络统计从 mpv 取值，缓存量读取 demuxer-cache-state 节点。网址、请求头都通过匿名管道送入 yt-dlp，进程组退出清理先发信号再回收 PID。
 - 2026-12-18 首轮测试发现原实现每对图像都重置 MetalFX 历史，能得到回调但输出可与后一帧相同。修正为从同一源帧连续提交才保留历史，首次 2 次和再次重置后 3 次由 Warp 输出。InterpolationPixelTests 校验移动条纹实际位移。MotionInputs 在 Vision 原串行队列复用两张 BGRA 小图，标称 ≥48 fps 长边上限 640，其他 960。按代次和时间判定复用。色彩图仍为源尺寸，MetalFX 用 MPS 扩展矢量，Warp 在采样时换算。离线导出继续使用原分辨率光流。
-- 反复切换时曾在 1440p60 触发 Core Video 回收异常。播放侧改用 `PlaybackTextures` 将已有 IOSurface 直接绑定 Metal。色彩和 Vision 各至多 4 项，非共享缓冲按需复制。命令完成前保留 CVPixelBuffer，插帧连续性同时比较纹理和帧序号。发布光流结果与清除忙碌状态在同一锁中完成。重复绘制只复用相同帧序号、相位和参数的增强结果。切换和关闭在下一次绘制释放纹理，Seek 释放运动/深度纹理并保留可复用的空间超分资源。导出仍用独立的同步 CVMetalTextureCache 路径。
+- 反复切换时曾在 1440p60 触发 Core Video 回收异常。播放侧改用 `PlaybackTextures` 将已有 IOSurface 直接绑定 Metal。色彩和 Vision 各至多 4 项，非共享缓冲按需复制。命令完成前保留 CVPixelBuffer，插帧连续性同时比较纹理和帧序号。发布光流结果与清除忙碌状态在同一锁中完成。重复绘制只复用相同帧序号、相位和参数的增强结果。切换和关闭由绘制和异步清理共享互斥锁，按最新加载代次释放旧资源，Seek 释放运动/深度纹理并保留可复用的空间超分资源。导出仍用独立的同步 CVMetalTextureCache 路径。
 - TLS 验证常开，明确将 `/etc/ssl/cert.pem` 交给 mpv，避免随包 OpenSSL 依赖 Homebrew 的证书目录。测试 CA 仅传给回环测试实例。
 - 经授权对四个免费页面匿名获取元数据。YouTube 和 Bilibili 分离音轨、Twitch 一路音视频返回可选项。Vimeo 示例要求登录。均未尝试外站音视频播放，无凭证或临时地址落盘。
 - 长测命令为 python3 script/test-network.py --soak 1800。回环 720p24、静音 AAC、Neural 60%、1.5x、2x、离屏 60 Hz 目标。完成回调统计源帧、实际生成帧、GPU 时间，独立记录 mpv A/V、丢帧、缓存、进程物理内存及 Metal 分配。GPU 提交数不能代替屏幕呈现数。
@@ -78,7 +78,8 @@ Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原�
 
 - 在第三阶段的同一条 libmpv 软件渲染链路上，确认是普通 8 位 SDR 的输入使用 BGRA8，其余优先 RGBA16。MPVPlayer 在事件线程读 video-params 的原生节点，尺寸、色彩和格式跟随帧发布。PlaybackSurfacePool 用 64 字节行对齐和 5–8 张硬上限，满时先清理过期调度历史，再让 VO 跳过一次更新。保持 IOSurface 直接绑定和 GPU 完成前保活。
 - Neural 将准确的 2×2 块均值合入锐化，省去一张纹理。MotionTimings 核算已绑定的 RGB 缓冲字节、上传回退、池满和自有中间纹理，不估算解码器、MetalFX 内部分配。
-- VideoSurface 在 180 Hz 及以上使用两张 drawable，120 Hz 留三张。DisplayTiming 只为有真实呈现时间及媒体目标的稳定样本提供至多 6 ms 提前量。原帧按目标时刻定时提交，插帧按显示节拍提交。DisplayTiming.pairElapsed 限制提前量，只有真实时间到期才能结束一对输入。内屏双缓冲和逐个定时提交生成帧的原型都出现实测呈现缺失。
+- VideoSurface 在屏幕至少 180 Hz 且源图像至少 3840×2160 像素时用两张 drawable，其余用三张。DisplayTiming 只为有真实呈现时间及媒体目标的稳定样本提供至多 6 ms 提前量。原帧按目标时刻定时提交，插帧按显示节拍提交。DisplayTiming.pairElapsed 限制提前量，只有真实时间到期才能结束一对输入。内屏双缓冲和逐个定时提交生成帧的原型都出现实测呈现缺失。
+- 完全遮挡时停止请求 drawable 和余量轮询，音频继续。恢复后 visibilityID 重启插帧与画质采样，常规色彩修订不影响采样。隐藏换片可无后续绘制，Renderer.sync 在工作队列内获取 drawGate 后核对最新媒体与加载代次，合并并释放旧资源。禁止主线程持 settingsLock 等待 drawGate。
 
 ## 第四阶段色彩
 

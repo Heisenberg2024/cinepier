@@ -271,6 +271,48 @@ extension NetworkPlaybackTests {
         XCTAssertEqual(model.mpv.interpolationDelay, 0, accuracy: 0.002)
     }
 
+    func testReplacingMediaWithoutAnotherDrawReleasesThePreviousWorkingSet() async throws {
+        let base = try server()
+        guard let device = MTLCreateSystemDefaultDevice(),
+              MTLFXSpatialScalerDescriptor.supportsDevice(device) else { throw XCTSkip("Needs MetalFX") }
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        let frames = GPUFrames()
+        let renderer = Renderer(device: device, playerViewModel: model, observeFrame: { frames.record($0) })
+        let view = makeView(device, width: 1280, height: 720)
+        view.delegate = renderer
+        model.imageMode = .neural
+        model.resolutionMode = .x15
+        model.motionMode = .x2
+        model.load(try MediaSource(network: base + "/high.mp4"), remember: false)
+        try await waitFor("a resident 720p working set", timeout: 8) {
+            renderer.sync(with: model)
+            view.draw()
+            let sample = frames.snapshot
+            return sample.height == 1080 && sample.metalFX + sample.warp > 4
+        }
+        model.togglePlayPause()
+        try await waitFor("paused frame before hiding") { model.playbackState == .paused }
+        try await Task.sleep(for: .milliseconds(200))
+        renderer.sync(with: model)
+        let count = frames.snapshot.completed
+        view.draw()
+        try await waitFor("last drawable before hiding") { frames.snapshot.completed > count }
+        let released = { [weak displayed = model.mpv.latestFrame?.pixelBuffer] in displayed == nil }
+        XCTAssertFalse(released())
+        let used = device.currentAllocatedSize
+        model.load(try MediaSource(network: base + "/sixty.mp4"), remember: false)
+        renderer.sync(with: model)
+        try await waitFor("replacement while the view is hidden") { model.isPlaying && model.mpv.latestFrame != nil }
+        renderer.sync(with: model)
+        // No delegate draw after replacement. The same renderer stays alive.
+        try await waitFor("retire the old frame and scaler without a new draw", timeout: 2) {
+            released() && Int(used) - Int(device.currentAllocatedSize) > 40 * 1_048_576
+        }
+        XCTAssertEqual(frames.snapshot.errors, 0)
+        withExtendedLifetime((renderer, view)) {}
+    }
+
     func testReleaseWorkingSetOnCloseAndReopen() async throws {
         let base = try server()
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -1157,6 +1199,8 @@ extension NetworkPlaybackTests {
                     "strength=\(picture.plan.strength) scale=\(picture.plan.scale) load=\(picture.load) " +
                     "lines=\(picture.plan.lineArt) scalers=\(picture.scalerCreations) compare=\(model.compareMode) processingMs=\(cost)"
                 let motion = try XCTUnwrap(model.currentMotion)
+                XCTAssertEqual((view.layer as? CAMetalLayer)?.maximumDrawableCount,
+                               DisplayTiming.drawableCount(screenHz: motion.screenHz, source: picture.input))
                 let real = final.realPresentations - initial.realPresentations
                 let generated = final.syntheticPresentations - initial.syntheticPresentations
                 let repeated = final.repeatedPresentations - initial.repeatedPresentations

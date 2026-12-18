@@ -428,6 +428,53 @@ final class MotionPipelineTests: XCTestCase {
         XCTAssertNil(counters.take().clockError.mean)
     }
 
+    func testVisibilityGapRetiresFeedbackAndDoesNotBecomeAMotionDrop() throws {
+        let scheduler = MotionScheduler(device: try XCTUnwrap(MTLCreateSystemDefaultDevice()), pressure: PicturePressure())
+        var settings = Renderer.RenderSettings(display: DisplayGeometry(maximumFPS: 120), motionMode: .x2,
+                                               isPlaying: true, outputDrops: 0, visibilityID: UUID())
+        XCTAssertTrue(try scheduler.configure(frame(1), settings: settings, now: 1))
+        let stale = scheduler.feedback
+        settings.visibilityID = UUID()
+        settings.outputDrops = 22
+        XCTAssertTrue(try scheduler.configure(frame(301), settings: settings, now: 6))
+        XCTAssertEqual(scheduler.readout?.interval, 0)
+        XCTAssertFalse(stale === scheduler.feedback)
+        stale.present(.init(input: 1, phase: 0), submitted: 1, presented: 6.1, target: 1)
+        for index in 1...61 {
+            _ = try scheduler.configure(frame(301 + UInt64(index)), settings: settings,
+                                        now: 6 + Double(index) / 60)
+        }
+        let sample = try XCTUnwrap(scheduler.readout)
+        XCTAssertEqual(sample.missed, 0)
+        XCTAssertEqual(sample.mpvDrops, 0)
+        XCTAssertEqual(sample.frames.presented, 0)
+        XCTAssertEqual(sample.inputs, 60)
+    }
+
+    func testHiddenInputsDoNotForceAnAutoPictureReduction() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let adaptive = AdaptivePicture(device: device, library: Renderer.loadShaderLibrary(device: device))
+        let motion = MotionPlan(mode: .off, nominalFPS: 60, displayHz: 120)
+        let size = PixelSize(1280, 720)
+        var settings = Renderer.RenderSettings(picture: PictureRequest(image: .auto, scale: .auto, strength: 0.65),
+                                               isPlaying: true, outputDrops: 0)
+        // A brief visible burst between long hidden intervals cannot
+        // establish either of the two overload windows needed to reduce.
+        var initialLevel: Int?
+        for burst in 0..<4 {
+            settings.visibilityID = UUID()
+            settings.outputDrops = Int64(10 * burst)
+            for index in 0..<3 {
+                _ = adaptive.resolve(settings: settings, source: size, drawable: size, generation: 1,
+                                     inputSerial: UInt64(300 * burst + index), nominalInterval: 1 / 60,
+                                     metalFX: true, motion: motion, motionLevel: 0,
+                                     now: Double(burst) * 5 + Double(index) / 60)
+            }
+            if initialLevel == nil { initialLevel = adaptive.level }
+            XCTAssertEqual(adaptive.level, initialLevel)
+        }
+    }
+
     func testNativeOverrunsRetireFeedbackAndPublishTheChangedBudgetImmediately() throws {
         let scheduler = MotionScheduler(device: try XCTUnwrap(MTLCreateSystemDefaultDevice()), pressure: PicturePressure())
         let settings = Renderer.RenderSettings(display: DisplayGeometry(maximumFPS: 120), motionMode: .x2,

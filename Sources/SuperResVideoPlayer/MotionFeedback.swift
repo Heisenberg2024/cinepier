@@ -184,10 +184,12 @@ struct DisplayTiming {
         return min(span.nextDown, elapsed + min(lead, maximumLead))
     }
 
-    static func drawableCount(screenHz: Int) -> Int {
-        // A 180 Hz mode has a spare scan every two 120 Hz draws. At 120 Hz,
-        // two drawables starved native UHD interpolation on the built-in panel.
-        screenHz >= MotionPlan.renderLimit * 3 / 2 ? 2 : 3
+    static func drawableCount(screenHz: Int, source: PixelSize?) -> Int {
+        // On the 180 Hz display two buffers helped UHD, while three kept
+        // lower-resolution upscaling moving. At 120 Hz two starved native FI.
+        guard screenHz >= MotionPlan.renderLimit * 3 / 2, let source, source.valid,
+              source.width * source.height >= 3840 * 2160 else { return 3 }
+        return 2
     }
 
     mutating func observe(_ sample: MotionFeedback.Window, plan: MotionPlan, screenHz: Int? = nil) {

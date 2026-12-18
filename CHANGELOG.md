@@ -12,6 +12,9 @@
   A late drawable can still use an available midpoint until its real
   playback deadline. Matching 60 fps source and draw rates keep timed
   prefetch when HDR bypasses a saved interpolation setting.
+- Suspended presentation and headroom polling in fully covered windows.
+  Resuming starts fresh timing samples. Replacing a video releases its
+  textures even while the player stays hidden.
 - Added experimental PQ and HLG tone mapping, BT.709, BT.2020 and
   Display P3 handling, and automatic linear EDR on eligible screens.
   The HDR selector also offers SDR output. Both comparison views use

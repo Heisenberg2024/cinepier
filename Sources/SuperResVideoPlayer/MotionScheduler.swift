@@ -15,6 +15,7 @@ final class MotionScheduler {
         let rate: Double
         let playing: Bool
         let hdr: Bool
+        let visibilityID: UUID?
     }
 
     private let device: MTLDevice
@@ -33,6 +34,7 @@ final class MotionScheduler {
     var timing = MotionTimings()
     private(set) var displayTiming = DisplayTiming()
     var level: Int { budget.level }
+    var currentVisibilityID: UUID? { epoch?.visibilityID }
 
     func preferNative(source: PixelSize) -> Bool {
         !budget.nativePaused && plan.preferNative(source: source, load: level)
@@ -60,7 +62,8 @@ final class MotionScheduler {
                          displayHz: hz > 0 ? hz : MotionPlan.renderLimit,
                          nominal: frame.nominalInterval.map { 1 / $0 } ?? 0,
                          size: PixelSize(CVPixelBufferGetWidth(frame.pixelBuffer), CVPixelBufferGetHeight(frame.pixelBuffer)),
-                         rate: settings.rate, playing: settings.isPlaying, hdr: settings.hdrSource)
+                         rate: settings.rate, playing: settings.isPlaying, hdr: settings.hdrSource,
+                         visibilityID: settings.visibilityID)
         let changed = epoch != next
         let previousPlan = plan
         let before = budget.level

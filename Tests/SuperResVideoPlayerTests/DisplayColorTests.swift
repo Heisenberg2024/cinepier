@@ -76,6 +76,7 @@ final class DisplayColorTests: XCTestCase {
         state.replace(.sdr) { XCTAssertNil(state.snapshot) }
         state.replace(a) {}
         let next = try XCTUnwrap(state.snapshot)
+        XCTAssertEqual(next.visibilityID, first.visibilityID)
         XCTAssertFalse(state.record(first, generation: 1, time: 2))
         XCTAssertTrue(state.record(next, generation: 2, time: 3))
         XCTAssertFalse(state.record(next, generation: 1, time: 2.999))
@@ -83,5 +84,7 @@ final class DisplayColorTests: XCTestCase {
         state.invalidate()
         XCTAssertFalse(state.isCurrent(next))
         XCTAssertNil(state.snapshot)
+        state.replace(a) {}
+        XCTAssertNotEqual(try XCTUnwrap(state.snapshot).visibilityID, first.visibilityID)
     }
 }

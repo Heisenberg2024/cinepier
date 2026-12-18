@@ -208,6 +208,32 @@ extension NetworkPlaybackTests {
                           "white=\(sample.gray[4]) error=\(error) presented=\(sample.presented)")
                 }
             }
+            if name == "pq-limited" {
+                let prior = try XCTUnwrap(view.colorState.snapshot)
+                panel.orderOut(nil)
+                try await waitFor("fully occluded paused panel") { !panel.occlusionState.contains(.visible) }
+                try await waitFor("occlusion invalidates presentation and output") {
+                    view.colorState.snapshot == nil && model.actualOutput == nil
+                }
+                view.didPresent(prior, generation: frame.generation)
+                XCTAssertNil(model.actualOutput)
+                model.hdrPreference = .sdr
+                view.requestColorUpdate()
+                try await Task.sleep(for: .milliseconds(250))
+                XCTAssertNil(view.colorState.snapshot)
+                let start = CACurrentMediaTime()
+                panel.orderFrontRegardless()
+                try await waitFor("fresh SDR presentation of the paused picture") {
+                    guard let snapshot = view.colorState.snapshot, let latest = probe.sample else { return false }
+                    return snapshot.revision != prior.revision && snapshot.preference == .sdr &&
+                        snapshot.color.target == .displayP3 && model.actualOutput == snapshot.color &&
+                        latest.snapshot == snapshot && latest.presented >= start
+                }
+                XCTAssertEqual(try XCTUnwrap(probe.sample).gray[4], 1, accuracy: 0.002)
+                XCTAssertFalse(model.isPlaying)
+                XCTAssertEqual(model.mpv.latestFrame?.inputSerial, frame.inputSerial)
+                model.hdrPreference = .auto
+            }
         }
 
         if !fullscreen {
@@ -232,6 +258,38 @@ extension NetworkPlaybackTests {
         defer { updates.cancel() }
         renderer.sync(with: model)
         view.requestColorUpdate()
+        if !fullscreen {
+            try await waitFor("presented PQ stream") {
+                probe.sample?.generation == generation && model.actualOutput != nil
+            }
+            panel.orderOut(nil)
+            try await waitFor("occluded playing panel stops requesting drawables") {
+                !panel.occlusionState.contains(.visible) && view.colorState.snapshot == nil
+            }
+            // Drain the existing command buffers. Playback must continue
+            // without encoding invisible pictures or suspending libmpv.
+            try await Task.sleep(for: .milliseconds(150))
+            let baseline = frames.snapshot.completed
+            let position = model.mpv.playbackTime
+            try await Task.sleep(for: .milliseconds(500))
+            XCTAssertEqual(frames.snapshot.completed, baseline)
+            XCTAssertGreaterThan(model.mpv.playbackTime - position, 0.25)
+            XCTAssertTrue(model.isPlaying)
+            let start = CACurrentMediaTime()
+            panel.orderFrontRegardless()
+            try await waitFor("playing panel presents after becoming visible") {
+                guard let current = probe.sample else { return false }
+                return current.generation == generation && current.presented > start && model.actualOutput != nil
+            }
+            try await waitFor("one clean measurement interval after a hidden stream") {
+                guard let sample = model.currentMotion else { return false }
+                return sample.sampledAt > start && sample.interval >= 1
+            }
+            let sample = try XCTUnwrap(model.currentMotion)
+            XCTAssertLessThan(sample.missed, 5, "The hidden interval does not count as a missed frame burst")
+            XCTAssertGreaterThan(sample.inputs, 54)
+            print("VISIBLE resumed=true clockContinued=true inputs=\(sample.inputs) missed=\(sample.missed)")
+        }
         for screen in screens {
             let id = try XCTUnwrap(screen.deviceDescription[.init("NSScreenNumber")] as? NSNumber).uint32Value
             let role = CGDisplayIsBuiltin(id) != 0 ? "internal" : "external"

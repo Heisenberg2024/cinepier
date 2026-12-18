@@ -81,6 +81,8 @@ struct OriginalKey {
 final class VideoSurface: MTKView {
     nonisolated let colorState = SurfaceColorState()
     private var updatePending = false
+    private var screenHz = 0
+    private var sourceSize: PixelSize?
     private var headroomTimer: Timer?
     private var wakeObserver: NSObjectProtocol?
     weak var renderer: Renderer?
@@ -115,6 +117,7 @@ final class VideoSurface: MTKView {
         }
         let names: [Notification.Name] = [NSWindow.didChangeScreenNotification,
                                           NSWindow.didChangeScreenProfileNotification,
+                                          NSWindow.didChangeOcclusionStateNotification,
                                           NSWindow.didEnterFullScreenNotification,
                                           NSWindow.didExitFullScreenNotification,
                                           NSApplication.didChangeScreenParametersNotification]
@@ -144,9 +147,29 @@ final class VideoSurface: MTKView {
 
     private func refreshColor() {
         guard let model, let renderer, let window, let layer = layer as? CAMetalLayer else { return }
+        // A fully covered or minimized window has no recipient for a
+        // drawable. Retire its snapshot without stopping mpv's audio clock.
+        // The next visibility notification re-reads the current screen,
+        // precision and source before allowing draw work again.
+        guard window.occlusionState.contains(.visible) else {
+            headroomTimer?.invalidate()
+            headroomTimer = nil
+            if colorState.snapshot != nil {
+                colorState.invalidate()
+            }
+            model.updateOutput(nil, on: colorState)
+            return
+        }
         let screen = window.screen
         let screenID = (screen?.deviceDescription[.init("NSScreenNumber")] as? NSNumber)?.uint32Value
         let frame = model.mpv.latestFrame
+        if let frame {
+            sourceSize = PixelSize(CVPixelBufferGetWidth(frame.pixelBuffer), CVPixelBufferGetHeight(frame.pixelBuffer))
+        } else if model.mediaSource == nil {
+            sourceSize = nil
+        }
+        let count = DisplayTiming.drawableCount(screenHz: screenHz, source: sourceSize)
+        let needsBuffers = layer.maximumDrawableCount != count
         let info = frame?.color ?? model.colorInfo
         let previous = colorState.snapshot
         // A seek temporarily empties the frame queue. Keep the proven
@@ -178,12 +201,13 @@ final class VideoSurface: MTKView {
         let needsLayer = layer.pixelFormat != format || colorPixelFormat != format ||
             layer.colorspace?.name as String? != next.target.space as String ||
             layer.wantsExtendedDynamicRangeContent != extended
-        guard needsLayer || previous?.color != next || previous?.input != input ||
+        guard needsLayer || needsBuffers || previous?.color != next || previous?.input != input ||
                 previous?.screen != screenID || previous?.preference != preference else { return }
         if needsLayer || previous?.screen != screenID || previous?.input != input {
             model.updateOutput(nil, on: colorState)
         }
         colorState.replace(next, input: input, preference: preference, screen: screenID) {
+            if needsBuffers { layer.maximumDrawableCount = count }
             guard needsLayer else { return }
             if !extended { layer.wantsExtendedDynamicRangeContent = false }
             if colorPixelFormat != format || layer.pixelFormat != format { colorPixelFormat = format }
@@ -222,10 +246,7 @@ final class VideoSurface: MTKView {
                 maximumFPS = maximumFPS > 0 ? min(maximumFPS, active) : active
             }
         }
-        let count = DisplayTiming.drawableCount(screenHz: maximumFPS)
-        if let layer = layer as? CAMetalLayer, layer.maximumDrawableCount != count {
-            layer.maximumDrawableCount = count
-        }
+        screenHz = maximumFPS
         renderer?.setDisplay(DisplayGeometry(screen: pixels, points: bounds.size,
                                               backing: window.backingScaleFactor,
                                               fullScreen: window.styleMask.contains(.fullScreen),

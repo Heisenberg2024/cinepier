@@ -335,14 +335,16 @@ libmpv (demux + decode + audio + A/V sync)
   while the surface draws. Pausing holds the last due input. A new file
   waits for its own playback restart before publishing video geometry.
   Measured presentation delay can advance acquisition of a clocked pair
-  by up to 6 ms. For a 180 Hz display the view uses two drawables, while
-  a 120 Hz panel keeps three. The Neural reconstruction pass combines area
-  averaging and sharpening to avoid a full intermediate texture.
+  by up to 6 ms. At 180 Hz or higher the view uses two drawables for
+  sources with at least 3840×2160 pixels. Other cases use three. The
+  Neural pass combines area averaging and sharpening to save a texture.
 - `Renderer` keeps the last two real frames and the motion field for that
   pair. It reuses a generated picture when a later refresh asks for the
   same source pair and phase. Image enhancement and spatial scaling then
-  process the selected picture. Closing or replacing media drops per-video
-  texture allocations on the render thread. Seeking clears motion history
+  process the selected picture. A fully covered window suspends drawing
+  and starts fresh timing samples when visible again. The playback clock
+  continues. Closing or replacing media retires old textures even if
+  drawing stays suspended. Seeking clears motion history
   and depth targets while keeping compatible spatial scalers. The renderer
   checks the media load before accepting a frame. Redraws and new inputs
   have separate counters.

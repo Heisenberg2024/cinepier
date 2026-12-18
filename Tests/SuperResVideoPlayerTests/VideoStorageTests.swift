@@ -29,11 +29,18 @@ final class VideoStorageTests: XCTestCase {
     }
 
     func testDrawableBudgetKeepsRoomForFullRateRendering() {
-        for hz in [0, 60, 75, 90, 120, 144] {
-            XCTAssertEqual(DisplayTiming.drawableCount(screenHz: hz), 3)
+        let uhd = PixelSize(3840, 2160)
+        for hz in [0, 60, 75, 90, 120, 144, 179] {
+            XCTAssertEqual(DisplayTiming.drawableCount(screenHz: hz, source: uhd), 3)
         }
-        XCTAssertEqual(DisplayTiming.drawableCount(screenHz: 180), 2)
-        XCTAssertEqual(DisplayTiming.drawableCount(screenHz: 240), 2)
+        for hz in [180, 240] {
+            XCTAssertEqual(DisplayTiming.drawableCount(screenHz: hz, source: uhd), 2)
+            XCTAssertEqual(DisplayTiming.drawableCount(screenHz: hz, source: PixelSize(2160, 3840)), 2)
+            for size in [nil, PixelSize(1920, 1080), PixelSize(2560, 1440), PixelSize(3839, 2160),
+                         PixelSize(Int.max, Int.max)] {
+                XCTAssertEqual(DisplayTiming.drawableCount(screenHz: hz, source: size), 3)
+            }
+        }
     }
 
     func testPresentationLeadNeedsRealPresentationsAndValidTargets() {

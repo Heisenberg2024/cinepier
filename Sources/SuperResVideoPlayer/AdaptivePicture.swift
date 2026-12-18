@@ -44,6 +44,7 @@ final class AdaptivePicture {
     }
     private var epoch: Epoch?
     private var playing = false
+    private var visibilityID: UUID?
 
     init(device: MTLDevice, library: MTLLibrary) {
         self.device = device
@@ -79,7 +80,11 @@ final class AdaptivePicture {
             reset()
             epoch = current
         }
-        if newEpoch || playing != settings.isPlaying {
+        // Retire old completion feedback and skip the hidden interval.
+        // Retain the stabilized scale and the user's current quality plan.
+        if newEpoch || playing != settings.isPlaying || visibilityID != settings.visibilityID {
+            visibilityID = settings.visibilityID
+            gpuMilliseconds = nil
             mailbox = RenderFeedback()
             playing = settings.isPlaying
             lastWindow = now

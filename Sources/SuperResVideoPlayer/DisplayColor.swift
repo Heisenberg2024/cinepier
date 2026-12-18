@@ -120,12 +120,15 @@ final class SurfaceColorState: @unchecked Sendable {
         let preference: HDRPreference
         let color: DisplayColor
         let revision: UInt64
+        // Continuous visibility outlives color and headroom revisions.
+        let visibilityID: UUID
         let screen: UInt32?
     }
 
     private let lock = NSLock()
     private var active: Snapshot?
     private var revision: UInt64 = 0
+    private var visibilityID = UUID()
     private var presentedGeneration: UInt64?
     private var latestTime: Double = 0
 
@@ -138,26 +141,30 @@ final class SurfaceColorState: @unchecked Sendable {
     func isCurrent(_ value: Snapshot) -> Bool { snapshot == value }
 
     func invalidate() {
+        _ = beginChange(interrupted: true)
+    }
+
+    private func beginChange(interrupted: Bool) -> UInt64 {
         lock.lock()
+        defer { lock.unlock() }
+        if interrupted { visibilityID = UUID() }
         active = nil
         presentedGeneration = nil
         latestTime = 0
         revision &+= 1
-        lock.unlock()
+        return revision
     }
 
     func replace(_ color: DisplayColor, input: Input = Input(), preference: HDRPreference = .auto,
                  screen: UInt32? = nil, apply: () -> Void) {
-        invalidate()
-        lock.lock()
-        let token = revision
-        lock.unlock()
+        let token = beginChange(interrupted: false)
         // AppKit property setters can cause reentrant layout. Never call
         // them while holding a lock needed by the render or callback queue.
         apply()
         lock.lock()
         if token == revision {
-            active = Snapshot(input: input, preference: preference, color: color, revision: token, screen: screen)
+            active = Snapshot(input: input, preference: preference, color: color, revision: token,
+                              visibilityID: visibilityID, screen: screen)
         }
         lock.unlock()
     }

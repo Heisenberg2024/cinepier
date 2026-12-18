@@ -59,12 +59,14 @@ final class Renderer: NSObject, MTKViewDelegate {
         var frameSource: MPVPlayer?
         var sourceEpoch: UInt64 = 0
         var mediaID: UUID?
+        var visibilityID: UUID?
     }
     // SwiftUI can briefly overlap old and new surfaces in a transition.
     // Never let two delegates encode into the same owned targets in parallel.
     private let drawGate = NSLock()
     private let settingsLock = NSLock()
     private var _settings = RenderSettings()
+    private var retirementPending = false // settingsLock
 
     /// Call from the main thread whenever the view model's state may have
     /// changed (SwiftUI's updateNSView is the natural hook).
@@ -90,9 +92,36 @@ final class Renderer: NSObject, MTKViewDelegate {
         if snapshot.motionMode == .off || !snapshot.isPlaying || snapshot.hdrSource || snapshot.mediaID == nil {
             viewModel.mpv.setInterpolationEnabled(false, forLoad: source.epoch)
         }
+        let retiring = !retirementPending && _settings.mediaID != nil &&
+            (snapshot.mediaID != _settings.mediaID || snapshot.sourceEpoch != _settings.sourceEpoch)
+        if retiring { retirementPending = true }
         snapshot.display = _settings.display
         _settings = snapshot
         settingsLock.unlock()
+
+        // MTKView can stop calling its delegate when hidden. Coalesce
+        // replacements and never wait for drawable acquisition on main.
+        if retiring {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                self.drawGate.lock()
+                defer { self.drawGate.unlock() }
+                self.settingsLock.lock()
+                let latest = self._settings
+                self.retirementPending = false
+                self.settingsLock.unlock()
+                self.retireIfReplaced(by: latest)
+            }
+        }
+    }
+
+    /// Called under drawGate. A delayed cleanup may find the next video
+    /// already drawn. Never retire resources that belong to the current load.
+    private func retireIfReplaced(by latest: RenderSettings) {
+        guard residentMediaID != nil,
+              latest.mediaID != residentMediaID || latest.sourceEpoch != residentSourceEpoch else { return }
+        releaseMediaResources()
+        residentMediaID = nil
     }
 
     // An old draw may finish configuring Vision after pause, disable or a
@@ -162,6 +191,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var lastInputSerial: UInt64 = 0
     private var lastMediaGeneration: UInt64?
     private var residentMediaID: UUID?
+    private var residentSourceEpoch: UInt64 = 0
     private var loggedFirstFrame = false
 
     private struct ProcessingKey: Equatable {
@@ -334,11 +364,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         defer { drawGate.unlock() }
         // Release on close even when a hidden layer stops supplying
         // drawables. Never renew a motion feed for an unavailable surface.
-        let initial = self.settings
-        if initial.mediaID == nil, residentMediaID != nil {
-            releaseMediaResources()
-            residentMediaID = nil
-        }
+        retireIfReplaced(by: self.settings)
         let surface = view as? VideoSurface
         let colorState = surface?.colorState
         let snapshot = colorState?.snapshot
@@ -357,9 +383,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         // state and source clocks, which may have changed under us.
         var settings = self.settings
         guard let source = settings.frameSource else { return }
+        settings.visibilityID = snapshot?.visibilityID
+        retireIfReplaced(by: settings)
         if settings.mediaID != residentMediaID {
-            if residentMediaID != nil { releaseMediaResources() }
             residentMediaID = settings.mediaID
+            residentSourceEpoch = settings.sourceEpoch
             // A failed allocation at one size must not disable effects
             // for the next movie. Keep the hardware checks authoritative.
             let canScale = MTLFXSpatialScalerDescriptor.supportsDevice(device)
@@ -378,12 +406,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         let hz = DisplayTiming.drawRate(screenHz: settings.display.maximumFPS, sourceFPS: motion.plan.sourceFPS,
                                         mode: settings.motionMode, bypass: settings.hdrSource)
-        let lead = settings.isPlaying && currentSample?.frame.hasTarget == true
+        let continuous = settings.visibilityID == motion.currentVisibilityID
+        let lead = continuous && settings.isPlaying && currentSample?.frame.hasTarget == true
             && motion.readout?.screenHz == settings.display.maximumFPS ? motion.displayTiming.lead : 0
         let selection: MPVPlayer.DisplaySelection = settings.mediaID == nil ? .clear : source.frameForDisplay(
             forLoad: settings.sourceEpoch, at: tick, after: lastInputSerial,
             rate: settings.rate, playing: settings.isPlaying,
-            acceptEarlyPair: cursor.canAdvanceEarly, displayHz: hz, lead: lead)
+            acceptEarlyPair: continuous && cursor.canAdvanceEarly, displayHz: hz, lead: lead)
         // Hold the last display result while libmpv drains a color
         // transition. Never retag the previous pixels or flash a clear.
         if case .hold = selection { return }
@@ -417,7 +446,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             if motionEnabled && !motion.plan.enabled { releaseMotionResources() }
             motionEnabled = motion.plan.enabled
         }
-        updateFrameHistory(frame: frame, interpolationEnabled: motionEnabled && settings.isPlaying, rate: settings.rate)
+        updateFrameHistory(frame: frame, interpolationEnabled: continuous && motionEnabled && settings.isPlaying,
+                           rate: settings.rate)
 
         // An early pair may display only its already due predecessor.
         // Source-only playback may schedule a timed frame but must never
@@ -624,8 +654,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         motionEnabled = false
     }
 
-    // This renderer outlives individual media. Release on its drawing
-    // thread. In-flight command buffers retain their own Metal resources
+    // The renderer outlives individual media. Retire under drawGate.
+    // In-flight command buffers retain their own Metal resources
     // and the pixel buffers captured above. A seek keeps allocated targets.
     private func releaseMediaResources() {
         releaseMotionResources()
