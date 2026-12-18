@@ -875,6 +875,7 @@ final class MPVPlayer {
         }
         if let position, position.isFinite { observedPlaybackTime = position }
         stateLock.unlock()
+        let redraw = !failed && getPropertyString("pause") == "yes" ? seek.generation : nil
         deliver(seek.epoch) { player in
             player.stateLock.lock()
             let current = player.mediaGeneration == seek.generation
@@ -884,8 +885,11 @@ final class MPVPlayer {
             if let position, position.isFinite { player.onTimeChanged?(position) }
             player.onSeekingChanged?(false)
             if atEnd { player.onPlaybackEnded?() }
+            // A seek issued by onLoaded can finish before that callback
+            // returns. Enqueue from here, after initial state was delivered.
+            // Paused libmpv may have cleared the update flag by then.
+            player.renderQueue.async { [weak player] in player?.renderNewFrame(redrawAfterSeek: redraw) }
         }
-        renderQueue.async { [weak self] in self?.renderNewFrame() }
     }
 
     func setVolume(_ percent: Double) {
@@ -1071,18 +1075,17 @@ final class MPVPlayer {
     /// callback). If mpv has a new video frame ready, software-renders it
     /// into a fresh BGRA CVPixelBuffer and publishes it via `latestFrame`,
     /// which the Metal draw loop consumes without doing any mpv work itself.
-    private func renderNewFrame() {
+    private func renderNewFrame(redrawAfterSeek: UInt64? = nil) {
         stateLock.lock()
         let context = renderContext
         let isShuttingDown = shuttingDown || !fileReady || !initialStatePublished || seeking
         let generation = mediaGeneration
+        let redrawMissing = redrawAfterSeek == generation && _latestFrame == nil
         stateLock.unlock()
         guard let context, !isShuttingDown else { return }
 
         let flags = mpv_render_context_update(context)
-        guard flags & UInt64(MPV_RENDER_UPDATE_FRAME.rawValue) != 0 else {
-            return
-        }
+        guard redrawMissing || flags & UInt64(MPV_RENDER_UPDATE_FRAME.rawValue) != 0 else { return }
 
         var frameInfo = mpv_render_frame_info()
         let infoStatus = withUnsafeMutablePointer(to: &frameInfo) { pointer in

@@ -1,5 +1,6 @@
 import Darwin
 import MetalKit
+import MetalFX
 import XCTest
 import SuperResCore
 @testable import SuperResVideoPlayer
@@ -165,6 +166,102 @@ extension NetworkPlaybackTests {
         }
     }
 
+    /// The loopback server makes the same bitstream available as a local
+    /// file and via HTTP. Use a fixed 5K offscreen target so windows and
+    /// display scaling cannot change between rows of the comparison.
+    func testPlaybackMatrix() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let mode = env["SRV_PLAYBACK_MATRIX"], let profiles = env["SRV_TEST_PROFILES"] else {
+            throw XCTSkip("Opt in with python3 script/test-network.py --matrix full")
+        }
+        let base = try server()
+        let directory = URL(fileURLWithPath: try XCTUnwrap(env["SRV_TEST_PLAYBACK_FILE"])).deletingLastPathComponent()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let frames = GPUFrames()
+        let view = makeView(device, width: 5120, height: 2880)
+        let renderer = Renderer(device: device, playerViewModel: model) { frames.record($0) }
+        let modes = mode == "full" ? ["off", "neural", "sr", "fi", "neural+sr", "neural+sr+fi"]
+                                   : ["off", "neural+sr+fi"]
+        for spec in profiles.split(separator: ",") {
+            let descriptor = spec.split(separator: "_").compactMap { Int($0) }
+            guard descriptor.count == 2 else { return XCTFail("Malformed fixture profile") }
+            let name = "profile_\(descriptor[0])_\(descriptor[1]).mp4"
+            let sources = [try MediaSource(file: directory.appendingPathComponent(name)),
+                           try MediaSource(network: base + "/" + name)]
+            for source in sources {
+                for effects in modes {
+                    let id = "\(source.isStream ? "http" : "local") \(spec) \(effects)"
+                    model.imageEnhancementEnabled = effects.contains("neural")
+                    model.enhancementEngine = .neural
+                    model.enhancementStrength = 0.6
+                    model.superResolutionEnabled = effects.contains("sr")
+                    model.upscaleFactor = 1.5
+                    model.frameInterpolationMultiplier = effects.contains("fi") ? 2 : 1
+                    model.load(source, remember: false)
+                    try await waitFor(id, timeout: 12) { model.isPlaying && model.mpv.latestFrame != nil }
+                    let buffer = try XCTUnwrap(model.mpv.latestFrame?.pixelBuffer)
+                    XCTAssertEqual(CVPixelBufferGetHeight(buffer), descriptor[0], id)
+                    XCTAssertTrue(model.audioTracks.contains { $0.isSelected }, id)
+                    XCTAssertEqual(model.canProcessLocalFile, !source.isStream, id)
+                    var start = CACurrentMediaTime(), next = start
+                    var initial = frames.snapshot
+                    var initialDrops: Int64?
+                    var peakAV: Double?
+                    var warmed = false
+                    while !warmed || CACurrentMediaTime() - start < 3 {
+                        let now = CACurrentMediaTime()
+                        if !warmed && now - start >= 1 {
+                            warmed = true
+                            start = now
+                            initial = frames.snapshot
+                            initialDrops = model.metrics.outputDrops
+                        }
+                        if warmed, let av = model.metrics.avSync { peakAV = max(peakAV ?? 0, abs(av) * 1000) }
+                        autoreleasepool {
+                            renderer.sync(with: model)
+                            renderer.draw(in: view)
+                        }
+                        next = max(next + 1.0 / 60, CACurrentMediaTime() + 0.0005)
+                        try await Task.sleep(for: .seconds(max(0.0005, next - CACurrentMediaTime())))
+                    }
+                    let elapsed = CACurrentMediaTime() - start
+                    let final = frames.snapshot
+                    let count = final.timed - initial.timed
+                    let actual = Double(final.inputs - initial.inputs) / elapsed
+                    let generated = Double(final.metalFX + final.warp - initial.metalFX - initial.warp) / elapsed
+                    let completed = Double(final.completed - initial.completed) / elapsed
+                    let gpu = count > 0 ? (final.seconds - initial.seconds) * 1000 / Double(count) : nil
+                    let drops = model.metrics.outputDrops.flatMap { end in initialDrops.map { end - $0 } }
+                    func measurement(_ value: Double?) -> String { value.map { String(format: "%.2f", $0) } ?? "N/A" }
+                    let line = "MATRIX \(id) input=\(measurement(actual)) synth=\(measurement(generated)) " +
+                        "completed=\(measurement(completed)) gpuMs=\(measurement(gpu)) avPeakMs=\(measurement(peakAV)) " +
+                        "drops=\(drops.map(String.init) ?? "N/A") decoderDrops=\(model.metrics.decoderDrops.map(String.init) ?? "N/A") " +
+                        "cacheSec=\(measurement(model.metrics.bufferSeconds)) footprintMiB=\(try XCTUnwrap(physicalFootprint())) " +
+                        "metalMiB=\(device.currentAllocatedSize >> 20) output=\(final.width)x\(final.height)\n"
+                    FileHandle.standardOutput.write(Data(line.utf8))
+                    XCTAssertGreaterThan(actual, 0, id)
+                    XCTAssertGreaterThan(completed, 0, id)
+                    XCTAssertEqual(final.errors, 0, id)
+                    XCTAssertEqual(model.retryAttempt, 0, id)
+                    XCTAssertNil(model.playbackErrorMessage, id)
+                    XCTAssertGreaterThan(model.mpv.playbackTime, 2, id)
+                    if !effects.contains("fi") { XCTAssertEqual(generated, 0, id) }
+                    let scaled = effects.contains("sr") && MTLFXSpatialScalerDescriptor.supportsDevice(device)
+                    let expectedHeight = scaled ? descriptor[0] * 3 / 2 : descriptor[0]
+                    XCTAssertEqual(final.height, expectedHeight, id)
+                    XCTAssertEqual(final.width, expectedHeight * 16 / 9, id)
+                    if effects.contains("fi") && descriptor[0] == 720 {
+                        XCTAssertGreaterThan(generated, 0, id)
+                    }
+                    model.closeMedia()
+                    XCTAssertNil(model.mpv.latestFrame)
+                }
+            }
+        }
+    }
+
     private func makeView(_ device: MTLDevice, width: Int, height: Int) -> MTKView {
         let view = MTKView(frame: CGRect(x: 0, y: 0, width: width, height: height), device: device)
         view.isPaused = true
@@ -182,5 +279,135 @@ extension NetworkPlaybackTests {
             }
         }
         return result == KERN_SUCCESS ? Int(info.phys_footprint >> 20) : nil
+    }
+}
+
+/// These drawables belong to a real window. A presented callback does
+/// not imply new content: app redraws are counted separately from synthesis.
+private final class WindowDraws: NSObject, MTKViewDelegate {
+    final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var presented = 0, notPresented = 0
+        func record(time: CFTimeInterval) {
+            lock.lock()
+            defer { lock.unlock() }
+            if time > 0 { presented += 1 } else { notPresented += 1 }
+        }
+        var counts: (shown: Int, skipped: Int) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (presented, notPresented)
+        }
+    }
+
+    let counter = Counter()
+    let renderer: Renderer
+
+    init(_ renderer: Renderer) { self.renderer = renderer }
+
+    func draw(in view: MTKView) {
+        view.currentDrawable?.addPresentedHandler { [counter] drawable in
+            counter.record(time: drawable.presentedTime)
+        }
+        renderer.draw(in: view)
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        renderer.mtkView(view, drawableSizeWillChange: size)
+    }
+}
+
+extension NetworkPlaybackTests {
+    /// Opt in only. This shows a non-activating panel for a few seconds on
+    /// each screen without changing displays, Spaces or the system volume.
+    func testWindowAcrossDisplays() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["SRV_WINDOW_TEST"] == "1" else {
+            throw XCTSkip("Opt in with python3 script/test-network.py --displays")
+        }
+        let base = try server()
+        _ = NSApplication.shared
+        let screens = NSScreen.screens
+        guard let first = screens.first else { throw XCTSkip("No active window server") }
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let frames = GPUFrames()
+        let renderer = Renderer(device: device, playerViewModel: model) { frames.record($0) }
+        let draws = WindowDraws(renderer)
+        let view = MTKView(frame: CGRect(x: 0, y: 0, width: 800, height: 450), device: device)
+        view.isPaused = true
+        view.delegate = draws
+        view.preferredFramesPerSecond = 120
+        view.colorPixelFormat = PipelineFormat.drawable
+        view.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+        let panel = NSPanel(contentRect: view.frame, styleMask: [.nonactivatingPanel, .titled],
+                            backing: .buffered, defer: false, screen: first)
+        panel.title = "SuperResVideoPlayer — Display test"
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.ignoresMouseEvents = true
+        panel.contentView = view
+        defer {
+            view.isPaused = true
+            view.delegate = nil
+            panel.orderOut(nil)
+            panel.close()
+        }
+        model.imageEnhancementEnabled = true
+        model.enhancementEngine = .neural
+        model.enhancementStrength = 0.6
+        model.superResolutionEnabled = true
+        model.upscaleFactor = 1.5
+        model.frameInterpolationMultiplier = 2
+        let file = URL(fileURLWithPath: try XCTUnwrap(env["SRV_TEST_PLAYBACK_FILE"]))
+            .deletingLastPathComponent().appendingPathComponent("continuous.mp4")
+        let sources = [try MediaSource(file: file), try MediaSource(network: base + "/continuous.mp4")]
+        for source in sources {
+            model.load(source, remember: false)
+            try await waitFor("first window frame", timeout: 10) { model.isPlaying && model.mpv.latestFrame != nil }
+            renderer.sync(with: model)
+            let generation = try XCTUnwrap(model.mpv.latestFrame).generation
+            for screen in screens {
+                let number = try XCTUnwrap(screen.deviceDescription[.init("NSScreenNumber")] as? NSNumber)
+                let display = number.uint32Value
+                let role = CGDisplayIsBuiltin(display) != 0 ? "internal" : "external"
+                let mode = try XCTUnwrap(CGDisplayCopyDisplayMode(display))
+                let bounds = screen.visibleFrame
+                let frame = NSRect(x: bounds.midX - 400, y: bounds.midY - 225, width: 800, height: 450)
+                panel.setFrame(panel.frameRect(forContentRect: frame), display: true)
+                panel.orderFrontRegardless()
+                view.isPaused = false
+                try await waitFor("window on \(role) display") { panel.screen == screen && panel.isVisible }
+                try await Task.sleep(for: .seconds(1))
+                let initial = frames.snapshot, counts = draws.counter.counts
+                let start = CACurrentMediaTime(), position = model.mpv.playbackTime
+                try await Task.sleep(for: .seconds(3))
+                let elapsed = CACurrentMediaTime() - start
+                let final = frames.snapshot, last = draws.counter.counts
+                let shown = last.shown - counts.shown
+                let skipped = last.skipped - counts.skipped
+                let completed = final.completed - initial.completed
+                let inputs = final.inputs - initial.inputs
+                let synth = final.metalFX + final.warp - initial.metalFX - initial.warp
+                func rate(_ count: Int) -> String { String(format: "%.2f", Double(count) / elapsed) }
+                let data = model.metrics
+                let timed = final.timed - initial.timed
+                let gpu = timed > 0 ? String(format: "%.3f", (final.seconds - initial.seconds) * 1000 / Double(timed)) : "N/A"
+                let av = data.avSync.map { String(format: "%.2f", $0 * 1000) } ?? "N/A"
+                let size = view.drawableSize
+                print("WINDOW \(source.kind.rawValue) \(role) mode=\(mode.pixelWidth)x\(mode.pixelHeight) maxHz=\(screen.maximumFramesPerSecond) backing=\(screen.backingScaleFactor) drawable=\(Int(size.width))x\(Int(size.height)) input=\(rate(inputs)) synth=\(rate(synth)) completed=\(rate(completed)) presented=\(rate(shown)) skippedCallbacks=\(skipped) gpuMs=\(gpu) avMs=\(av)")
+                XCTAssertEqual(view.convertToBacking(view.bounds).size, size)
+                XCTAssertEqual(model.mpv.latestFrame?.generation, generation)
+                XCTAssertEqual(model.retryAttempt, 0)
+                XCTAssertEqual(final.errors, 0)
+                XCTAssertEqual(final.height, 1080)
+                XCTAssertGreaterThan(inputs, 0)
+                XCTAssertGreaterThan(shown, 0)
+                XCTAssertGreaterThan(model.mpv.playbackTime - position, 2)
+            }
+            view.isPaused = true
+            model.closeMedia()
+        }
     }
 }

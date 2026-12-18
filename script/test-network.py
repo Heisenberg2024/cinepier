@@ -19,7 +19,11 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def fixtures(directory, soak=0):
+PROFILES = [(720, 24), (1080, 24), (1080, 30), (1080, 60), (1440, 30), (1440, 60),
+            (2160, 24), (2160, 30), (2160, 60)]
+
+
+def fixtures(directory, soak=0, matrix=False):
     def ffmpeg(*args):
         subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", *args],
                        check=True, cwd=directory)
@@ -51,6 +55,19 @@ def fixtures(directory, soak=0):
     ffmpeg("-i", "clip.mp4", "-t", "4", "-vf", "scale=320:180", "-c:v", "libvpx",
            "-deadline", "realtime", "-cpu-used", "8", "-c:a", "libopus", "-sn", "clip.webm")
 
+    if not matrix and not soak:
+        ffmpeg("-i", "clip.mp4", "-vf", "scale=854:480", "-c:v", "libx264",
+               "-preset", "ultrafast", "-c:a", "copy", "-sn", "-movflags", "+faststart", "low.mp4")
+        ffmpeg("-i", "clip.mp4", "-vf",
+               "scale=1280:720,drawbox=0:0:400:200:red:fill,drawbox=0:0:400:200:blue:fill:enable='gte(t,4)'", "-c:v", "libx264",
+               "-preset", "ultrafast", "-an", "-sn", "-movflags", "+faststart", "high.mp4")
+    if matrix:
+        for height, fps in PROFILES:
+            width = height * 16 // 9
+            ffmpeg("-f", "lavfi", "-i", f"testsrc2=size={width}x{height}:rate={fps}:duration=7",
+                   "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=7",
+                   "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-g", str(fps),
+                   "-c:a", "aac", "-movflags", "+faststart", f"profile_{height}_{fps}.mp4")
     if soak:
         # Loop packets, not a playback list. This exercises one continuous
         # demuxer session, including eviction, without reinitializing the GPU.
@@ -164,6 +181,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("User-Agent") != "Player/1" or self.headers.get("X-Test") != "a,b":
                 return self.send_error(403)
             name = "clip.mp4"
+        if name in ("video-track", "audio-track"):
+            if (self.headers.get("User-Agent") != "Fixture/1"
+                    or self.headers.get("Referer") != f"http://127.0.0.1:{self.server.server_port}/"
+                    or url.query != "sig=one%2Ftwo&v=0&v=1"):
+                return self.send_error(403)
+            name = "high.mp4" if name == "video-track" else "audio.m4a"
         if name == "private":
             if self.headers.get("X-Test") is not None:
                 return self.send_error(403)
@@ -214,47 +237,73 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     args = sys.argv[1:]
     soak = 0
-    if args[:1] == ["--soak"]:
+    matrix = None
+    displays = args == ["--displays"]
+    if displays:
+        args = ["--filter", "NetworkPlaybackTests.testWindowAcrossDisplays"]
+    elif args[:1] == ["--matrix"]:
+        if args not in (["--matrix"], ["--matrix", "full"]):
+            raise SystemExit("Usage: python3 script/test-network.py --matrix [full]")
+        matrix = "full" if len(args) > 1 else "smoke"
+        args = ["--filter", "NetworkPlaybackTests.testPlaybackMatrix"]
+    elif args[:1] == ["--soak"]:
         if len(args) != 2 or not args[1].isdigit() or not 10 <= int(args[1]) <= 7200:
             raise SystemExit("Usage: python3 script/test-network.py --soak <10..7200 seconds>")
         soak = int(args[1])
         args = ["--filter", "NetworkPlaybackTests.testContinuousNetworkPlayback"]
     with tempfile.TemporaryDirectory(prefix="srv-test-") as temp:
         directory = Path(temp)
-        fixtures(directory, soak)
+        fixtures(directory, 60 if displays else soak, matrix)
         # Keep the temporary key outside the directory served over HTTP.
         with tempfile.TemporaryDirectory() as tls_dir, \
                 ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, \
                 ThreadingHTTPServer(("127.0.0.1", 0), Handler) as tls, \
+                ThreadingHTTPServer(("127.0.0.1", 0), Handler) as mismatch, \
                 socketserver.ThreadingTCPServer(("127.0.0.1", 0), RTSP) as rtsp:
-            key, cert = Path(tls_dir) / "key", Path(tls_dir) / "cert"
-            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                            "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=localhost",
-                            "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"],
-                           stderr=subprocess.DEVNULL, check=True)
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            context.load_cert_chain(cert, key)
-            tls.socket = context.wrap_socket(tls.socket, server_side=True)
+            # Both isolated test certificates are trusted by the test
+            # player. Only the first one names the loopback host.
+            ca = Path(tls_dir) / "ca.pem"
+            for host, names in ((tls, "DNS:localhost,IP:127.0.0.1"), (mismatch, "DNS:unrelated.invalid")):
+                key, cert = Path(tls_dir) / "key", Path(tls_dir) / "cert"
+                subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                                "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=" + names[4:].split(",")[0],
+                                "-addext", "subjectAltName=" + names], stderr=subprocess.DEVNULL, check=True)
+                with ca.open("ab") as roots:
+                    roots.write(cert.read_bytes())
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                context.load_cert_chain(cert, key)
+                host.socket = context.wrap_socket(host.socket, server_side=True)
             server.first_failure = server.interrupt_start = 0
-            rtsp.directory = tls.directory = server.directory = directory
+            rtsp.directory = tls.directory = mismatch.directory = server.directory = directory
             threading.Thread(target=rtsp.serve_forever, daemon=True).start()
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 rtmp_port = probe.getsockname()[1]
+            threading.Thread(target=mismatch.serve_forever, daemon=True).start()
             threading.Thread(target=tls.serve_forever, daemon=True).start()
             threading.Thread(target=server.serve_forever, daemon=True).start()
             env = dict(os.environ, SRV_TEST_HTTP=f"http://127.0.0.1:{server.server_port}",
-                       SRV_TEST_CA=str(cert), SRV_TEST_FFMPEG=shutil.which("ffmpeg"),
+                       SRV_TEST_CA=str(ca), SRV_TEST_MISMATCH_TLS=f"https://127.0.0.1:{mismatch.server_port}",
+                       SRV_TEST_FFMPEG=shutil.which("ffmpeg"),
                        SRV_TEST_RTSP=f"rtsp://127.0.0.1:{rtsp.server_address[1]}/test",
                        SRV_TEST_RTMP=f"rtmp://127.0.0.1:{rtmp_port}/live/clip",
                        SRV_TEST_TLS=f"https://127.0.0.1:{tls.server_port}",
                        SRV_TEST_PLAYBACK_FILE=str(directory / "clip.mp4"))
+            archive_pc = "/opt/homebrew/opt/libarchive/lib/pkgconfig"
+            env["PKG_CONFIG_PATH"] = os.pathsep.join(filter(None, [archive_pc, env.get("PKG_CONFIG_PATH")]))
+            if displays:
+                env["SRV_WINDOW_TEST"] = "1"
             if soak:
                 env["SRV_NETWORK_SOAK_SECONDS"] = str(soak)
+            if matrix:
+                env["SRV_PLAYBACK_MATRIX"] = matrix
+                env["SRV_TEST_PROFILES"] = ",".join(f"{height}_{fps}" for height, fps in PROFILES)
             if args:
                 scratch = Path(os.environ.get("TMPDIR", "/tmp")) / "SuperResVideoPlayer-build"
                 if soak:
                     scratch = scratch.with_name("SuperResVideoPlayer-soak")
+                if matrix:
+                    scratch = scratch.with_name("SuperResVideoPlayer-matrix")
                 command = ["swift", "test", "--scratch-path", str(scratch), "-Xswiftc", "-gnone",
                            *args]
             else:
@@ -264,6 +313,7 @@ def main():
             finally:
                 server.shutdown()
                 tls.shutdown()
+                mismatch.shutdown()
                 rtsp.shutdown()
 
 

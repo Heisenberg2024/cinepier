@@ -354,6 +354,115 @@ final class NetworkPlaybackTests: XCTestCase {
         XCTAssertEqual(model.quality, .height(720))
     }
 
+    func testWebsiteSwitchesToSeparateAudioWithProtectedHeadersWhilePaused() async throws {
+        let base = try server()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tool = directory.appendingPathComponent("yt-dlp")
+        let page = try MediaSource(network: base + "/page.html", mode: .website)
+        let response = """
+        {"title":"Two qualities","http_headers":{"User-Agent":"Fixture/1","Referer":"\(base)/"},
+         "formats":[{"url":"\(base)/low.mp4","height":480,"acodec":"aac"},
+                    {"url":"\(base)/video-track?sig=one%2Ftwo&v=0&v=1","height":720,"acodec":"none"},
+                    {"url":"\(base)/audio-track?sig=one%2Ftwo&v=0&v=1","vcodec":"none","acodec":"aac"}]}
+        """
+        // Use a static helper. Only the JSON file contains test URLs.
+        try response.write(to: tool.appendingPathExtension("json"), atomically: true, encoding: .utf8)
+        try "#!/bin/sh\n/bin/cat \"$0.json\"\n".write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        model.load(page, extractor: tool, quality: .height(720), startPaused: true)
+        try await waitFor("initial paused frame") { model.playbackState == .paused && model.mpv.latestFrame != nil }
+        try checkSeekPixels(try XCTUnwrap(model.mpv.latestFrame).pixelBuffer, blue: false, "Expected a red first frame")
+        model.retryPlayback(quality: .height(480))
+        try await waitFor("paused muxed quality") { model.playbackState == .paused && model.mpv.latestFrame != nil }
+        model.togglePlayPause()
+        try await waitFor("muxed quality") { model.canSeek && model.currentTime > 0.25 && model.mpv.latestFrame != nil }
+        XCTAssertEqual(CVPixelBufferGetHeight(try XCTUnwrap(model.mpv.latestFrame).pixelBuffer), 480)
+        XCTAssertEqual(model.qualities, [.auto, .height(480), .height(720), .best])
+        model.togglePlayPause()
+        model.seek(toSeconds: 5.5)
+        try await waitFor("paused position") { model.playbackState == .paused && abs(model.currentTime - 5.5) < 0.1 }
+        model.retryPlayback(quality: .best)
+        try await waitFor("selected separate audio and restored paused position", timeout: 10) {
+            (model.playbackState == .paused && model.mpv.latestFrame != nil && abs(model.mpv.playbackTime - 5.5) < 0.1)
+                || model.playbackErrorMessage != nil
+        }
+        XCTAssertNil(model.playbackErrorMessage)
+        XCTAssertEqual(model.retryAttempt, 0)
+        let image = try XCTUnwrap(model.mpv.latestFrame).pixelBuffer
+        XCTAssertEqual(CVPixelBufferGetHeight(image), 720)
+        try checkSeekPixels(image, blue: true, "The picture must match the restored position, not the first frame")
+        XCTAssertTrue(model.audioTracks.contains { $0.isSelected })
+        XCTAssertEqual(model.recent.map(\.id), [page.playbackArgument])
+        model.togglePlayPause()
+        try await waitFor("resumed synchronized split tracks") { model.currentTime > 6.2 && model.metrics.avSync != nil }
+        XCTAssertLessThan(abs(try XCTUnwrap(model.metrics.avSync)), 0.1)
+
+        model.togglePlayPause()
+        model.seek(toSeconds: 1.5)
+        try await waitFor("back to red") { model.playbackState == .paused && abs(model.mpv.playbackTime - 1.5) < 0.1 }
+        model.retryPlayback(quality: .height(720))
+        try await waitFor("refreshed streams at red position") {
+            model.playbackState == .paused && model.mpv.latestFrame != nil && abs(model.mpv.playbackTime - 1.5) < 0.1
+        }
+        try checkSeekPixels(try XCTUnwrap(model.mpv.latestFrame).pixelBuffer, blue: false, "Stale frame after quality change")
+    }
+
+    func testPausedInitialSeekWhileDeliveringReadyCallback() async throws {
+        let base = try server()
+        let player = MPVPlayer()
+        defer { player.shutdown() }
+        var finishedBeforeReady = false
+        player.onLoaded = { [weak player] in
+            guard let player else { return }
+            player.seek(to: 5.5)
+            // Deliberately hold this synchronous test callback while the
+            // event and render queues see PLAYBACK_RESTART. The engine
+            // must wait for ready delivery before publishing any pixels.
+            let deadline = ProcessInfo.processInfo.systemUptime + 2
+            while player.playbackTime < 5 && ProcessInfo.processInfo.systemUptime < deadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            finishedBeforeReady = abs(player.playbackTime - 5.5) < 0.1
+            Thread.sleep(forTimeInterval: 0.1)
+            XCTAssertNil(player.latestFrame)
+        }
+        let video = try MediaSource(network: base + "/high.mp4")
+        let audio = try MediaSource(network: base + "/audio.m4a")
+        player.load(video, audio: audio, startPaused: true)
+        try await waitFor("deferred paused seek frame") { player.latestFrame != nil }
+        XCTAssertTrue(finishedBeforeReady)
+        try checkSeekPixels(try XCTUnwrap(player.latestFrame).pixelBuffer, blue: true, "Incorrect first frame")
+    }
+
+    func testHTTPSPlaylistAndHostnameVerification() async throws {
+        _ = try server()
+        let env = ProcessInfo.processInfo.environment
+        let base = try XCTUnwrap(env["SRV_TEST_TLS"])
+        guard base.hasPrefix("https://127.0.0.1:") else { return XCTFail("TLS loopback required") }
+        let ca = URL(fileURLWithPath: try XCTUnwrap(env["SRV_TEST_CA"]))
+        let player = MPVPlayer(tlsCAFile: ca)
+        defer { player.shutdown() }
+        var error: String?
+        player.onError = { error = $0.message }
+        player.load(try MediaSource(network: base + "/master.m3u8"))
+        try await waitFor("HTTPS HLS segments", timeout: 10) {
+            (player.latestFrame != nil && player.playbackTime > 1.5) || error != nil
+        }
+        XCTAssertNil(error)
+        XCTAssertEqual(CVPixelBufferGetWidth(try XCTUnwrap(player.latestFrame).pixelBuffer), 640)
+        let wrongName = try XCTUnwrap(env["SRV_TEST_MISMATCH_TLS"])
+        guard wrongName.hasPrefix("https://127.0.0.1:") else { return XCTFail("TLS loopback required") }
+        error = nil
+        player.load(try MediaSource(network: wrongName + "/clip.mp4"))
+        try await waitFor("host name mismatch") { player.latestFrame != nil || error != nil }
+        XCTAssertNil(player.latestFrame)
+        XCTAssertTrue(try XCTUnwrap(error).contains("TLS"))
+    }
+
     func testTrustedTLSRTSPAndRTMPProduceVideoWithAudio() async throws {
         _ = try server()
         let env = ProcessInfo.processInfo.environment
@@ -470,18 +579,23 @@ final class NetworkPlaybackTests: XCTestCase {
             try await waitFor("final seek and pixels") {
                 model.playbackState == .paused && model.mpv.latestFrame != nil
             }
-            let frame = try XCTUnwrap(model.mpv.latestFrame)
-            let image = frame.pixelBuffer
-            CVPixelBufferLockBaseAddress(image, .readOnly)
-            defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
-            let row = try XCTUnwrap(CVPixelBufferGetBaseAddress(image)).advanced(by: CVPixelBufferGetBytesPerRow(image) * 90)
-            if CVPixelBufferGetPixelFormatType(image) == PipelineFormat.coreVideo {
-                let pixel = row.assumingMemoryBound(to: UInt16.self).advanced(by: 160 * 4)
-                XCTAssertGreaterThan(pixel[blue ? 2 : 0], 48_000, "Stale seek pixels at iteration \(index)")
-            } else {
-                let pixel = row.assumingMemoryBound(to: UInt8.self).advanced(by: 160 * 4)
-                XCTAssertGreaterThan(pixel[blue ? 0 : 2], 180, "Stale seek pixels at iteration \(index)")
-            }
+            try checkSeekPixels(try XCTUnwrap(model.mpv.latestFrame).pixelBuffer, blue: blue, "Stale seek pixels at iteration \(index)")
+        }
+    }
+
+    private func checkSeekPixels(_ image: CVPixelBuffer, blue: Bool, _ message: String) throws {
+        guard CVPixelBufferGetWidth(image) > 160, CVPixelBufferGetHeight(image) > 90,
+              CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else {
+            return XCTFail("The test frame is too small or could not be mapped")
+        }
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        let row = try XCTUnwrap(CVPixelBufferGetBaseAddress(image)).advanced(by: CVPixelBufferGetBytesPerRow(image) * 90)
+        if CVPixelBufferGetPixelFormatType(image) == PipelineFormat.coreVideo {
+            let pixel = row.assumingMemoryBound(to: UInt16.self).advanced(by: 160 * 4)
+            XCTAssertGreaterThan(pixel[blue ? 2 : 0], 48_000, message)
+        } else {
+            let pixel = row.assumingMemoryBound(to: UInt8.self).advanced(by: 160 * 4)
+            XCTAssertGreaterThan(pixel[blue ? 0 : 2], 180, message)
         }
     }
 }
