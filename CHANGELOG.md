@@ -8,6 +8,10 @@
   pool, and fused Neural area averaging into the sharpening pass. The
   timing panel reports surface traffic, CPU fallback uploads, owned
   intermediate textures and skipped updates at color changes.
+- Synchronized the handoff to GPU timing, completion and presentation
+  callbacks. Late samples can no longer fill or drain the active picture
+  window after a seek, media change or visibility change. Switching
+  screens resets presentation timing even at identical refresh rates.
 - Adjusted drawable buffering and timing using presentation callbacks.
   A late drawable can still use an available midpoint until its real
   playback deadline. Matching 60 fps source and draw rates keep timed

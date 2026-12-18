@@ -1,4 +1,5 @@
 import Metal
+import os
 import Foundation
 import SuperResCore
 
@@ -57,33 +58,51 @@ final class CommandHealth: @unchecked Sendable {
     }
 }
 
-/// A render epoch owns one mailbox. Replacing it on seek, media change or
-/// policy reset means late completions can only update their old mailbox.
-final class RenderFeedback: @unchecked Sendable {
-    struct Window {
+/// Draw owns the current generation. A Metal completion captures a value
+/// copy containing that generation and the same lock-protected storage.
+/// Reset retires all prior copies without publishing a new lock reference.
+struct RenderFeedback: Sendable {
+    struct Window: Sendable {
         fileprivate var gpuTotal = 0.0, count = 0
         var meanGPU: Double? { count > 0 ? gpuTotal / Double(count) : nil }
         fileprivate(set) var lineArt: Bool?
         fileprivate(set) var failed = false
     }
-    private let lock = NSLock()
-    private var window = Window()
+
+    private struct State: Sendable {
+        var generation: UInt64 = 0
+        var window = Window()
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private var generation: UInt64 = 0
+
+    mutating func reset() {
+        generation = state.withLock {
+            $0.generation &+= 1
+            $0.window = Window()
+            return $0.generation
+        }
+    }
 
     func record(milliseconds: Double, processed: Bool, lineArt: Bool?, success: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard success else { window.failed = true; return }
-        if processed, milliseconds.isFinite, milliseconds > 0 {
-            window.gpuTotal += milliseconds
-            window.count += 1
+        state.withLock { current in
+            guard current.generation == generation else { return }
+            guard success else { current.window.failed = true; return }
+            if processed, milliseconds.isFinite, milliseconds > 0 {
+                current.window.gpuTotal += milliseconds
+                current.window.count += 1
+            }
+            if let lineArt { current.window.lineArt = lineArt }
         }
-        if let lineArt { window.lineArt = lineArt }
     }
 
     func take() -> Window {
-        lock.lock()
-        defer { window = Window(); lock.unlock() }
-        return window
+        state.withLock { current in
+            guard current.generation == generation else { return Window() }
+            defer { current.window = Window() }
+            return current.window
+        }
     }
 }
 

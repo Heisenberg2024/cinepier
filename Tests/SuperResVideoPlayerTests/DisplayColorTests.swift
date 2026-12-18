@@ -62,6 +62,29 @@ final class DisplayColorTests: XCTestCase {
         }
     }
 
+    func testScreenIdentitySeparatesTimingEvenWithIdenticalDisplayModes() throws {
+        let state = SurfaceColorState()
+        state.replace(.sdr, screen: 11) {}
+        let first = try XCTUnwrap(state.snapshot)
+        state.replace(.sdr, screen: 22) {}
+        let second = try XCTUnwrap(state.snapshot)
+        XCTAssertNotEqual(second.visibilityID, first.visibilityID)
+        XCTAssertFalse(state.record(first, generation: 1, time: 3))
+        XCTAssertTrue(state.record(second, generation: 1, time: 2))
+
+        // Updating the same screen's EDR allowance must not continually
+        // restart motion estimation or the presentation timing window.
+        for level in [2.5, 2.75, 2.4] {
+            state.replace(.init(target: .linearP3, headroom: level), screen: 22) {}
+            XCTAssertEqual(try XCTUnwrap(state.snapshot).visibilityID, second.visibilityID)
+        }
+        state.replace(.sdr, screen: nil) {}
+        let transient = try XCTUnwrap(state.snapshot)
+        XCTAssertNotEqual(transient.visibilityID, second.visibilityID)
+        state.replace(.sdr, screen: 22) {}
+        XCTAssertNotEqual(try XCTUnwrap(state.snapshot).visibilityID, transient.visibilityID)
+    }
+
     func testRetiredLayerCannotReportAnOldPresentation() throws {
         let state = SurfaceColorState()
         let a = DisplayColor.resolve(source: pq, highPrecision: true, preference: .auto, potential: 16, current: 3)

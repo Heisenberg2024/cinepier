@@ -66,7 +66,7 @@ final class GPUStageTimer: @unchecked Sendable {
     func finish(_ start: Stamp, on command: MTLCommandBuffer, feedback: MotionFeedback, stage: Stage,
                 output: MTLTexture? = nil) {
         let marked = mark(1, on: command, texture: output)
-        command.addCompletedHandler { [self] buffer in
+        command.onPlaybackCompletion { [self] buffer in
             defer { release() }
             guard marked, buffer.status == .completed else { return }
             let end = device.sampleTimestamps()

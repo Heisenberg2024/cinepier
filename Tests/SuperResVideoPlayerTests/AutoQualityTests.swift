@@ -77,6 +77,72 @@ final class AutoQualityTests: XCTestCase {
         XCTAssertEqual(clock.publication, 8)
     }
 
+    func testMetalCallbacksCannotRepopulateRetiredPictureFeedback() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        var mailbox = RenderFeedback()
+        for _ in 0..<128 {
+            let retired = mailbox
+            let commands = try XCTUnwrap(queue.makeCommandBuffer())
+            commands.onPlaybackCompletion { _ in
+                retired.record(milliseconds: 90, processed: true, lineArt: true, success: true)
+                retired.record(milliseconds: 0, processed: true, lineArt: nil, success: false)
+            }
+            // Model a close or seek during encoding. A retired copy can
+            // neither write to nor drain the new window after completion.
+            mailbox.reset()
+            let active = mailbox
+            commands.onPlaybackCompletion { _ in
+                active.record(milliseconds: 4, processed: true, lineArt: false, success: true)
+            }
+            commands.commit()
+            commands.waitUntilCompleted()
+            XCTAssertEqual(commands.status, .completed)
+            let old = retired.take()
+            XCTAssertNil(old.meanGPU)
+            XCTAssertNil(old.lineArt)
+            XCTAssertFalse(old.failed)
+            let result = mailbox.take()
+            XCTAssertEqual(result.meanGPU, 4)
+            XCTAssertEqual(result.lineArt, false)
+            XCTAssertFalse(result.failed)
+            XCTAssertNil(active.take().meanGPU)
+        }
+    }
+
+    func testMetalCallbackConsumesItsCaptureOnce() {
+        let feedback = MotionFeedback()
+        let pending = MetalCallback<Int> { value in
+            feedback.complete(.init(input: UInt64(value), phase: 0), generated: nil, gpu: 0.001, success: true)
+        }
+        DispatchQueue.concurrentPerform(iterations: 128) { pending.deliver($0) }
+        XCTAssertEqual(feedback.take().completed, 1)
+    }
+
+    func testResetWhileMetalFeedbackIsInFlight() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        var mailbox = RenderFeedback()
+        for _ in 0..<128 {
+            let snapshot = mailbox
+            let motion = MotionFeedback()
+            let commands = try XCTUnwrap(queue.makeCommandBuffer())
+            commands.onPlaybackCompletion { _ in
+                snapshot.record(milliseconds: 20, processed: true, lineArt: true, success: true)
+                motion.record(.interpolation, seconds: 0.002)
+            }
+            commands.commit()
+            // Race the completion. Regardless of order, the next generation
+            // starts empty and the motion sample reaches its original owner.
+            mailbox.reset()
+            commands.waitUntilCompleted()
+            XCTAssertEqual(commands.status, .completed)
+            XCTAssertEqual(motion.take().interpolationGPU.mean, 0.002)
+            XCTAssertNil(mailbox.take().meanGPU)
+            XCTAssertNil(snapshot.take().lineArt)
+        }
+    }
+
     func testFrameFeedbackIgnoresRedrawsAndLateSamples() {
         let first = RenderFeedback()
         let second = RenderFeedback()

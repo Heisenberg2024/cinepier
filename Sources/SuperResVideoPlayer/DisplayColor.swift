@@ -120,7 +120,7 @@ final class SurfaceColorState: @unchecked Sendable {
         let preference: HDRPreference
         let color: DisplayColor
         let revision: UInt64
-        // Continuous visibility outlives color and headroom revisions.
+        // Keep the timing window only while visible on the same screen.
         let visibilityID: UUID
         let screen: UInt32?
     }
@@ -144,10 +144,13 @@ final class SurfaceColorState: @unchecked Sendable {
         _ = beginChange(interrupted: true)
     }
 
-    private func beginChange(interrupted: Bool) -> UInt64 {
+    private func beginChange(interrupted: Bool, screen: UInt32? = nil) -> UInt64 {
         lock.lock()
         defer { lock.unlock() }
-        if interrupted { visibilityID = UUID() }
+        // A second panel can have the same nominal refresh rate but a
+        // different compositor delay. Retire the earlier timing samples
+        // even if its last drawable is still awaiting presentation.
+        if interrupted || active == nil || active?.screen != screen { visibilityID = UUID() }
         active = nil
         presentedGeneration = nil
         latestTime = 0
@@ -157,7 +160,7 @@ final class SurfaceColorState: @unchecked Sendable {
 
     func replace(_ color: DisplayColor, input: Input = Input(), preference: HDRPreference = .auto,
                  screen: UInt32? = nil, apply: () -> Void) {
-        let token = beginChange(interrupted: false)
+        let token = beginChange(interrupted: false, screen: screen)
         // AppKit property setters can cause reentrant layout. Never call
         // them while holding a lock needed by the render or callback queue.
         apply()

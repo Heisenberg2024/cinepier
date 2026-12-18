@@ -598,7 +598,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let feedback = motion.feedback
         let submitted = CACurrentMediaTime()
         submissions.submitted(at: submitted)
-        commandBuffer.addCompletedHandler { [observeFrame, submissions] buffer in
+        commandBuffer.onPlaybackCompletion { [observeFrame, submissions] buffer in
             submissions.finished(submittedAt: submitted)
             let elapsed = buffer.gpuEndTime - buffer.gpuStartTime
             let success = buffer.status == .completed
@@ -614,7 +614,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let target = scheduledTime(for: id, settings: settings)
         let generation = frame.generation
         if let snapshot { inspectDrawable?(commandBuffer, drawable, snapshot, generation) }
-        drawable.addPresentedHandler { [observePresentation, weak surface] item in
+        drawable.onPlaybackPresentation { [observePresentation, weak surface] item in
             let kind = feedback.present(id, submitted: submitted, presented: item.presentedTime, target: target)
             observePresentation?(kind)
             if let snapshot, colorState?.record(snapshot, generation: generation, time: item.presentedTime) == true {

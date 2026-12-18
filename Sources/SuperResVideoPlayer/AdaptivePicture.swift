@@ -13,7 +13,7 @@ struct PictureReadout: Equatable, Sendable {
 }
 
 /// Owned by Renderer on the draw thread. Completions capture only a
-/// RenderFeedback instance and the optional per-sample GPU counters.
+/// RenderFeedback generation and the optional per-sample GPU counters.
 final class AdaptivePicture {
     private let device: MTLDevice
     let pressure = PicturePressure()
@@ -53,7 +53,7 @@ final class AdaptivePicture {
 
     func reset() {
         epoch = nil
-        mailbox = RenderFeedback()
+        mailbox.reset()
         stabilizer = ScaleStabilizer()
         load = QualityLoad()
         lineArt = false
@@ -85,7 +85,7 @@ final class AdaptivePicture {
         if newEpoch || playing != settings.isPlaying || visibilityID != settings.visibilityID {
             visibilityID = settings.visibilityID
             gpuMilliseconds = nil
-            mailbox = RenderFeedback()
+            if !newEpoch { mailbox.reset() }
             playing = settings.isPlaying
             lastWindow = now
             serial = nil
@@ -151,7 +151,7 @@ final class AdaptivePicture {
         guard let epoch else { return }
         guard playing else {
             if processed {
-                commands.addCompletedHandler { command in
+                commands.onPlaybackCompletion { command in
                     if command.status != .completed { health.markFailed() }
                 }
             }
@@ -164,7 +164,7 @@ final class AdaptivePicture {
         }
         let sample = counters
         let feedback = mailbox
-        commands.addCompletedHandler { command in
+        commands.onPlaybackCompletion { command in
             let ok = command.status == .completed
             if !ok { health.markFailed() }
             let time = (command.gpuEndTime - command.gpuStartTime) * 1000

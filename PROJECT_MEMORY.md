@@ -47,7 +47,7 @@ Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原�
 
 ## 第二阶段画质
 
-- `PicturePolicy` 根据源帧、Drawable、屏幕像素、倍率和系统负载选档。`VideoSurface` 只在主线程读取屏幕与 backing，`Renderer` 通过加锁快照接收。`AdaptivePicture` 在绘制线程决策，每 0.8 秒检查真实 GPU 命令时间、输入缺帧、mpv 丢帧和热/内存压力。换源和 Seek 使用新的 `RenderFeedback` 和 `CommandHealth`，丢弃旧代次回调。低频 GPU 采样平坦区与硬边比例，连续命中才用线稿参数。
+- `PicturePolicy` 根据源帧、Drawable、屏幕像素、倍率和系统负载选档。`VideoSurface` 只在主线程读取屏幕与 backing，`Renderer` 通过加锁快照接收。`AdaptivePicture` 在绘制线程决策，每 0.8 秒检查真实 GPU 命令时间、输入缺帧、mpv 丢帧和热/内存压力。换源和 Seek 重置 `RenderFeedback` 的统计代次并替换 `CommandHealth`，丢弃旧代次回调。低频 GPU 采样平坦区与硬边比例，连续命中才用线稿参数。
 - `SpatialPass` 统一校验 MetalFX 设备、尺寸、格式和实际分配，播放按稳定倍率复用。强度在 CAS 末端混合完整重建结果，零强度旁路。新用户默认两项 Auto，保留已有手动偏好。色彩信息未就绪或识别到 HDR 时跳过图像增强与超分。Auto 导出按首帧尺寸选择固定档，目标不超过 4K，原始高分辨率不缩小。Max 仍仅用于有模型的本地导出。
 - 对比用 `VideoPresentation` 的同一视口与片元着色器，对比插帧之后、图像处理之前和处理之后的纹理。左右或上下分屏支持拖动；按住 V 临时查看原画，失焦释放；一键关闭同时停用插帧。对比状态不持久化、不参与缓存键和离线导出。
 - `MPVPlayer.FrameSequence` 独立统计真实输入和纹理发布，避免将重复帧和字幕重绘视为漏帧。画面只接纳与渲染设置同一加载代次的图像。暂停时也观察 GPU 处理失败，下一次绘制丢弃插帧深度与缓存并短暂回到原图。关闭插帧释放光流与中间纹理。`RendererStore` 弱持有协调器，末个画面销毁后无需再等绘制。
@@ -78,8 +78,9 @@ Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原�
 
 - 在第三阶段的同一条 libmpv 软件渲染链路上，确认是普通 8 位 SDR 的输入使用 BGRA8，其余优先 RGBA16。MPVPlayer 在事件线程读 video-params 的原生节点，尺寸、色彩和格式跟随帧发布。PlaybackSurfacePool 用 64 字节行对齐和 5–8 张硬上限，满时先清理过期调度历史，再让 VO 跳过一次更新。保持 IOSurface 直接绑定和 GPU 完成前保活。
 - Neural 将准确的 2×2 块均值合入锐化，省去一张纹理。MotionTimings 核算已绑定的 RGB 缓冲字节、上传回退、池满和自有中间纹理，不估算解码器、MetalFX 内部分配。
+- `MetalCallback` 在注册时和回调线程之间用独立的单次交接传递闭包，取出后解锁再调用。完成、呈现、GPU 计时共用此边界。画质统计按代次隔离，旧副本不能写入或消费新窗口。只用于延长 CVPixelBuffer 生命周期的回调不读写共享状态。
 - VideoSurface 在屏幕至少 180 Hz 且源图像至少 3840×2160 像素时用两张 drawable，其余用三张。DisplayTiming 只为有真实呈现时间及媒体目标的稳定样本提供至多 6 ms 提前量。原帧按目标时刻定时提交，插帧按显示节拍提交。DisplayTiming.pairElapsed 限制提前量，只有真实时间到期才能结束一对输入。内屏双缓冲和逐个定时提交生成帧的原型都出现实测呈现缺失。
-- 完全遮挡时停止请求 drawable 和余量轮询，音频继续。恢复后 visibilityID 重启插帧与画质采样，常规色彩修订不影响采样。隐藏换片可无后续绘制，Renderer.sync 在工作队列内获取 drawGate 后核对最新媒体与加载代次，合并并释放旧资源。禁止主线程持 settingsLock 等待 drawGate。
+- 完全遮挡时停止请求 drawable 和余量轮询，音频继续。恢复可见或切到其他屏幕时 visibilityID 重启插帧与画质采样，包括两屏刷新率相同的情况。同屏 EDR 余量修订不影响采样。隐藏换片可无后续绘制，Renderer.sync 在工作队列内获取 drawGate 后核对最新媒体与加载代次，合并并释放旧资源。禁止主线程持 settingsLock 等待 drawGate。
 - SwiftUI 完整窗口需单独验证。原先用 NONE 观察 sub-text 会让整套控件反复响应空字幕，4K60 插帧严重下降。现在 mpv 事件线程立即复制 STRING，主线程只发布变化值。MPVPlayer 在事件接收和交付时核对跳转代次，完成后重读一次字幕，避免菜单积压时闪回旧文字或丢失仍有效的同一句字幕。PlaybackClock 保存最新时间，播放中进度条通常每秒刷新约 12 次，暂停、跳转、跨整秒、拖动、生成及翻译字幕使用即时通知。用 `python3 script/test-network.py --release --player-window` 验证完整窗口，测试时保持可见。
 
 ## 第四阶段色彩
