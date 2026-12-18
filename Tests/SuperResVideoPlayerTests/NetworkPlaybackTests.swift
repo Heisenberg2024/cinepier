@@ -138,6 +138,7 @@ final class NetworkPlaybackTests: XCTestCase {
         let renderer = Renderer(device: device, playerViewModel: model)
         let view = MTKView(frame: CGRect(x: 0, y: 0, width: 960, height: 540), device: device)
         view.isPaused = true
+        view.delegate = renderer
         view.colorPixelFormat = PipelineFormat.drawable
         model.load(try MediaSource(network: base + "/clip.mp4"))
         try await waitFor("first frame") { model.mpv.latestFrame != nil }
@@ -145,7 +146,7 @@ final class NetworkPlaybackTests: XCTestCase {
         var delays = [Double]()
         for _ in 0..<440 {
             renderer.sync(with: model)
-            renderer.draw(in: view)
+            view.draw()
             try await Task.sleep(nanoseconds: 8_000_000)
             if let stats = model.pipelineStatus, stats != samples.last {
                 print("Loopback render · \(stats)")

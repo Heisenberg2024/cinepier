@@ -1,0 +1,194 @@
+import CoreVideo
+import Metal
+import MetalFX
+import XCTest
+@testable import SuperResVideoPlayer
+
+/// A GPU completion alone cannot distinguish interpolation from a reset
+/// that simply copies the second frame. Measure a known moving edge.
+final class InterpolationPixelTests: XCTestCase {
+    private let width = 960, height = 540, left = 240, shift = 24
+
+    private func texture(_ device: MTLDevice, _ format: MTLPixelFormat,
+                         divisor: Int = 1) throws -> MTLTexture {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format,
+            width: width / divisor, height: height / divisor, mipmapped: false)
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        descriptor.storageMode = .shared
+        return try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+    }
+
+    private func fill<T>(_ image: MTLTexture, _ values: [T]) {
+        values.withUnsafeBytes { bytes in
+            image.replace(region: MTLRegionMake2D(0, 0, image.width, image.height), mipmapLevel: 0,
+                          withBytes: bytes.baseAddress!, bytesPerRow: bytes.count / image.height)
+        }
+    }
+
+    private func stripe(_ device: MTLDevice, index: Int) throws -> MTLTexture {
+        let color = try texture(device, .rgba16Unorm)
+        let dark = SIMD4<UInt16>(1000, 1000, 1000, 65535)
+        let white = SIMD4<UInt16>(62000, 62000, 62000, 65535)
+        var row = [SIMD4<UInt16>](repeating: dark, count: width)
+        let start = left + shift * index
+        for i in start..<(start + 320) { row[i] = white }
+        fill(color, Array(repeating: row, count: height).flatMap { $0 })
+        return color
+    }
+
+    private func motion(_ device: MTLDevice, divisor: Int) throws -> MTLTexture {
+        let image = try texture(device, .rg32Float, divisor: divisor)
+        let velocity = SIMD2<Float>(Float(shift) / Float(divisor), 0)
+        fill(image, [SIMD2<Float>](repeating: velocity, count: image.width * image.height))
+        return image
+    }
+
+    private func check(_ image: MTLTexture, commands: MTLCommandBuffer, expected: Int) throws {
+        let line = try XCTUnwrap(image.device.makeBuffer(length: width * 8, options: .storageModeShared))
+        let blit = try XCTUnwrap(commands.makeBlitCommandEncoder())
+        blit.copy(from: image, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(x: 0, y: height / 2, z: 0),
+                  sourceSize: .init(width: width, height: 1, depth: 1), to: line, destinationOffset: 0,
+                  destinationBytesPerRow: width * 8, destinationBytesPerImage: width * 8)
+        blit.endEncoding()
+        commands.commit()
+        commands.waitUntilCompleted()
+        XCTAssertEqual(commands.status, .completed)
+        let row = line.contents().assumingMemoryBound(to: SIMD4<UInt16>.self)
+        XCTAssertLessThan(row[expected - 4].x, 12_000)
+        XCTAssertGreaterThan(row[expected + 4].x, 48_000)
+        XCTAssertGreaterThan(row[expected + 316].x, 48_000)
+        XCTAssertLessThan(row[expected + 324].x, 12_000)
+    }
+
+    func testMetalFXUsesContinuousHistoryAndDoesNotCountWarmup() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              MTLFXFrameInterpolatorDescriptor.supportsDevice(device) else { throw XCTSkip("Requires MetalFX interpolation") }
+        let library = Renderer.loadShaderLibrary(device: device)
+        let clear = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: "clearDepthKernel")))
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let interpolator = FrameInterpolator(device: device, pixelFormat: .rgba16Unorm)
+        for divisor in [1, 2, 4] {
+            let flow = try motion(device, divisor: divisor)
+            var previous = try stripe(device, index: 0)
+            // Initial construction and a reset of an already active
+            // interpolator have different pass-through intervals.
+            let warmup = divisor == 1 ? 2 : 3
+            for index in 1...8 {
+                let current = try stripe(device, index: index)
+                let commands = try XCTUnwrap(queue.makeCommandBuffer())
+                let mid = interpolator.interpolate(previous: previous, current: current, motionTexture: flow,
+                                                   deltaTime: 1.0 / 24, clearDepthPipeline: clear, commandBuffer: commands)
+                if index <= warmup {
+                    XCTAssertNil(mid, "Warm-up outputs must go through the warp fallback")
+                    commands.commit()
+                    commands.waitUntilCompleted()
+                    XCTAssertEqual(commands.status, .completed)
+                } else {
+                    try check(try XCTUnwrap(mid), commands: commands, expected: left + shift * index - shift / 2)
+                }
+                previous = current
+            }
+            // Same dimensions and same stream, but an unrelated pair.
+            let afterGap = try XCTUnwrap(queue.makeCommandBuffer())
+            let stale = interpolator.interpolate(previous: try stripe(device, index: 0),
+                current: try stripe(device, index: 1), motionTexture: flow, deltaTime: 1.0 / 24,
+                clearDepthPipeline: clear, commandBuffer: afterGap)
+            XCTAssertNil(stale)
+            afterGap.commit()
+            afterGap.waitUntilCompleted()
+            XCTAssertEqual(afterGap.status, .completed)
+        }
+    }
+
+    func testVisionMotionUnitsAndResetOnSameTimestamps() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Requires Metal") }
+        let estimator = OpticalFlowEstimator(device: device)
+        let width = 1920, height = 1080
+        func frame(at x: Int) throws -> CVPixelBuffer {
+            var pixelBuffer: CVPixelBuffer?
+            let attributes: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+                                              kCVPixelBufferMetalCompatibilityKey as String: true]
+            let result = CVPixelBufferCreate(nil, width, height, PipelineFormat.coreVideo,
+                                             attributes as CFDictionary, &pixelBuffer)
+            XCTAssertEqual(result, kCVReturnSuccess)
+            let buffer = try XCTUnwrap(pixelBuffer)
+            CVPixelBufferLockBaseAddress(buffer, [])
+            defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+            let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer))
+            let stride = CVPixelBufferGetBytesPerRow(buffer)
+            var line = [SIMD4<UInt16>](repeating: .zero, count: width)
+            for y in 0..<height {
+                if y.isMultiple(of: 11) {
+                    for i in line.indices {
+                        var n = UInt32((i - x + 96) / 10 * 1247 + y / 11 * 35447)
+                        n ^= n >> 16
+                        n &*= 0x7feb352d
+                        n ^= n >> 15
+                        line[i] = SIMD4(UInt16(truncatingIfNeeded: n), UInt16(truncatingIfNeeded: n >> 8),
+                                       UInt16(truncatingIfNeeded: n >> 16), 65535)
+                    }
+                }
+                line.withUnsafeBytes { bytes in
+                    base.advanced(by: y * stride).copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
+                }
+            }
+            return buffer
+        }
+        let a = try frame(at: 0), b = try frame(at: 12), c = try frame(at: 24)
+        func checkPair(_ previous: CVPixelBuffer, _ current: CVPixelBuffer,
+                       time: Double, direction: Double) async throws {
+            estimator.requestFlow(previous: previous, current: current, previousTime: time, currentTime: time + 1)
+            let deadline = ProcessInfo.processInfo.systemUptime + 3
+            while estimator.latestResult?.currentTime != time + 1 && ProcessInfo.processInfo.systemUptime < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let flow = try XCTUnwrap(estimator.latestResult?.flowBuffer)
+            let w = CVPixelBufferGetWidth(flow), h = CVPixelBufferGetHeight(flow)
+            XCTAssertLessThanOrEqual(w, 960)
+            XCTAssertEqual(w * height, h * width)
+            CVPixelBufferLockBaseAddress(flow, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(flow, .readOnly) }
+            let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(flow))
+            var errors: [Double] = []
+            for y in 1..<8 {
+                let row = base.advanced(by: y * h / 8 * CVPixelBufferGetBytesPerRow(flow))
+                    .assumingMemoryBound(to: SIMD2<Float>.self)
+                for x in 1..<8 {
+                    let v = row[x * w / 8]
+                    errors.append(abs(Double(v.x) * Double(width) / Double(w) - direction * 12)
+                                  + abs(Double(v.y) * Double(height) / Double(h)))
+                }
+            }
+            XCTAssertLessThan(errors.sorted()[errors.count / 2], 1)
+        }
+        try await checkPair(a, b, time: 0, direction: 1)
+        try await checkPair(b, c, time: 1, direction: 1)
+        estimator.reset()
+        XCTAssertNil(estimator.latestResult)
+        try await checkPair(b, a, time: 2, direction: -1)
+    }
+
+    func testWarpConvertsReducedFlowBackToSourcePixels() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Requires Metal") }
+        let library = Renderer.loadShaderLibrary(device: device)
+        let warp = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: "warpBlendKernel")))
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let previous = try stripe(device, index: 0), current = try stripe(device, index: 1)
+        let output = try texture(device, .rgba16Unorm)
+        for divisor in [1, 2, 4] {
+            let flow = try motion(device, divisor: divisor)
+            for step in [Float(1) / 3, 0.5, Float(2) / 3] {
+                let commands = try XCTUnwrap(queue.makeCommandBuffer())
+                let encoder = try XCTUnwrap(commands.makeComputeCommandEncoder())
+                encoder.setComputePipelineState(warp)
+                for (i, image) in [previous, current, flow, output].enumerated() { encoder.setTexture(image, index: i) }
+                var t = step
+                encoder.setBytes(&t, length: MemoryLayout<Float>.stride, index: 0)
+                encoder.dispatchThreads(.init(width: width, height: height, depth: 1),
+                                        threadsPerThreadgroup: .init(width: 16, height: 16, depth: 1))
+                encoder.endEncoding()
+                try check(output, commands: commands, expected: left + Int((Float(shift) * step).rounded()))
+            }
+        }
+    }
+}

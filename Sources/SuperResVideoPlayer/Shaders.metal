@@ -201,7 +201,8 @@ kernel void warpBlendKernel(texture2d<float, access::sample> previousTexture [[t
 
     // Negate: Vision provides forward flow (previous -> current); the warp
     // math below is written for backward flow (current -> previous).
-    float2 flow = -motionTexture.sample(s, pixel / texSize).xy;
+    float2 motionSize = float2(motionTexture.get_width(), motionTexture.get_height());
+    float2 flow = -motionTexture.sample(s, pixel / texSize).xy * (texSize / motionSize);
 
     // Move partway toward the previous frame's sample position as t -> 0,
     // and partway toward the un-shifted current position as t -> 1.

@@ -1,4 +1,5 @@
 import Vision
+import VideoToolbox
 import CoreVideo
 import Metal
 import Foundation
@@ -23,7 +24,9 @@ final class OpticalFlowEstimator {
 
     private let device: MTLDevice
     private var textureCache: CVMetalTextureCache!
-    private let queue = DispatchQueue(label: "SuperResVideoPlayer.OpticalFlow", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "SuperResVideoPlayer.OpticalFlow", qos: .userInitiated,
+                                      autoreleaseFrequency: .workItem)
+    private let inputs = MotionInputs()
 
     /// `requestFlow` runs on `queue` (a background thread) but `latestResult`
     /// is read from `Renderer.draw(in:)`, which MTKView calls on its own
@@ -44,7 +47,7 @@ final class OpticalFlowEstimator {
     }
 
     /// Latest computed motion texture (rg32Float, one (dx, dy) pixel-space
-    /// vector per source pixel) plus the pair of source-frame timestamps it
+    /// vector per motion-field pixel) plus the pair of source-frame timestamps it
     /// was computed from, so the renderer can tell whether it's still valid
     /// for the current previous/current pair. The backing `flowBuffer` is
     /// kept alongside the texture because `motionTexture` is a zero-copy
@@ -87,7 +90,9 @@ final class OpticalFlowEstimator {
                 self.stateLock.unlock()
             }
 
-            let request = VNGenerateOpticalFlowRequest(targetedCVPixelBuffer: current, options: [:])
+            let (from, to) = self.inputs.pair(previous: previous, current: current, previousTime: previousTime,
+                                              currentTime: currentTime, epoch: requestGeneration)
+            let request = VNGenerateOpticalFlowRequest(targetedCVPixelBuffer: to, options: [:])
             // The newer ML revision can finish after the next source frame
             // even at 360p. Keep offline export independent of this deadline.
             if VNGenerateOpticalFlowRequest.supportedRevisions.contains(VNGenerateOpticalFlowRequestRevision1) {
@@ -96,7 +101,7 @@ final class OpticalFlowEstimator {
             request.computationAccuracy = .medium
             request.outputPixelFormat = kCVPixelFormatType_TwoComponent32Float
 
-            let handler = VNImageRequestHandler(cvPixelBuffer: previous, options: [:])
+            let handler = VNImageRequestHandler(cvPixelBuffer: from, options: [:])
             do {
                 try handler.perform([request])
                 guard let observation = request.results?.first else { return }
@@ -144,5 +149,62 @@ final class OpticalFlowEstimator {
         // `_latestResult` to satisfy that (same reason Renderer's
         // FrameSample retains its pixelBuffer for color frames).
         return (texture, cvTexture)
+    }
+}
+
+/// Queue-confined. Reduce only the two images fed to Vision. The color
+/// textures used by MetalFX, the warp and the rest of playback stay native.
+/// Reusing the preceding result saves one conversion on consecutive pairs.
+private final class MotionInputs {
+    private let transfer: VTPixelTransferSession?
+    private var first: CVPixelBuffer?
+    private var second: CVPixelBuffer?
+    private var stamp: (epoch: UInt64, time: Double)?
+
+    init() {
+        var session: VTPixelTransferSession?
+        VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &session)
+        transfer = session
+    }
+
+    func pair(previous: CVPixelBuffer, current: CVPixelBuffer, previousTime: Double,
+              currentTime: Double, epoch: UInt64) -> (CVPixelBuffer, CVPixelBuffer) {
+        let width = CVPixelBufferGetWidth(current), height = CVPixelBufferGetHeight(current)
+        guard let transfer, width == CVPixelBufferGetWidth(previous), height == CVPixelBufferGetHeight(previous),
+              width > 0, height > 0 else { stamp = nil; return (previous, current) }
+        // On M3 Max a 1080p RGBA16 pair took ~23 ms. Converting to
+        // 960x540 BGRA and computing flow took ~9 ms in the same probe.
+        let scale = min(1, 960 / Double(max(width, height)))
+        let w = max(1, Int((Double(width) * scale).rounded()))
+        let h = max(1, Int((Double(height) * scale).rounded()))
+        if scale == 1 && CVPixelBufferGetPixelFormatType(current) == kCVPixelFormatType_32BGRA {
+            stamp = nil
+            return (previous, current)
+        }
+        let resized = first.map { CVPixelBufferGetWidth($0) != w || CVPixelBufferGetHeight($0) != h } ?? true
+        if resized || second == nil {
+            stamp = nil
+            first = makeBuffer(width: w, height: h)
+            second = makeBuffer(width: w, height: h)
+        }
+        let reuse = stamp?.epoch == epoch && stamp?.time == previousTime
+        stamp = nil
+        if reuse { swap(&first, &second) }
+        guard let first, let second,
+              reuse || VTPixelTransferSessionTransferImage(transfer, from: previous, to: first) == noErr,
+              VTPixelTransferSessionTransferImage(transfer, from: current, to: second) == noErr else {
+            // Keep the existing native-input path on unsupported conversions.
+            return (previous, current)
+        }
+        stamp = (epoch, currentTime)
+        return (first, second)
+    }
+
+    private func makeBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+        var buffer: CVPixelBuffer?
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
+                                  attributes as CFDictionary, &buffer) == kCVReturnSuccess else { return nil }
+        return buffer
     }
 }

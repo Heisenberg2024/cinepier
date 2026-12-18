@@ -1,5 +1,6 @@
 import Metal
 import MetalFX
+import MetalPerformanceShaders
 
 /// Wraps Apple's native MetalFX frame interpolator (`MTLFXFrameInterpolator`,
 /// part of Metal 4 / macOS 26+) to generate a single intermediate frame from
@@ -32,9 +33,19 @@ final class FrameInterpolator {
     private var interpolator: (any MTLFXFrameInterpolator)?
     private var depthTexture: MTLTexture?
     private var outputTexture: MTLTexture?
+    private lazy var scaleMotion = MPSImageBilinearScale(device: device)
+    private var expandedMotion: MTLTexture?
 
     private var configuredWidth = 0
     private var configuredHeight = 0
+
+    // The first two outputs of a new instance and three after a reset
+    // were input copies on M3 Max. Both callers warp during that interval.
+    private weak var lastInput: MTLTexture?
+    private var hasEncoded = false
+    private var warmupRemaining = 0
+
+    func resetHistory() { lastInput = nil }
 
     /// Set to false the first time `MTLFXFrameInterpolatorDescriptor.supportsDevice`
     /// reports no support, so `Renderer` can stop calling into this class.
@@ -58,8 +69,11 @@ final class FrameInterpolator {
     ) -> MTLTexture? {
         guard isSupported else { return nil }
 
+        guard previous.width == current.width, previous.height == current.height else { return nil }
         if interpolator == nil || configuredWidth != current.width || configuredHeight != current.height {
-            guard configure(width: current.width, height: current.height, clearDepthPipeline: clearDepthPipeline, commandBuffer: commandBuffer) else {
+            resetHistory()
+            guard configure(width: current.width, height: current.height,
+                            clearDepthPipeline: clearDepthPipeline, commandBuffer: commandBuffer) else {
                 isSupported = false
                 return nil
             }
@@ -69,26 +83,34 @@ final class FrameInterpolator {
 
         interpolator.colorTexture = current
         interpolator.prevColorTexture = previous
-        interpolator.motionTexture = motionTexture
+        if motionTexture.width == current.width && motionTexture.height == current.height {
+            interpolator.motionTexture = motionTexture
+        } else {
+            // Small motion/depth descriptors blurred moving edges on M3 Max.
+            // Expand vectors on the same GPU queue and scale their units below.
+            if expandedMotion == nil {
+                let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .rg32Float, width: current.width, height: current.height, mipmapped: false)
+                descriptor.storageMode = .private
+                descriptor.usage = interpolator.motionTextureUsage.union([.shaderRead, .shaderWrite])
+                expandedMotion = device.makeTexture(descriptor: descriptor)
+            }
+            guard let expandedMotion else { resetHistory(); return nil }
+            scaleMotion.encode(commandBuffer: commandBuffer, sourceTexture: motionTexture, destinationTexture: expandedMotion)
+            interpolator.motionTexture = expandedMotion
+        }
         interpolator.depthTexture = depthTexture
         interpolator.outputTexture = outputTexture
 
-        // Motion vectors from OpticalFlowEstimator are already expressed in
-        // full-resolution pixel units, but Vision produces *forward* flow
-        // (previous -> current) while MetalFX expects the backward
-        // convention — so a scale of -1.0 both interprets the magnitudes at
-        // face value and flips the direction (see OpticalFlowEstimator's
-        // doc comment on the convention).
-        interpolator.motionVectorScaleX = -1.0
-        interpolator.motionVectorScaleY = -1.0
+        // Vision gives forward displacement in motion-field pixels.
+        // MetalFX consumes backward displacement in color-texture pixels.
+        interpolator.motionVectorScaleX = -Float(current.width) / Float(motionTexture.width)
+        interpolator.motionVectorScaleY = -Float(current.height) / Float(motionTexture.height)
 
-        // We always hand the interpolator an explicit, freshly-matched
-        // (previous, current) pair rather than relying on it remembering
-        // state from an earlier call (we only invoke it for the specific
-        // frames that need a midpoint, not every display refresh), so we
-        // always ask it to treat this as a fresh history rather than assume
-        // continuity with whatever it last saw.
-        interpolator.shouldResetHistory = true
+        // If Vision missed a deadline, the last submitted color texture
+        // may no longer be the previous member of this pair.
+        let continuous = lastInput === previous
+        interpolator.shouldResetHistory = !continuous
 
         interpolator.deltaTime = Float(deltaTime)
 
@@ -108,11 +130,18 @@ final class FrameInterpolator {
         interpolator.isDepthReversed = false
 
         interpolator.encode(commandBuffer: commandBuffer)
-
+        if !continuous { warmupRemaining = hasEncoded ? 3 : 2 }
+        lastInput = current
+        hasEncoded = true
+        if warmupRemaining > 0 {
+            warmupRemaining -= 1
+            return nil
+        }
         return outputTexture
     }
 
-    private func configure(width: Int, height: Int, clearDepthPipeline: MTLComputePipelineState, commandBuffer: MTLCommandBuffer) -> Bool {
+    private func configure(width: Int, height: Int,
+                           clearDepthPipeline: MTLComputePipelineState, commandBuffer: MTLCommandBuffer) -> Bool {
         guard MTLFXFrameInterpolatorDescriptor.supportsDevice(device) else {
             print("SuperResVideoPlayer: MetalFX Frame Interpolator is not supported on this GPU/OS. Frame interpolation will be limited to the custom warp fallback.")
             return false
@@ -164,6 +193,8 @@ final class FrameInterpolator {
         }
 
         interpolator = newInterpolator
+        hasEncoded = false
+        expandedMotion = nil
         depthTexture = newDepthTexture
         outputTexture = newOutputTexture
         configuredWidth = width

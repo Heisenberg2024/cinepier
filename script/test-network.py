@@ -238,7 +238,8 @@ def main():
     args = sys.argv[1:]
     soak = 0
     matrix = None
-    displays = args == ["--displays"]
+    fullscreen = args == ["--fullscreen"]
+    displays = args == ["--displays"] or fullscreen
     if displays:
         args = ["--filter", "NetworkPlaybackTests.testWindowAcrossDisplays"]
     elif args[:1] == ["--matrix"]:
@@ -292,7 +293,7 @@ def main():
             archive_pc = "/opt/homebrew/opt/libarchive/lib/pkgconfig"
             env["PKG_CONFIG_PATH"] = os.pathsep.join(filter(None, [archive_pc, env.get("PKG_CONFIG_PATH")]))
             if displays:
-                env["SRV_WINDOW_TEST"] = "1"
+                env["SRV_WINDOW_TEST"] = "fullscreen" if fullscreen else "window"
             if soak:
                 env["SRV_NETWORK_SOAK_SECONDS"] = str(soak)
             if matrix:

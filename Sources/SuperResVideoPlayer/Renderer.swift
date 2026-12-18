@@ -341,6 +341,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             currentSample = nil
             lastFrameSerial = 0
             opticalFlow.reset()
+            frameInterpolator.resetHistory()
             pipelinePixelFormat = sourceFormat
             spatialScaler = nil
             scaledOutputTexture = nil
@@ -478,6 +479,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             cachedInterpolation = nil
             processedFrame = nil
             opticalFlow.reset()
+            frameInterpolator.resetHistory()
             return
         }
         if lastMediaGeneration != frame.generation {
@@ -486,6 +488,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             cachedInterpolation = nil
             processedFrame = nil
             opticalFlow.reset()
+            frameInterpolator.resetHistory()
             statReal = 0
             statMetalFX = 0
             statWarp = 0
@@ -521,6 +524,7 @@ final class Renderer: NSObject, MTKViewDelegate {
            newSample.itemTimeSeconds - current.itemTimeSeconds > 0.5 ||
            texture.width != current.texture.width || texture.height != current.texture.height {
             opticalFlow.reset()
+            frameInterpolator.resetHistory()
             previousSample = nil
             currentSample = newSample
             return
@@ -603,8 +607,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                 statMetalFX += 1 // counted at synthesis, not per display refresh
                 return interpolated
             }
-            metalFXInterpolationUsable = frameInterpolator.isSupported
-            reportSupportState()
+            if !frameInterpolator.isSupported {
+                metalFXInterpolationUsable = false
+                reportSupportState()
+            }
         }
 
         if let warped = warpBlend(
@@ -775,15 +781,14 @@ final class Renderer: NSObject, MTKViewDelegate {
         return true
     }
 
-    /// Pushes a per-second summary of unique decoded/synthesized frames
-    /// (counted where they're produced, so a paused video reads 0/0 and a
-    /// 24fps source reads ~24 real — not once per display refresh) plus
-    /// input→output resolution. This is the ground truth for "are SR and
-    /// interpolation really on?".
+    /// Unique source frames consumed and new synthesis work encoded.
+    /// Presentation callbacks and repeated draws are separate measurements.
     private func updateStats(input: MTLTexture, output: MTLTexture, settings: RenderSettings) {
         let now = CACurrentMediaTime()
-        guard now - lastStatsPushTime >= 1.0 else { return }
+        let interval = now - lastStatsPushTime
+        guard interval >= 1.0 else { return }
         lastStatsPushTime = now
+        func rate(_ frames: Int) -> Int { Int((Double(frames) / interval).rounded()) }
 
         let sr: String
         if !settings.superResolutionEnabled {
@@ -791,7 +796,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         } else if !metalFXUpscaleSupported {
             sr = "unsupported"
         } else if output.width > input.width {
-            sr = String(format: "MetalFX %.1fx", settings.upscaleFactor)
+            sr = String(format: "MetalFX %.1fx", Double(output.width) / Double(input.width))
         } else {
             sr = "on (no-op)"
         }
@@ -799,15 +804,18 @@ final class Renderer: NSObject, MTKViewDelegate {
         let smoothing: String
         if settings.frameInterpolationMultiplier > 1 {
             let synth = statMetalFX + statWarp
-            let engine = statMetalFX >= statWarp && statMetalFX > 0 ? "MetalFX"
-                       : (statWarp > 0 ? "warp" : "waiting for motion data")
-            smoothing = "\(settings.frameInterpolationMultiplier)x — \(statReal) real + \(synth) synth/s (\(engine))"
+            let engine: String
+            if statMetalFX > 0 && statWarp > 0 { engine = "MetalFX + warp" }
+            else if statMetalFX > 0 { engine = "MetalFX" }
+            else if statWarp > 0 { engine = "warp" }
+            else { engine = settings.isPlaying ? "waiting for motion data" : "inactive" }
+            smoothing = "\(settings.frameInterpolationMultiplier)x target — \(rate(statReal)) real + \(rate(synth)) synth/s (\(engine))"
         } else {
             smoothing = "off"
         }
 
         let enhance: String
-        if settings.imageEnhancementEnabled {
+        if settings.imageEnhancementEnabled && settings.enhancementStrength > 0 {
             let engine = settings.enhancementUsesNeural
                 ? ((enhancementProcessor?.neuralSupported ?? false) ? "Neural" : "Classic*")
                 : "Classic"

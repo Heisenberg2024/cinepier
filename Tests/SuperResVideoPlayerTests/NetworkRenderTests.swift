@@ -55,11 +55,12 @@ extension NetworkPlaybackTests {
         model.frameInterpolationMultiplier = 3
         let renderer = Renderer(device: device, playerViewModel: model) { frames.record($0) }
         let view = makeView(device, width: 640, height: 360)
+        view.delegate = renderer
         model.load(try MediaSource(network: base + "/clip.mp4"))
         try await waitFor("initial frame") { model.mpv.latestFrame != nil }
         try await waitFor("warp completion", timeout: 8) {
             renderer.sync(with: model)
-            renderer.draw(in: view)
+            view.draw()
             return frames.snapshot.warp > 2 && model.pipelineStatus?.contains("Classic") == true
         }
         XCTAssertEqual(frames.snapshot.metalFX, 0)
@@ -67,7 +68,7 @@ extension NetworkPlaybackTests {
         model.frameInterpolationMultiplier = 1
         try await waitFor("replacement frame on GPU") {
             renderer.sync(with: model)
-            renderer.draw(in: view)
+            view.draw()
             return frames.snapshot.width == 320
         }
         XCTAssertEqual(frames.snapshot.errors, 0)
@@ -92,6 +93,7 @@ extension NetworkPlaybackTests {
         model.upscaleFactor = 1.5
         model.frameInterpolationMultiplier = 2
         let renderer = Renderer(device: device, playerViewModel: model) { frames.record($0) }
+        view.delegate = renderer
         model.load(try MediaSource(network: base + "/continuous.mp4"), remember: false)
         try await waitFor("continuous movie", timeout: 10) { model.isPlaying && model.mpv.latestFrame != nil }
         let start = CACurrentMediaTime()
@@ -111,7 +113,7 @@ extension NetworkPlaybackTests {
             }
             autoreleasepool {
                 renderer.sync(with: model)
-                renderer.draw(in: view)
+                view.draw()
             }
             if now - lastSample >= 1 {
                 XCTAssertGreaterThan(position, lastPosition)
@@ -182,6 +184,7 @@ extension NetworkPlaybackTests {
         let frames = GPUFrames()
         let view = makeView(device, width: 5120, height: 2880)
         let renderer = Renderer(device: device, playerViewModel: model) { frames.record($0) }
+        view.delegate = renderer
         let modes = mode == "full" ? ["off", "neural", "sr", "fi", "neural+sr", "neural+sr+fi"]
                                    : ["off", "neural+sr+fi"]
         for spec in profiles.split(separator: ",") {
@@ -221,7 +224,7 @@ extension NetworkPlaybackTests {
                         if warmed, let av = model.metrics.avSync { peakAV = max(peakAV ?? 0, abs(av) * 1000) }
                         autoreleasepool {
                             renderer.sync(with: model)
-                            renderer.draw(in: view)
+                            view.draw()
                         }
                         next = max(next + 1.0 / 60, CACurrentMediaTime() + 0.0005)
                         try await Task.sleep(for: .seconds(max(0.0005, next - CACurrentMediaTime())))
@@ -239,7 +242,8 @@ extension NetworkPlaybackTests {
                         "completed=\(measurement(completed)) gpuMs=\(measurement(gpu)) avPeakMs=\(measurement(peakAV)) " +
                         "drops=\(drops.map(String.init) ?? "N/A") decoderDrops=\(model.metrics.decoderDrops.map(String.init) ?? "N/A") " +
                         "cacheSec=\(measurement(model.metrics.bufferSeconds)) footprintMiB=\(try XCTUnwrap(physicalFootprint())) " +
-                        "metalMiB=\(device.currentAllocatedSize >> 20) output=\(final.width)x\(final.height)\n"
+                        "metalMiB=\(device.currentAllocatedSize >> 20) metalFXFrames=\(final.metalFX - initial.metalFX) " +
+                        "warpFrames=\(final.warp - initial.warp) output=\(final.width)x\(final.height)\n"
                     FileHandle.standardOutput.write(Data(line.utf8))
                     XCTAssertGreaterThan(actual, 0, id)
                     XCTAssertGreaterThan(completed, 0, id)
@@ -252,7 +256,7 @@ extension NetworkPlaybackTests {
                     let expectedHeight = scaled ? descriptor[0] * 3 / 2 : descriptor[0]
                     XCTAssertEqual(final.height, expectedHeight, id)
                     XCTAssertEqual(final.width, expectedHeight * 16 / 9, id)
-                    if effects.contains("fi") && descriptor[0] == 720 {
+                    if effects.contains("fi") && descriptor[0] <= 1080 && descriptor[1] <= 30 {
                         XCTAssertGreaterThan(generated, 0, id)
                     }
                     model.closeMedia()
@@ -266,6 +270,7 @@ extension NetworkPlaybackTests {
         let view = MTKView(frame: CGRect(x: 0, y: 0, width: width, height: height), device: device)
         view.isPaused = true
         view.colorPixelFormat = PipelineFormat.drawable
+        view.autoResizeDrawable = false
         view.drawableSize = CGSize(width: width, height: height)
         return view
     }
@@ -317,16 +322,50 @@ private final class WindowDraws: NSObject, MTKViewDelegate {
     }
 }
 
+@MainActor
+private final class DisplayTransitions: NSObject, NSWindowDelegate {
+    var isFullScreen = false
+    func windowDidEnterFullScreen(_ notification: Notification) { isFullScreen = true }
+    func windowDidExitFullScreen(_ notification: Notification) { isFullScreen = false }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) { XCTFail("AppKit refused fullscreen") }
+    func windowDidFailToExitFullScreen(_ window: NSWindow) { XCTFail("AppKit refused fullscreen exit") }
+}
+
 extension NetworkPlaybackTests {
-    /// Opt in only. This shows a non-activating panel for a few seconds on
-    /// each screen without changing displays, Spaces or the system volume.
+    /// The window test uses a non-activating panel. The separate fullscreen
+    /// command opts into a temporary native fullscreen Space per display.
     func testWindowAcrossDisplays() async throws {
         let env = ProcessInfo.processInfo.environment
-        guard env["SRV_WINDOW_TEST"] == "1" else {
+        guard let modeName = env["SRV_WINDOW_TEST"], ["window", "fullscreen"].contains(modeName) else {
             throw XCTSkip("Opt in with python3 script/test-network.py --displays")
         }
         let base = try server()
-        _ = NSApplication.shared
+        let fullscreen = modeName == "fullscreen"
+        let app = NSApplication.shared
+        let originalPolicy = app.activationPolicy()
+        if fullscreen {
+            guard app.setActivationPolicy(.regular) else { throw XCTSkip("No interactive login session") }
+        }
+        // SwiftPM runs XCTest without an AppKit event loop. Native Space
+        // transitions require dispatching this process's WindowServer events.
+        let transitions = DisplayTransitions()
+        var events: Task<Void, Never>?
+        if fullscreen && !app.isRunning {
+            app.finishLaunching()
+            events = Task { @MainActor in
+                while !Task.isCancelled {
+                    while let event = app.nextEvent(matching: .any, until: .distantPast, inMode: .default, dequeue: true) {
+                        app.sendEvent(event)
+                    }
+                    app.updateWindows()
+                    try? await Task.sleep(for: .milliseconds(8))
+                }
+            }
+        }
+        defer {
+            events?.cancel()
+            if fullscreen { _ = app.setActivationPolicy(originalPolicy) }
+        }
         let screens = NSScreen.screens
         guard let first = screens.first else { throw XCTSkip("No active window server") }
         let model = try makeModel()
@@ -341,12 +380,20 @@ extension NetworkPlaybackTests {
         view.preferredFramesPerSecond = 120
         view.colorPixelFormat = PipelineFormat.drawable
         view.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
-        let panel = NSPanel(contentRect: view.frame, styleMask: [.nonactivatingPanel, .titled],
+        let panel: NSWindow
+        if fullscreen {
+            panel = NSWindow(contentRect: view.frame, styleMask: [.titled, .closable, .resizable],
+                             backing: .buffered, defer: false, screen: first)
+            panel.collectionBehavior = .fullScreenPrimary
+            panel.delegate = transitions
+        } else {
+            panel = NSPanel(contentRect: view.frame, styleMask: [.nonactivatingPanel, .titled],
                             backing: .buffered, defer: false, screen: first)
+            panel.ignoresMouseEvents = true
+        }
         panel.title = "SuperResVideoPlayer — Display test"
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
-        panel.ignoresMouseEvents = true
         panel.contentView = view
         defer {
             view.isPaused = true
@@ -376,9 +423,22 @@ extension NetworkPlaybackTests {
                 let bounds = screen.visibleFrame
                 let frame = NSRect(x: bounds.midX - 400, y: bounds.midY - 225, width: 800, height: 450)
                 panel.setFrame(panel.frameRect(forContentRect: frame), display: true)
-                panel.orderFrontRegardless()
+                if fullscreen {
+                    app.activate()
+                    panel.makeKeyAndOrderFront(nil)
+                } else {
+                    panel.orderFrontRegardless()
+                }
                 view.isPaused = false
                 try await waitFor("window on \(role) display") { panel.screen == screen && panel.isVisible }
+                if fullscreen {
+                    try await waitFor("visible test window") { panel.occlusionState.contains(.visible) }
+                    panel.toggleFullScreen(nil)
+                    try await waitFor("native fullscreen on \(role) display") {
+                        transitions.isFullScreen && panel.styleMask.contains(.fullScreen) && panel.screen == screen &&
+                            view.bounds.width >= screen.frame.width * 0.95
+                    }
+                }
                 try await Task.sleep(for: .seconds(1))
                 let initial = frames.snapshot, counts = draws.counter.counts
                 let start = CACurrentMediaTime(), position = model.mpv.playbackTime
@@ -396,7 +456,7 @@ extension NetworkPlaybackTests {
                 let gpu = timed > 0 ? String(format: "%.3f", (final.seconds - initial.seconds) * 1000 / Double(timed)) : "N/A"
                 let av = data.avSync.map { String(format: "%.2f", $0 * 1000) } ?? "N/A"
                 let size = view.drawableSize
-                print("WINDOW \(source.kind.rawValue) \(role) mode=\(mode.pixelWidth)x\(mode.pixelHeight) maxHz=\(screen.maximumFramesPerSecond) backing=\(screen.backingScaleFactor) drawable=\(Int(size.width))x\(Int(size.height)) input=\(rate(inputs)) synth=\(rate(synth)) completed=\(rate(completed)) presented=\(rate(shown)) skippedCallbacks=\(skipped) gpuMs=\(gpu) avMs=\(av)")
+                print("WINDOW \(source.kind.rawValue) \(role) layout=\(modeName) mode=\(mode.pixelWidth)x\(mode.pixelHeight) maxHz=\(screen.maximumFramesPerSecond) backing=\(screen.backingScaleFactor) drawable=\(Int(size.width))x\(Int(size.height)) input=\(rate(inputs)) synth=\(rate(synth)) completed=\(rate(completed)) presented=\(rate(shown)) skippedCallbacks=\(skipped) gpuMs=\(gpu) avMs=\(av)")
                 XCTAssertEqual(view.convertToBacking(view.bounds).size, size)
                 XCTAssertEqual(model.mpv.latestFrame?.generation, generation)
                 XCTAssertEqual(model.retryAttempt, 0)
@@ -405,6 +465,14 @@ extension NetworkPlaybackTests {
                 XCTAssertGreaterThan(inputs, 0)
                 XCTAssertGreaterThan(shown, 0)
                 XCTAssertGreaterThan(model.mpv.playbackTime - position, 2)
+                if fullscreen {
+                    XCTAssertTrue(panel.styleMask.contains(.fullScreen))
+                    panel.toggleFullScreen(nil)
+                    try await waitFor("exit fullscreen on \(role)") {
+                        !transitions.isFullScreen && !panel.styleMask.contains(.fullScreen) && view.bounds.width < screen.frame.width * 0.95
+                    }
+                    try await Task.sleep(for: .milliseconds(500))
+                }
             }
             view.isPaused = true
             model.closeMedia()
