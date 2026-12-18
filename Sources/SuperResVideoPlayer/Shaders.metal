@@ -54,6 +54,7 @@ kernel void stageTileKernel(texture2d<float, access::read> src [[texture(0)]],
 struct EnhanceParams {
     float sharpness;   // 0..1
     float denoise;     // 0..1
+    float amount;      // blend of the whole enhancement, including reconstruction
 };
 
 /// Same-resolution image enhancement: a light edge-aware denoise followed by
@@ -64,6 +65,7 @@ struct EnhanceParams {
 /// Super Resolution so the upscaler receives the improved image.
 kernel void enhanceKernel(texture2d<float, access::sample> inputTexture [[texture(0)]],
                            texture2d<float, access::write> outputTexture [[texture(1)]],
+                           texture2d<float, access::read> original [[texture(2)]],
                            constant EnhanceParams &params [[buffer(0)]],
                            uint2 gid [[thread_position_in_grid]]) {
     uint width = outputTexture.get_width();
@@ -93,29 +95,25 @@ kernel void enhanceKernel(texture2d<float, access::sample> inputTexture [[textur
     // compression noise/mosquito artifacts without smearing detail.
     float3 crossAvg = (b + d + f + h) * 0.25;
     float3 range = max(max(max(b, d), max(f, h)), e) - min(min(min(b, d), min(f, h)), e);
-    float flatness = 1.0 - saturate(dot(range, float3(1.0 / 3.0)) * 8.0);
-    float3 base = mix(e, crossAvg, params.denoise * flatness * 0.6);
+    float contrast = max(max(range.r, range.g), range.b);
+    float flatness = 1.0 - smoothstep(0.025, 0.12, contrast);
+    float3 base = mix(e, crossAvg, params.denoise * flatness * 0.55);
 
-    // Contrast-adaptive sharpening (CAS). The negative-lobe weight scales
-    // with sqrt of local headroom, limiting ringing at strong edges.
-    float3 mnRGB = min(min(min(d, e), min(f, b)), h);
-    float3 mxRGB = max(max(max(d, e), max(f, b)), h);
-    float3 mnRGB2 = min(mnRGB, min(min(a, c), min(g, i)));
-    float3 mxRGB2 = max(mxRGB, max(max(a, c), max(g, i)));
-    mnRGB += mnRGB2;
-    mxRGB += mxRGB2;
-
-    float3 rcpM = 1.0 / (mxRGB + 1e-4);
-    float3 amp = sqrt(saturate(min(mnRGB, 2.0 - mxRGB) * rcpM));
-
-    // Lobe strength: -1/8 (mild) .. -1/5 (strong) with the slider.
-    float peak = -1.0 / mix(8.0, 5.0, saturate(params.sharpness));
-    float3 w = amp * peak;
-    float3 rcpW = 1.0 / (1.0 + 4.0 * w);
-    float3 sharpened = saturate(((b + d + f + h) * w + base) * rcpW);
-
-    float3 result = mix(base, sharpened, saturate(params.sharpness));
-    outputTexture.write(float4(result, 1.0), gid);
+    // Restrict the negative lobe to mid-contrast detail. Low-contrast
+    // quantisation noise and strong ink edges should not be sharpened.
+    float3 lo = min(min(min(d, e), min(f, b)), h);
+    float3 hi = max(max(max(d, e), max(f, b)), h);
+    float3 localMin = min(lo, min(min(a, c), min(g, i)));
+    float3 localMax = max(hi, max(max(a, c), max(g, i)));
+    float3 dark = lo + localMin;
+    float3 bright = hi + localMax;
+    float3 amp = sqrt(saturate(min(dark, 2.0 - bright) / (bright + 1e-4)));
+    float edge = smoothstep(0.04, 0.16, contrast) * (1.0 - smoothstep(0.32, 0.68, contrast));
+    float3 weight = amp * (0.45 * params.sharpness * edge);
+    float3 sharpened = base + (base - crossAvg) * weight / (1.0 - weight);
+    float3 bounded = clamp(sharpened, localMin, localMax);
+    float3 source = original.read(gid).rgb;
+    outputTexture.write(float4(mix(source, bounded, params.amount), 1.0), gid);
 }
 
 /// Area-averaging downsample from a larger source to a smaller destination.

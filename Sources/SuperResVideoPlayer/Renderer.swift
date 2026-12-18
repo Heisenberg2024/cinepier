@@ -427,6 +427,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             if let enhanced = enhancementProcessor?.process(frameTexture,
                                                             neural: settings.enhancementUsesNeural,
                                                             strength: settings.enhancementStrength,
+                                                            upscaling: settings.superResolutionEnabled && metalFXUpscaleSupported,
                                                             commandBuffer: commandBuffer) {
                 textureToDisplay = enhanced
             }

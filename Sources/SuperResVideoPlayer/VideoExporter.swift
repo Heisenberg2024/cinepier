@@ -441,6 +441,7 @@ final class VideoExporter: @unchecked Sendable {
             return enhancer.process(texture,
                                     neural: configuration.enhancementEngine == .neural,
                                     strength: configuration.enhancementStrength,
+                                    upscaling: spatialScaler != nil,
                                     commandBuffer: commandBuffer) ?? texture
         }
 

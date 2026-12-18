@@ -16,6 +16,7 @@ final class EnhancementProcessor {
     struct EnhanceParams {
         var sharpness: Float
         var denoise: Float
+        var amount: Float
     }
 
     private let device: MTLDevice
@@ -35,6 +36,7 @@ final class EnhancementProcessor {
     private var neuralScaler: MTLFXSpatialScaler?
     private var lastSize: (width: Int, height: Int) = (0, 0)
     private(set) var neuralSupported = true
+    private(set) var usedNeural = false
 
     init?(device: MTLDevice, library: MTLLibrary,
           pixelFormat: MTLPixelFormat = .bgra8Unorm,
@@ -67,31 +69,35 @@ final class EnhancementProcessor {
     /// Enhances `input` at its own resolution. Not thread-safe — call from
     /// a single thread per instance (each owner creates its own).
     func process(_ input: MTLTexture, neural: Bool, strength: Double,
+                 upscaling: Bool = false, lineArt: Bool = false,
                  commandBuffer: MTLCommandBuffer) -> MTLTexture? {
+        usedNeural = false
+        guard strength.isFinite, strength > 0 else { return input }
+        let amount = Float(min(1, strength))
         ensureResources(width: input.width, height: input.height, wantNeural: neural)
 
+        // MetalFX scaling already accentuates edges. Back off the CAS pass
+        // when a second scaler will run, especially on high-contrast drawings.
+        let sharpness: Float = (upscaling ? 0.48 : 1) * (lineArt ? 0.50 : 1)
+        var reconstructed = input
         if neural, neuralSupported,
-           let scaler = neuralScaler,
-           let upscaled = neuralUpscaled,
+           let scaler = neuralScaler, let upscaled = neuralUpscaled,
            let downscaled = neuralDownscaled {
             scaler.colorTexture = input
             scaler.outputTexture = upscaled
             scaler.encode(commandBuffer: commandBuffer)
-            guard downsample(from: upscaled, to: downscaled, commandBuffer: commandBuffer) else {
-                return applyCAS(to: input, sharpness: Float(strength),
-                                denoise: Float(strength * 0.7), commandBuffer: commandBuffer)
+            if downsample(from: upscaled, to: downscaled, commandBuffer: commandBuffer) {
+                reconstructed = downscaled
+                usedNeural = true
             }
-            // The supersample already denoised/reconstructed — finish with
-            // a lighter sharpen only.
-            return applyCAS(to: downscaled,
-                            sharpness: Float(strength * 0.6),
-                            denoise: 0,
-                            commandBuffer: commandBuffer)
         }
 
-        return applyCAS(to: input,
-                        sharpness: Float(strength),
-                        denoise: Float(strength * 0.7),
+        // Blend the complete result against the pre-reconstruction input,
+        // in the same dispatch. This also makes zero strength a true bypass.
+        return applyCAS(to: reconstructed, original: input,
+                        params: EnhanceParams(sharpness: sharpness * (usedNeural ? 0.46 : 1),
+                                              denoise: lineArt ? 0.12 : (usedNeural ? 0.46 : 0.72),
+                                              amount: amount),
                         commandBuffer: commandBuffer)
     }
 
@@ -185,14 +191,15 @@ final class EnhancementProcessor {
         return true
     }
 
-    private func applyCAS(to input: MTLTexture, sharpness: Float, denoise: Float,
-                          commandBuffer: MTLCommandBuffer) -> MTLTexture? {
+    private func applyCAS(to input: MTLTexture, original: MTLTexture,
+                          params: EnhanceParams, commandBuffer: MTLCommandBuffer) -> MTLTexture? {
         guard let output = casOutput,
               let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
         encoder.setComputePipelineState(enhancePipeline)
         encoder.setTexture(input, index: 0)
         encoder.setTexture(output, index: 1)
-        var params = EnhanceParams(sharpness: sharpness, denoise: denoise)
+        encoder.setTexture(original, index: 2)
+        var params = params
         encoder.setBytes(&params, length: MemoryLayout<EnhanceParams>.size, index: 0)
         let group = MTLSize(width: 16, height: 16, depth: 1)
         let grid = MTLSize(width: (input.width + 15) / 16,
