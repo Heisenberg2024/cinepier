@@ -242,9 +242,10 @@ final class MPVPlayer {
 
     // MARK: Lifecycle
 
-    // An isolated CA bundle is used only by the loopback integration test.
-    // It is never read from a URL or server metadata. Verification stays on.
-    init(tlsCAFile: URL? = nil) {
+    // The bundled OpenSSL was compiled against a Homebrew certificate
+    // directory. Use the OS-provided PEM file even when Homebrew is absent.
+    // Loopback tests inject their own CA without changing the system store.
+    init(tlsCAFile: URL = URL(fileURLWithPath: "/etc/ssl/cert.pem", isDirectory: false)) {
         renderQueue.setSpecific(key: Self.renderQueueKey, value: true)
 
         guard let handle = mpv_create() else {
@@ -267,10 +268,8 @@ final class MPVPlayer {
         networkAvailable = disabled.allSatisfy {
             mpv_set_option_string(handle, $0, "no") >= 0
         } && mpv_set_option_string(handle, "tls-verify", "yes") >= 0
-        if let tlsCAFile {
-            networkAvailable = networkAvailable && tlsCAFile.isFileURL
-                && mpv_set_option_string(handle, "tls-ca-file", tlsCAFile.path) >= 0
-        }
+        networkAvailable = networkAvailable && tlsCAFile.isFileURL
+            && mpv_set_option_string(handle, "tls-ca-file", tlsCAFile.path) >= 0
         mpv_set_option_string(handle, "msg-level", "all=warn")
 
         // Recent macOS moved its bundled CJK font (PingFang) into a protected
@@ -1059,6 +1058,12 @@ final class MPVPlayer {
         defer { mpv_free(cString) }
         let value = String(cString: cString)
         return value.isEmpty ? nil : value
+    }
+
+    /// Read back the effective libmpv settings without exposing arbitrary
+    /// player options, URLs or HTTP headers to diagnostics.
+    var tlsConfiguration: (verifiesPeer: Bool, caFile: String?) {
+        (getPropertyString("options/tls-verify") == "yes", getPropertyString("options/tls-ca-file"))
     }
 
     /// Cached observed playback position for timeline clients. Rendering

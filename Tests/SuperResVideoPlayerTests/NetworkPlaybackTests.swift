@@ -101,6 +101,15 @@ final class NetworkPlaybackTests: XCTestCase {
         XCTAssertTrue(model.audioTracks.isEmpty)
     }
 
+    func testDefaultTLSRootsDoNotRequireHomebrew() {
+        let player = MPVPlayer()
+        defer { player.shutdown() }
+        let options = player.tlsConfiguration
+        XCTAssertTrue(options.verifiesPeer)
+        XCTAssertEqual(options.caFile, "/etc/ssl/cert.pem")
+        XCTAssertTrue(FileManager.default.isReadableFile(atPath: "/etc/ssl/cert.pem"))
+    }
+
     func testUntrustedTLSIsRejectedAndDASHIsPlayedOrExplained() async throws {
         let base = try server()
         let tls = try XCTUnwrap(ProcessInfo.processInfo.environment["SRV_TEST_TLS"])
@@ -447,6 +456,8 @@ final class NetworkPlaybackTests: XCTestCase {
         let ca = URL(fileURLWithPath: try XCTUnwrap(env["SRV_TEST_CA"]))
         let player = MPVPlayer(tlsCAFile: ca)
         defer { player.shutdown() }
+        XCTAssertTrue(player.tlsConfiguration.verifiesPeer)
+        XCTAssertEqual(player.tlsConfiguration.caFile, ca.path)
         var error: String?
         player.onError = { error = $0.message }
         player.load(try MediaSource(network: base + "/master.m3u8"))
