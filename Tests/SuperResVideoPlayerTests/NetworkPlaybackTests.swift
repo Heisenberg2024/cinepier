@@ -6,6 +6,13 @@ import SuperResCore
 
 @MainActor
 final class NetworkPlaybackTests: XCTestCase {
+    private func testModel() throws -> PlayerViewModel {
+        let suite = "srv-test-\(UUID().uuidString)"
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { store.removePersistentDomain(forName: suite) }
+        return PlayerViewModel(store: store)
+    }
+
     private func server() throws -> String {
         guard let server = ProcessInfo.processInfo.environment["SRV_TEST_HTTP"],
               server.hasPrefix("http://127.0.0.1:") else { throw XCTSkip("Run python3 script/test-network.py") }
@@ -67,7 +74,7 @@ final class NetworkPlaybackTests: XCTestCase {
 
     func testDirectPlaybackCapabilitiesSeekPauseAndTrackChanges() async throws {
         let base = try server()
-        let model = PlayerViewModel()
+        let model = try testModel()
         defer { model.closeMedia(); model.mpv.shutdown() }
         model.load(try MediaSource(network: base + "/clip.mp4"))
         try await waitFor("loaded tracks") { model.canSeek && model.audioTracks.count == 2 && model.currentTime > 0.1 }
@@ -120,7 +127,7 @@ final class NetworkPlaybackTests: XCTestCase {
     func testNetworkRendererProcessesEnhancedAndInterpolatedFrames() async throws {
         let base = try server()
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
-        let model = PlayerViewModel()
+        let model = try testModel()
         defer { model.closeMedia(); model.mpv.shutdown() }
         model.imageEnhancementEnabled = true
         model.enhancementEngine = .neural
@@ -152,5 +159,20 @@ final class NetworkPlaybackTests: XCTestCase {
         }, model.pipelineStatus ?? "No renderer output")
         XCTAssertEqual(try XCTUnwrap(delays.max()), 1.0 / 24.0, accuracy: 0.005)
         XCTAssertEqual(try XCTUnwrap(delays.min()), 1.0 / 24.0, accuracy: 0.005)
+    }
+
+    func testHeadersAreScopedToOneLoad() async throws {
+        let server = try server()
+        let player = MPVPlayer()
+        defer { player.shutdown() }
+        var error: String?
+        player.onError = { error = $0 }
+        let headers = try HTTPHeaders(userAgent: "Player/1", custom: "X-Test: a,b")
+        player.load(try MediaSource(network: server + "/protected"), headers: headers)
+        try await waitFor("custom headers") { error != nil || player.latestFrame != nil }
+        XCTAssertNil(error)
+        player.load(try MediaSource(network: server + "/private"))
+        try await waitFor("clean headers") { error != nil || player.latestFrame != nil }
+        XCTAssertNil(error)
     }
 }

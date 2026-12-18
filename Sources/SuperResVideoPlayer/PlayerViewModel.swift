@@ -55,7 +55,7 @@ final class PlayerViewModel: ObservableObject {
     @Published var volume: Double = 100 {
         didSet {
             mpv.setVolume(volume)
-            Defaults.set(volume, .volume)
+            preferences.set(volume, .volume)
         }
     }
     @Published var isMuted = false {
@@ -158,24 +158,24 @@ final class PlayerViewModel: ObservableObject {
     /// `Defaults` and `restoreSettings()`).
     @Published var imageEnhancementEnabled = false {
         didSet {
-            Defaults.set(imageEnhancementEnabled, .imageEnhancementEnabled)
+            preferences.set(imageEnhancementEnabled, .imageEnhancementEnabled)
             if oldValue != imageEnhancementEnabled { menuState.changed() }
         }
     }
     @Published var enhancementEngine: EnhancerEngine = .classic {
         didSet {
-            Defaults.set(enhancementEngine.rawValue, .enhancementEngine)
+            preferences.set(enhancementEngine.rawValue, .enhancementEngine)
             if oldValue != enhancementEngine { menuState.changed() }
         }
     }
     @Published var enhancementStrength: Double = 0.5 {
-        didSet { Defaults.set(enhancementStrength, .enhancementStrength) }
+        didSet { preferences.set(enhancementStrength, .enhancementStrength) }
     }
 
     /// Toggle for enabling/disabling MetalFX Super Resolution upscaling.
     @Published var superResolutionEnabled = true {
         didSet {
-            Defaults.set(superResolutionEnabled, .superResolutionEnabled)
+            preferences.set(superResolutionEnabled, .superResolutionEnabled)
             if oldValue != superResolutionEnabled { menuState.changed() }
         }
     }
@@ -183,7 +183,7 @@ final class PlayerViewModel: ObservableObject {
     /// Target upscale factor applied by MetalFX when Super Resolution is on.
     @Published var upscaleFactor: Double = 1.5 {
         didSet {
-            Defaults.set(upscaleFactor, .upscaleFactor)
+            preferences.set(upscaleFactor, .upscaleFactor)
             if oldValue != upscaleFactor { menuState.changed() }
         }
     }
@@ -193,7 +193,7 @@ final class PlayerViewModel: ObservableObject {
     /// synthesized frames per real pair (custom warp fallback).
     @Published var frameInterpolationMultiplier: Int = 1 {
         didSet {
-            Defaults.set(frameInterpolationMultiplier, .frameInterpolationMultiplier)
+            preferences.set(frameInterpolationMultiplier, .frameInterpolationMultiplier)
             if oldValue != frameInterpolationMultiplier { menuState.changed() }
         }
     }
@@ -224,7 +224,7 @@ final class PlayerViewModel: ObservableObject {
     /// Spoken language to transcribe. Restored from the last session if it's
     /// still supported, else the system's current locale.
     @Published var subtitleLanguage: Locale = .current {
-        didSet { Defaults.set(subtitleLanguage.identifier, .subtitleLanguage) }
+        didSet { preferences.set(subtitleLanguage.identifier, .subtitleLanguage) }
     }
 
     /// Locales this Mac's Speech framework can recognize, for the language picker.
@@ -263,7 +263,22 @@ final class PlayerViewModel: ObservableObject {
     /// audio track pulled out first — the video stream is never touched).
     private let mediaImporter = MediaImporter()
 
-    @Published private(set) var mediaSource: MediaSource?
+    @Published var showingOpenURL = false {
+        didSet { menuState.changed() }
+    }
+    @Published var privatePlayback = false {
+        didSet { menuState.changed() }
+    }
+    @Published private(set) var recent: [PlaybackHistory.Entry] = [] {
+        didSet { menuState.changed() }
+    }
+    private var history: PlaybackHistory
+    private var rememberSession = false
+    private var lastSavedTime = 0.0
+    private var sessionHeaders = HTTPHeaders()
+    @Published private(set) var mediaSource: MediaSource? {
+        didSet { menuState.changed() }
+    }
     private var currentVideoURL: URL? { mediaSource?.localFile }
 
     /// Bumped on every generate/cancel/load so a stale completion handler
@@ -280,22 +295,27 @@ final class PlayerViewModel: ObservableObject {
     let mpv = MPVPlayer()
 
     /// Keys + typed accessors for the settings that persist across launches.
-    enum Defaults: String {
+    private enum Key: String {
         case imageEnhancementEnabled, enhancementEngine, enhancementStrength
         case superResolutionEnabled, upscaleFactor, frameInterpolationMultiplier
         case volume, subtitleLanguage
-
-        static func set(_ value: Any, _ key: Defaults) {
-            UserDefaults.standard.set(value, forKey: key.rawValue)
-        }
-        static func has(_ key: Defaults) -> Bool {
-            UserDefaults.standard.object(forKey: key.rawValue) != nil
-        }
-        static func double(_ key: Defaults) -> Double { UserDefaults.standard.double(forKey: key.rawValue) }
-        static func integer(_ key: Defaults) -> Int { UserDefaults.standard.integer(forKey: key.rawValue) }
-        static func bool(_ key: Defaults) -> Bool { UserDefaults.standard.bool(forKey: key.rawValue) }
-        static func string(_ key: Defaults) -> String? { UserDefaults.standard.string(forKey: key.rawValue) }
     }
+
+    private struct Preferences {
+        let store: UserDefaults
+        func set(_ value: Any, _ key: Key) {
+            store.set(value, forKey: key.rawValue)
+        }
+        func has(_ key: Key) -> Bool {
+            store.object(forKey: key.rawValue) != nil
+        }
+        func double(_ key: Key) -> Double { store.double(forKey: key.rawValue) }
+        func integer(_ key: Key) -> Int { store.integer(forKey: key.rawValue) }
+        func bool(_ key: Key) -> Bool { store.bool(forKey: key.rawValue) }
+        func string(_ key: Key) -> String? { store.string(forKey: key.rawValue) }
+    }
+
+    private let preferences: Preferences
 
     /// Restores persisted quality/enhancement settings.
     ///
@@ -305,33 +325,35 @@ final class PlayerViewModel: ObservableObject {
     /// reaches mpv on its own. The explicit `mpv.setVolume` in `init` is
     /// belt-and-braces for the case where nothing was persisted.
     private func restoreSettings() {
-        if Defaults.has(.imageEnhancementEnabled) {
-            imageEnhancementEnabled = Defaults.bool(.imageEnhancementEnabled)
+        if preferences.has(.imageEnhancementEnabled) {
+            imageEnhancementEnabled = preferences.bool(.imageEnhancementEnabled)
         }
-        if let raw = Defaults.string(.enhancementEngine), let engine = EnhancerEngine(rawValue: raw) {
+        if let raw = preferences.string(.enhancementEngine), let engine = EnhancerEngine(rawValue: raw) {
             enhancementEngine = engine
         }
-        if Defaults.has(.enhancementStrength) {
-            enhancementStrength = Defaults.double(.enhancementStrength)
+        if preferences.has(.enhancementStrength) {
+            enhancementStrength = preferences.double(.enhancementStrength)
         }
-        if Defaults.has(.superResolutionEnabled) {
-            superResolutionEnabled = Defaults.bool(.superResolutionEnabled)
+        if preferences.has(.superResolutionEnabled) {
+            superResolutionEnabled = preferences.bool(.superResolutionEnabled)
         }
-        if Defaults.has(.upscaleFactor) {
+        if preferences.has(.upscaleFactor) {
             // Guard against a value outside the picker's options.
-            let saved = Defaults.double(.upscaleFactor)
+            let saved = preferences.double(.upscaleFactor)
             if [1.3, 1.5, 2.0].contains(saved) { upscaleFactor = saved }
         }
-        if Defaults.has(.frameInterpolationMultiplier) {
-            let saved = Defaults.integer(.frameInterpolationMultiplier)
+        if preferences.has(.frameInterpolationMultiplier) {
+            let saved = preferences.integer(.frameInterpolationMultiplier)
             if (1...3).contains(saved) { frameInterpolationMultiplier = saved }
         }
-        if Defaults.has(.volume) {
-            volume = min(100, max(0, Defaults.double(.volume)))
+        if preferences.has(.volume) {
+            volume = min(100, max(0, preferences.double(.volume)))
         }
     }
 
-    init() {
+    init(store: UserDefaults = .standard) {
+        preferences = Preferences(store: store)
+        history = PlaybackHistory(store: store)
         let supported = SubtitleGenerator.supportedLocales
         availableSubtitleLocales = supported
         let current = Locale.current
@@ -339,12 +361,13 @@ final class PlayerViewModel: ObservableObject {
         // assigning the matched *supported* Locale instance (not `current`),
         // since Locale equality is stricter than identifier equality and the
         // Picker's tag matching needs an instance from `availableSubtitleLocales`.
-        let preferredIdentifier = Defaults.string(.subtitleLanguage) ?? current.identifier
+        let preferredIdentifier = preferences.string(.subtitleLanguage) ?? current.identifier
         subtitleLanguage = supported.first(where: { $0.identifier == preferredIdentifier })
             ?? supported.first(where: { $0.identifier == current.identifier })
             ?? supported.first
             ?? current
 
+        recent = history.entries
         restoreSettings()
         // Observers don't fire during init — push the restored volume through.
         mpv.setVolume(volume)
@@ -366,17 +389,29 @@ final class PlayerViewModel: ObservableObject {
     /// again whenever the engine is rebuilt for an output-mode change.
     private func wirePlayerCallbacks() {
         // mpv event callbacks (all delivered on the main queue).
-        mpv.onLoaded = { [weak self] in self?.isLoaded = true }
+        mpv.onLoaded = { [weak self] in
+            guard let self, let source = self.mediaSource else { return }
+            self.isLoaded = true
+            if self.rememberSession && !self.privatePlayback {
+                self.history.opened(source, headers: self.sessionHeaders)
+                self.recent = self.history.entries
+                if self.canSeek, let seconds = self.history.resume(source, duration: self.duration) {
+                    self.seek(toSeconds: seconds)
+                }
+            }
+        }
         mpv.onSeekableChanged = { [weak self] in self?.seekable = $0 }
         mpv.onTimeChanged = { [weak self] seconds in
             guard let self, !self.isScrubbing else { return }
             self.currentTime = seconds
+            if abs(seconds - self.lastSavedTime) >= 5 { self.saveProgress() }
         }
         mpv.onDurationChanged = { [weak self] seconds in
             guard let self else { return }
             self.duration = (seconds.isFinite && seconds > 0) ? seconds : 0
         }
         mpv.onPlaybackEnded = { [weak self] in
+            self?.saveProgress(finished: true)
             self?.isPlaying = false
         }
         mpv.onPauseChanged = { [weak self] paused in
@@ -536,7 +571,19 @@ final class PlayerViewModel: ObservableObject {
         }
     }
 
-    func load(_ source: MediaSource) {
+    func clearHistory() {
+        history.clear()
+        recent = []
+        rememberSession = false
+    }
+
+    private func saveProgress(finished: Bool = false) {
+        lastSavedTime = currentTime
+        guard let mediaSource, rememberSession, !privatePlayback, canSeek else { return }
+        history.save(mediaSource, position: finished ? 0 : currentTime, duration: duration)
+    }
+
+    func load(_ source: MediaSource, headers: HTTPHeaders = HTTPHeaders(), remember: Bool = true) {
         guard !isExportingVideo else { return }
         if source.originalURL.isFileURL && !FileManager.default.isReadableFile(atPath: source.playbackArgument) {
             playbackErrorMessage = "This file is unavailable. Check that the volume is mounted and the app can read the folder."
@@ -545,7 +592,9 @@ final class PlayerViewModel: ObservableObject {
         resetMedia()
         videoTitle = source.displayName
         mediaSource = source
-        mpv.load(source)
+        sessionHeaders = headers
+        rememberSession = remember && !privatePlayback && headers.fields.isEmpty && PlaybackHistory.canRemember(source)
+        mpv.load(source, headers: headers)
     }
 
     func closeMedia() {
@@ -554,6 +603,10 @@ final class PlayerViewModel: ObservableObject {
     }
 
     private func resetMedia() {
+        saveProgress()
+        rememberSession = false
+        lastSavedTime = 0
+        sessionHeaders = HTTPHeaders()
         mediaSource = nil
         videoTitle = "No video loaded"
         isLoaded = false

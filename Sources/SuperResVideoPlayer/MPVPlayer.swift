@@ -609,15 +609,15 @@ final class MPVPlayer {
         transportQueue.async { [weak self] in self?.command(["stop"]) }
     }
 
-    func load(_ source: MediaSource) {
+    func load(_ source: MediaSource, headers: HTTPHeaders = HTTPHeaders()) {
         let epoch = invalidate()
         transportQueue.async { [weak self] in
             guard let self, self.isCurrent(epoch) else { return }
-            self.open(source, epoch: epoch)
+            self.open(source, headers: headers, epoch: epoch)
         }
     }
 
-    private func open(_ source: MediaSource, epoch: UInt64) {
+    private func open(_ source: MediaSource, headers: HTTPHeaders, epoch: UInt64) {
         handleLock.lock(); defer { handleLock.unlock() }
         stateLock.lock()
         let available = renderContext != nil && !shuttingDown
@@ -638,6 +638,7 @@ final class MPVPlayer {
             options = ["autoload-files": "no", "network-timeout": "12", "cache": "yes",
                        "cache-on-disk": "no", "demuxer-max-bytes": "96MiB",
                        "demuxer-max-back-bytes": "32MiB"]
+            options.merge(headers.playbackOptions) { _, value in value }
         }
         let values = options.flatMap { [$0.key, $0.value] }
         let strings = values.map { strdup($0) }

@@ -49,6 +49,13 @@ struct ContentView: View {
                // the settings panel itself is never clipped or scrolled.
                minHeight: isFullScreen ? nil : 860)
         .navigationTitle(playerViewModel.videoTitle)
+        .sheet(isPresented: $playerViewModel.showingOpenURL) {
+            OpenURLView(model: playerViewModel)
+        }
+        .onDisappear { playerViewModel.closeMedia() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            playerViewModel.closeMedia()
+        }
         // Opening a video from Finder ("Open With", or dropping it on the
         // Dock icon) delivers the file here — without this the app would
         // launch but never load the file, since Info.plist advertises
@@ -183,7 +190,14 @@ struct ContentView: View {
                     }
                     .disabled(!playerViewModel.canProcessLocalFile)
                 }
-                Button("Open Video…") {
+                Button("Open URL…", systemImage: "link") {
+                    playerViewModel.showingOpenURL = true
+                }
+                .labelStyle(.iconOnly)
+                .keyboardShortcut("l", modifiers: .command)
+                .help("Open URL (⌘L)")
+                .disabled(playerViewModel.isExportingVideo)
+                Button("Open File…") {
                     playerViewModel.presentOpenPanel()
                 }
                 .disabled(playerViewModel.isExportingVideo)
@@ -369,7 +383,7 @@ struct ContentView: View {
                     }
                 }
                 .frame(width: 200)
-                .disabled(playerViewModel.isGeneratingSubtitles)
+                .disabled(playerViewModel.isGeneratingSubtitles || playerViewModel.mediaSource?.isStream == true)
 
                 if playerViewModel.isGeneratingSubtitles {
                     ProgressView(value: playerViewModel.subtitleGenerationProgress)

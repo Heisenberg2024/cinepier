@@ -59,13 +59,30 @@ struct PlaybackCommands: Commands {
     }
 
     var body: some Commands {
-        // Replace "New" with "Open Video…" (⌘O).
         CommandGroup(replacing: .newItem) {
-            Button("Open Video…") {
+            Button("Open File…") {
                 viewModel.presentOpenPanel()
             }
             .keyboardShortcut("o", modifiers: .command)
-            .disabled(viewModel.isExportingVideo)
+            .disabled(viewModel.isExportingVideo || viewModel.showingOpenURL)
+            Button("Open URL…") { viewModel.showingOpenURL = true }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
+                .disabled(viewModel.isExportingVideo || viewModel.showingOpenURL)
+            Menu("Open Recent") {
+                if viewModel.recent.isEmpty { Text("No Recent Media") }
+                ForEach(viewModel.recent) { entry in
+                    Button(entry.label) { viewModel.load(entry.source) }
+                }
+                Divider()
+                Button("Clear All History") { viewModel.clearHistory() }
+                    .disabled(viewModel.recent.isEmpty)
+            }
+            .disabled(viewModel.isExportingVideo || viewModel.showingOpenURL)
+            Toggle("Private Playback", isOn: Binding(
+                get: { viewModel.privatePlayback }, set: { viewModel.privatePlayback = $0 }
+            ))
+            Button("Close Media") { viewModel.closeMedia() }
+                .disabled(viewModel.mediaSource == nil || viewModel.isExportingVideo)
         }
 
         CommandMenu("Playback") {
