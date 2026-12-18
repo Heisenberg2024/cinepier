@@ -66,3 +66,10 @@ Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原�
 - `MPVPlayer` 在事件队列读尺寸，播放队列写音频延迟。渲染线程把可验证的目标时间映射到主机时钟，开启插帧时可提早送 Vision。`PlaybackFrames` 仅留三个输入，按期取帧。光流串行运行，待处理只保留最新一对；硬切、过期及旧代次不参与合成。
 - 同频源帧可按 mpv 目标时刻提前准备并交给 Metal 定时展示，实际显示回调单独计数。暂停意图在状态锁内冻结已到期画面，Seek 与换片废弃旧代次。mpv 0.42 的 FILE_LOADED 仍可返回上一条内容的显示尺寸和重绘请求，当前条目首次 PLAYBACK_RESTART 后才发布尺寸。暂停时若无待更新标志，重绘已就绪的首帧。
 - `MotionScheduler` 在绘制线程调整光流与生成预算。`MotionFeedback` 分开统计输入、GPU 实际生成、重复、有效呈现及命令耗时。阶段 GPU 耗时来自可选计数器采样，解码完成时间不可见。测试入口 `python3 script/test-network.py --matrix targets`、`--motion-load 55`、`--motion-soak 1800`。
+
+## 第三阶段验收
+
+- 2026-12-18，代码 `3808cee`。[实机记录](Validation/Phase3/README.md) 附 214 组离屏、72 组双屏、24 组 60 fps 原帧专项和负载恢复数据。Debug 193 项有 4 项按需跳过，Release 定向 95 项，另增音画标记测试在两种构建均通过。Thread Sanitizer 17 项无报告。日语翻译与系统依赖版本的边界同第二阶段。
+- 5K 外屏 4K60 全屏 HTTP 三秒样本每秒上屏 60.00 个原帧和 60.00 个生成帧。原帧专项中位数 59.99 帧/秒。首次 1440p60 内屏全屏缺失时间戳且退出失败，切回 60 Hz 后也检查可见性和独立回调，再测 24 组通过。V 键和分屏仍共享插值相位。
+- 离线 `offline/markers.mp4` 只交给导出与读回测试，切勿作为静音播放样片。RIFE 仅有独立的 Metal 网格采样验证，未接入模型。解压、ad-hoc 签名、依赖闭包与回环 GUI 播放通过。
+- `SRV_MOTION_SAMPLES=1 python3 script/test-network.py --release --motion-soak 1800` 在 5K 离屏画布连续播放 4K60 回环流，108,000 个输入、107,832 帧生成。记录 107,942 次光流请求、43 次过期。约第 25 分钟转 Warp 并按冷却重试。mpv 解码/输出丢帧 0/2，A/V 峰值 0.87 ms。末段物理占用中位数比第 3–5 分钟高 9 MiB。长测未验证实体声画同步。

@@ -417,9 +417,11 @@ included in this repository or in `make-dist.sh` bundles.
 
 ## Regression checks
 
-[Picture and comparison tests on M3 Max](Validation/Phase2/README.md)
-cover GPU output, display changes and Auto playback. The
-[network baseline](Validation/Phase1/README.md) remains available separately.
+[Motion and frame timing tests on M3 Max](Validation/Phase3/README.md)
+cover target rates, 4K60 source pickup, hard cuts, A/V timing and
+actual presentation on the built-in and 5K displays. See the earlier
+[picture and comparison results](Validation/Phase2/README.md) and
+[network baseline](Validation/Phase1/README.md) for the original measurements.
 
 ```sh
 bash run-tests.sh
