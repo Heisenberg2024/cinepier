@@ -1,0 +1,179 @@
+import Foundation
+import Metal
+import QuartzCore
+import SuperResCore
+
+/// The renderer replaces the whole feedback object on a seek or timing
+/// change. Late GPU and display callbacks only reach the retired object.
+final class MotionFeedback: @unchecked Sendable {
+    struct Identity: Equatable, Sendable {
+        let input: UInt64
+        let phase: Double
+    }
+
+    struct Average: Sendable {
+        private var sum = 0.0
+        private var count = 0
+        var mean: Double? { count == 0 ? nil : sum / Double(count) }
+
+        mutating func add(_ value: Double?) {
+            guard let value, value.isFinite, value >= 0 else { return }
+            sum += value
+            count += 1
+        }
+    }
+
+    enum Presentation: Sendable { case real, generated, repeated, missing }
+
+    struct Window: Sendable {
+        var completed = 0, failures = 0, repeats = 0
+        var metalFX = 0, warp = 0
+        var nativePasses = 0, nativeOverruns = 0
+        var presented = 0, presentedReal = 0, presentedSynth = 0, notPresented = 0
+        var gpu = Average(), submitToPresent = Average(), clockError = Average()
+        var latePresentations = 0
+        var interpolationGPU = Average(), scalingGPU = Average()
+        var generated: Int { metalFX + warp }
+    }
+
+    private let lock = NSLock()
+    private var completed: Identity?
+    private var presented: Identity?
+    private var window = Window()
+
+    var nativeStalled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return window.nativeOverruns >= 2
+    }
+
+    func complete(_ id: Identity, generated: Renderer.FrameKind?, gpu: Double, success: Bool,
+                  nativeBudget: Double? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard success else { window.failures += 1; return }
+        window.completed += 1
+        if let nativeBudget {
+            window.nativePasses += 1
+            if gpu.isFinite && gpu > nativeBudget { window.nativeOverruns += 1 }
+        }
+        if completed == id {
+            window.repeats += 1
+        } else if gpu > 0 {
+            window.gpu.add(gpu)
+        }
+        completed = id
+        if generated == .metalFX { window.metalFX += 1 }
+        if generated == .warp { window.warp += 1 }
+    }
+
+    /// Only a nonzero presentedTime identifies a presentation. Keep the
+    /// last identity across windows so a cached redraw is still a repeat.
+    @discardableResult
+    func present(_ id: Identity, submitted: Double, presented time: Double,
+                 target: Double? = nil) -> Presentation {
+        lock.lock()
+        defer { lock.unlock() }
+        guard time.isFinite, time > 0 else { window.notPresented += 1; return .missing }
+        window.presented += 1
+        window.submitToPresent.add(time - submitted)
+        guard presented != id else { return .repeated }
+        presented = id
+        if let target, target.isFinite {
+            window.clockError.add(abs(time - target))
+            if time - target > 0.075 { window.latePresentations += 1 }
+        }
+        if id.phase == 0 {
+            window.presentedReal += 1
+            return .real
+        }
+        window.presentedSynth += 1
+        return .generated
+    }
+
+    func record(_ stage: GPUStageTimer.Stage, seconds: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        switch stage {
+        case .interpolation: window.interpolationGPU.add(seconds)
+        case .scaling: window.scalingGPU.add(seconds)
+        }
+    }
+
+    func take() -> Window {
+        lock.lock()
+        defer { lock.unlock() }
+        let result = window
+        window = Window()
+        return result
+    }
+}
+
+struct MotionReadout: Sendable {
+    let sampledAt: Double
+    let mode: MotionMode
+    let nominalFPS: Double
+    let screenHz: Int
+    let plan: MotionPlan
+    let level: Int
+    let playing: Bool
+    // Completions belong to the window just closed. The active plan
+    // can already reflect a load transition triggered by that window.
+    let sampledPlan: MotionPlan
+    let sampledLevel: Int
+    var transitioning: Bool { level != sampledLevel || plan != sampledPlan }
+    let interval: Double
+    let inputs: Int
+    let missed: Int
+    let mpvDrops: Int
+    let flow: OpticalFlowEstimator.Measurements
+    let frames: MotionFeedback.Window
+    let timing: MotionTimings
+
+    var engine: String {
+        if frames.metalFX > 0 && frames.warp > 0 { return "MetalFX + Warp" }
+        if frames.metalFX > 0 { return "MetalFX" }
+        if frames.warp > 0 { return "Warp" }
+        return !playing || !sampledPlan.enabled ? "inactive" : "waiting for motion data"
+    }
+
+    func perSecond(_ count: Int) -> Double? {
+        interval > 0 ? Double(count) / interval : nil
+    }
+}
+
+/// All durations are in host seconds. CPU encode costs are not GPU times.
+struct MotionTimings: Sendable {
+    var deferredDraws = 0, skippedPhases = 0
+    var notificationToFrame = MotionFeedback.Average()
+    var softwareRender = MotionFeedback.Average()
+    var submissionAge = MotionFeedback.Average()
+    var interpolationEncode = MotionFeedback.Average()
+    var scaleEncode = MotionFeedback.Average()
+}
+
+/// Count work until the GPU signals completion, independently of how many
+/// drawable objects the window server is willing to return. No CPU waits.
+final class FrameSubmissions: @unchecked Sendable {
+    private let lock = NSLock()
+    private var inFlight: [Double] = []
+
+    func decision(at now: Double, period: Double) -> (draw: Bool, synthesize: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        let late = inFlight.first.map { now - $0 > period * 1.25 } ?? false
+        return (inFlight.count < 3, inFlight.count < 2 && !late)
+    }
+
+    func submitted(at time: Double) {
+        lock.lock()
+        inFlight.append(time)
+        lock.unlock()
+    }
+
+    func finished(submittedAt time: Double) {
+        lock.lock()
+        if let index = inFlight.firstIndex(of: time) { inFlight.remove(at: index) }
+        lock.unlock()
+    }
+}

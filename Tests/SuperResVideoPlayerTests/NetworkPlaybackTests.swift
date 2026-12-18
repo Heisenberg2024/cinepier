@@ -635,6 +635,47 @@ final class NetworkPlaybackTests: XCTestCase {
         XCTAssertNil(model.playbackErrorMessage)
     }
 
+    func testMotionPausedFirstPictureSurvivesDelayedReadyDelivery() async throws {
+        let base = try server()
+        let player = MPVPlayer()
+        defer { player.shutdown() }
+        player.onLoaded = { [weak player] in
+            // Delay only this synchronous test callback past the VO's
+            // render timeout. It can clear the update flag while paused.
+            Thread.sleep(forTimeInterval: 0.55)
+            XCTAssertNil(player?.latestFrame)
+        }
+        player.load(try MediaSource(network: base + "/colors.mp4"), startPaused: true)
+        try await waitFor("first paused image") { player.latestFrame != nil }
+        let first = try XCTUnwrap(player.latestFrame)
+        XCTAssertEqual(CVPixelBufferGetWidth(first.pixelBuffer), 320)
+        try checkSeekPixels(first.pixelBuffer, blue: false, "A missing update flag must not produce a black image")
+    }
+
+    func testMotionFirstFrameAfterInterruptedSeekHasTheNewSizeAndPixels() async throws {
+        let base = try server()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        for n in 0..<12 {
+            model.load(try MediaSource(network: base + "/clip.mp4"), remember: false)
+            try await waitFor("first movie") { model.canSeek && model.mpv.latestFrame != nil }
+            XCTAssertEqual(CVPixelBufferGetWidth(try XCTUnwrap(model.mpv.latestFrame).pixelBuffer), 640)
+            model.togglePlayPause()
+            model.seek(toSeconds: 4.0)
+            try await waitFor("paused input") {
+                model.playbackState == .paused && abs(model.mpv.playbackTime - 4) < 0.15 && model.mpv.latestFrame != nil
+            }
+            model.seek(toSeconds: 5)
+            let red = n.isMultiple(of: 2)
+            let path = red ? "/colors.mp4" : "/clip.webm"
+            model.load(try MediaSource(network: base + path), remember: false, startPaused: n.isMultiple(of: 3))
+            try await waitFor("replacement running or paused") { model.mpv.latestFrame != nil }
+            let first = try XCTUnwrap(model.mpv.latestFrame)
+            XCTAssertEqual(CVPixelBufferGetWidth(first.pixelBuffer), 320, "Replacement \(n)")
+            if red { try checkSeekPixels(first.pixelBuffer, blue: false, "Previous image after switch \(n)") }
+        }
+    }
+
     func testOnlyLatestPausedSeekReleasesPixels() async throws {
         let base = try server()
         let model = try makeModel()

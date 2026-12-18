@@ -6,6 +6,33 @@ final class PicturePolicyTests: XCTestCase {
     private let fiveK = PixelSize(5120, 2880)
     private let automatic = PictureRequest(image: .auto, scale: .auto, strength: 1)
 
+    func testMotionLoadTrimsAutoScaleBeforeTheAutomaticEngine() {
+        func plan(_ motion: Int, picture: Int = 0) -> PicturePlan {
+            PicturePlan.resolve(automatic, source: hd, canvas: fiveK, fps: 60, load: picture, motionLoad: motion)
+        }
+        XCTAssertEqual(plan(1).scale, 2)
+        XCTAssertEqual(plan(2).scale, 1.5)
+        XCTAssertEqual(plan(2).engine, .neural)
+        XCTAssertEqual(plan(2, picture: 1).engine, .classic)
+        XCTAssertEqual(plan(3).scale, 1)
+        let fixed = PictureRequest(image: .neural, scale: .x2, strength: 0.5)
+        let manual = PicturePlan.resolve(fixed, source: hd, canvas: fiveK, fps: 60, load: 3, motionLoad: 3)
+        XCTAssertEqual(manual.scale, 2)
+        XCTAssertEqual(manual.engine, .neural)
+        var quality = QualityLoad()
+        quality.observe(now: 0, gpuMilliseconds: nil, targetFPS: 120, missed: 0, pressure: .elevated)
+        for tick in 1...7 {
+            quality.observe(now: Double(tick), gpuMilliseconds: 10, targetFPS: 120,
+                            missed: 3, pressure: .normal, allowReduction: false)
+        }
+        XCTAssertEqual(quality.level, 1)
+        for tick in 8...14 {
+            quality.observe(now: Double(tick), gpuMilliseconds: 1, targetFPS: 120,
+                            missed: 0, pressure: .normal, allowReduction: false)
+        }
+        XCTAssertEqual(quality.level, 0)
+    }
+
     func testFiveKAutoAndHighRateHeadroom() {
         func plan(_ w: Int, _ h: Int, fps: Double = 24) -> PicturePlan {
             PicturePlan.resolve(automatic, source: PixelSize(w,h), canvas: fiveK,

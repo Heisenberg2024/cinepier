@@ -1,0 +1,478 @@
+import XCTest
+import Metal
+import QuartzCore
+import SuperResCore
+@testable import SuperResVideoPlayer
+
+final class MotionPipelineTests: XCTestCase {
+    private func buffer(_ pixel: UInt32 = 0xff0000ff, patch: Bool = false) throws -> CVPixelBuffer {
+        var image: CVPixelBuffer?
+        let properties = [kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]]
+        XCTAssertEqual(CVPixelBufferCreate(nil, 320, 180, kCVPixelFormatType_32BGRA, properties as CFDictionary, &image), 0)
+        let result = try XCTUnwrap(image)
+        CVPixelBufferLockBaseAddress(result, [])
+        defer { CVPixelBufferUnlockBaseAddress(result, []) }
+        let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(result))
+        for y in 0..<180 {
+            let p = base.advanced(by: y * CVPixelBufferGetBytesPerRow(result)).assumingMemoryBound(to: UInt32.self)
+            p.initialize(repeating: patch && y > 150 && y < 168 ? 0xffffffff : pixel, count: 320)
+        }
+        return result
+    }
+
+    private func frame(_ i: UInt64, time: Double? = nil, generation: UInt64 = 1,
+                       redraw: Bool = false, color: UInt32 = 0xff0000ff) throws -> MPVPlayer.Frame {
+        let t = time ?? (Double(i) / 60)
+        return MPVPlayer.Frame(pixelBuffer: try buffer(color), timeSeconds: t, arrivalHostTime: t - 0.010,
+                               nominalInterval: 1.0/60, serial: i, inputSerial: redraw ? i - 1 : i,
+                               redraw: redraw, generation: generation)
+    }
+
+    func testRateEstimatorRequiresStableDecoderSamplesAndIgnoresDropWindows() throws {
+        var timing = SourceCadence(container: nil)
+        for rate in [0, .nan, 999, 25, 60, 24] {
+            timing.observe(fps: rate)
+            XCTAssertNil(timing.interval)
+        }
+        for rate in [29.97, 30, 29.98] { timing.observe(fps: rate) }
+        XCTAssertEqual(try XCTUnwrap(timing.interval), 1 / 29.98, accuracy: 0.0001)
+        timing = SourceCadence(container: 60)
+        for i in 0..<6 { timing.observe(fps: 30, decoderDrops: Int64(i)) }
+        XCTAssertEqual(try XCTUnwrap(timing.interval), 1 / 60)
+        for _ in 0..<4 { timing.observe(fps: 59.94, decoderDrops: 5) }
+        XCTAssertEqual(try XCTUnwrap(timing.interval), 1 / 60)
+        for _ in 0..<3 { timing.observe(fps: 24, decoderDrops: 5) }
+        XCTAssertEqual(try XCTUnwrap(timing.interval), 1 / 24)
+    }
+
+    func testDisplayJitterAtTheBoundaryPreservesTheRealAndTheMidpoint() throws {
+        let plan = MotionPlan(mode: .fps48, nominalFPS: 30, displayHz: 60)
+        let interval = 1.0 / 30
+        var frames = PlaybackFrames()
+        let image = try buffer()
+        func push(_ i: UInt64) {
+            let t = Double(i) * interval
+            frames.append(MPVPlayer.Frame(pixelBuffer: image, timeSeconds: t,
+                                          arrivalHostTime: t - 0.010, nominalInterval: interval,
+                                          serial: i, inputSerial: i, redraw: false, generation: 1))
+        }
+        push(1)
+        var input: UInt64 = 1
+        var generated = 0, originals = 0
+        var cursor = MotionCursor()
+        for i: UInt64 in 2...31 {
+            push(i)
+            for offset in [i.isMultiple(of: 2) ? -0.0008 : 0.0003, interval / 2 - 0.0004] {
+                let tick = Double(i) * interval + offset
+                let frame = try XCTUnwrap(frames.due(at: tick, after: input, rate: 1, interpolating: cursor.canAdvanceEarly))
+                if frame.inputSerial != input {
+                    originals += 1
+                    input = frame.inputSerial
+                    cursor = MotionCursor()
+                }
+                let phase = cursor.phase(elapsed: tick - frame.timeSeconds, span: interval, plan: plan,
+                                         ordinal: input - 1, ready: true)
+                if frame.timeSeconds > tick {
+                    XCTAssertEqual(phase, 0, "Only the previous source is due")
+                    XCTAssertLessThanOrEqual(frame.timeSeconds - interval, tick)
+                    XCTAssertEqual(frames.due(at: tick, after: i - 1, rate: 1)?.inputSerial, i - 1)
+                }
+                if phase > 0 && phase < 1 { generated += 1 }
+            }
+        }
+        XCTAssertEqual(originals, 30)
+        XCTAssertEqual(generated, 18)
+    }
+
+    func testSaturatedSixtyPreservesBothSlotsForAllRefreshOffsets() throws {
+        let plan = MotionPlan(mode: .auto, nominalFPS: 60, displayHz: 120)
+        let interval = 1.0 / 60
+        let image = try buffer()
+        for n in 0..<84 {
+            let offset = Double(n) * 0.0001
+            var frames = PlaybackFrames()
+            var input: UInt64 = 0, published: UInt64 = 0
+            var cursor = MotionCursor()
+            var originals = 0, generated = 0
+            var previousPhase = 0.0
+            for index in 0..<240 {
+                let jitter = [0.0004, -0.0001, 0.0001, -0.0003, -0.0004, 0.0003][index % 6]
+                let tick = Double(index + 2) * interval / 2 + offset + jitter
+                while Double(published + 1) * interval <= tick + 0.011 {
+                    published += 1
+                    let t = Double(published) * interval
+                    frames.append(MPVPlayer.Frame(pixelBuffer: image, timeSeconds: t, arrivalHostTime: t - 0.011,
+                                                  nominalInterval: interval, serial: published, inputSerial: published,
+                                                  redraw: false, generation: 1))
+                }
+                guard let frame = frames.due(at: tick, after: input, rate: 1, interpolating: cursor.canAdvanceEarly) else { continue }
+                if frame.inputSerial != input {
+                    originals += 1
+                    input = frame.inputSerial
+                    cursor = MotionCursor()
+                    previousPhase = 0
+                }
+                let phase = cursor.phase(elapsed: tick - frame.timeSeconds, span: interval, plan: plan,
+                                         ordinal: input - 1, ready: true)
+                if phase == 0.5 && previousPhase == 0 { generated += 1 }
+                previousPhase = phase
+            }
+            XCTAssertGreaterThanOrEqual(originals, 119)
+            XCTAssertGreaterThanOrEqual(generated, 117, "60→120 starting at \(offset)")
+        }
+    }
+
+    func testWindowPreservesNextDueFrameWithoutEarlyPresentationOrBacklog() throws {
+        var frames = PlaybackFrames()
+        frames.append(try frame(1))
+        frames.append(try frame(2))
+        frames.append(try frame(3))
+        XCTAssertEqual(frames.latest?.serial, 3)
+        XCTAssertEqual(frames.due(at: 0.046, after: 1, rate: 1)?.serial, 2)
+        XCTAssertEqual(frames.due(at: 0.046, after: 2, rate: 1)?.serial, 2)
+        XCTAssertEqual(frames.due(at: 0.051, after: 1, rate: 1)?.serial, 2)
+        XCTAssertEqual(frames.due(at: 0.051, after: 2, rate: 1)?.serial, 3)
+        XCTAssertEqual(frames.due(at: 0.082, after: 1, rate: 1)?.serial, 3)
+        frames.append(try frame(4, time: 0.05, redraw: true))
+        XCTAssertEqual(frames.due(at: 0.052, after: 3, rate: 1)?.serial, 4)
+        frames.append(try frame(5, time: 1, generation: 2))
+        XCTAssertNil(frames.due(at: 0.90, after: 3, rate: 1))
+        XCTAssertEqual(frames.due(at: 1, after: 3, rate: 1)?.serial, 5)
+        frames.clear()
+        XCTAssertNil(frames.latest)
+    }
+
+    func testEarlyPairIsNotReversedByARepeatedDrawBeforeItsTarget() throws {
+        var frames = PlaybackFrames()
+        frames.append(try frame(1))
+        frames.append(try frame(2))
+        let tick = 2.0 / 60 - 0.001
+        XCTAssertEqual(frames.due(at: tick, after: 1, rate: 1, interpolating: true)?.inputSerial, 2)
+        frames.append(try frame(3))
+        XCTAssertEqual(frames.due(at: tick + 0.0002, after: 2, rate: 1)?.inputSerial, 2)
+        XCTAssertEqual(frames.due(at: tick + 0.0004, after: 2, rate: 1)?.inputSerial, 2)
+    }
+
+    func testPauseKeepsDueFrameUntilResumeButAllowsRedrawAndPausedSeek() throws {
+        var frames = PlaybackFrames()
+        frames.append(try frame(1))
+        frames.append(try frame(2))
+        let tick = 1.9 / 60
+        XCTAssertEqual(frames.paused(at: tick)?.serial, 1)
+        frames.append(try frame(3))
+        frames.append(try frame(4))
+        XCTAssertEqual(frames.paused(at: 5)?.serial, 1)
+        XCTAssertEqual(frames.due(at: 5, after: 1, rate: 1)?.serial, 4)
+        XCTAssertEqual(frames.paused(at: 5)?.serial, 4)
+        frames.append(try frame(5, time: 4.0 / 60, redraw: true))
+        XCTAssertEqual(frames.paused(at: 6)?.serial, 5)
+        frames.clear()
+        XCTAssertNil(frames.paused(at: 6))
+        frames.append(try frame(6, time: 9, generation: 2))
+        XCTAssertEqual(frames.paused(at: 6)?.serial, 6, "A paused seek has no running wall clock")
+    }
+
+    func testSourceOnlyClockedDrawsSurviveWorstCaseSixtyHzPhase() throws {
+        let image = try buffer()
+        let span = 1.0 / 60
+        var worst = 120
+        for phase in -40...40 {
+            var frames = PlaybackFrames()
+            var input: UInt64 = 0, published: UInt64 = 0
+            var taken = 0
+            for i in 0..<121 {
+                let jitter = (i.isMultiple(of: 2) ? 0.0009 : -0.0009)
+                let tick = Double(i + 2) * span + Double(phase) * 0.0001 + jitter
+                while Double(published + 1) * span < tick + 0.011 {
+                    published += 1
+                    let t = Double(published) * span
+                    frames.append(MPVPlayer.Frame(pixelBuffer: image, timeSeconds: t, arrivalHostTime: t - 0.011,
+                                                  nominalInterval: span, serial: published, inputSerial: published,
+                                                  redraw: false, generation: 1, hasTarget: true))
+                }
+                let frame = try XCTUnwrap(frames.due(at: tick, after: input, rate: 1, displayHz: 60, scheduledSource: true))
+                if input != frame.inputSerial, i > 0 { taken += 1 }
+                input = frame.inputSerial
+            }
+            worst = min(worst, taken)
+        }
+        XCTAssertGreaterThanOrEqual(worst, 119)
+    }
+
+    func testMatchingRatesUseOnlyClockedLookaheadWithAnAlreadySeenPredecessor() throws {
+        var frames = PlaybackFrames()
+        frames.append(try frame(1))
+        frames.append(try frame(2))
+        let tick = 2.0 / 60 - 0.001
+        XCTAssertEqual(frames.due(at: tick, after: 1, rate: 1, scheduledSource: true)?.serial, 1)
+        var timed = try frame(2)
+        timed.hasTarget = true
+        frames.append(timed)
+        XCTAssertEqual(frames.due(at: tick - 0.002, after: 1, rate: 1, scheduledSource: true)?.serial, 1)
+        XCTAssertEqual(frames.due(at: tick, after: 0, rate: 1, scheduledSource: true)?.serial, 1)
+        XCTAssertEqual(frames.due(at: tick, after: 1, rate: 1)?.serial, 1)
+        XCTAssertEqual(frames.due(at: tick, after: 1, rate: 1, scheduledSource: true)?.serial, 2)
+        XCTAssertEqual(frames.paused(at: tick)?.serial, 1)
+    }
+
+    func testSaturatedDisplayResynchronizesAfterMissingADraw() throws {
+        var frames = PlaybackFrames()
+        frames.append(try frame(1))
+        frames.append(try frame(2))
+        var last: UInt64 = 1
+        for serial: UInt64 in 3...8 {
+            frames.append(try frame(serial))
+            let tick = Double(serial) / 60 + 0.001
+            let taken = try XCTUnwrap(frames.due(at: tick, after: last, rate: 1, displayHz: 60))
+            XCTAssertEqual(taken.inputSerial, serial)
+            last = taken.inputSerial
+        }
+    }
+
+    func testWindowRetainsOnlyThreeFramesAndSkipsNonadjacentInputs() throws {
+        var frames = PlaybackFrames()
+        weak var retired: AnyObject?
+        try autoreleasepool {
+            let first = try frame(1)
+            retired = first.pixelBuffer
+            frames.append(first)
+        }
+        for i: UInt64 in 2...12 { frames.append(try frame(i)) }
+        XCTAssertNil(retired)
+        let next = try frame(13)
+        XCTAssertTrue(next.follows(try XCTUnwrap(frames.latest), rate: 1))
+        XCTAssertFalse(next.follows(try frame(11), rate: 1))
+        XCTAssertFalse(next.follows(try frame(12, generation: 3), rate: 1))
+        XCTAssertFalse(next.follows(try frame(12, time: 0.1), rate: 1))
+        XCTAssertFalse(try frame(13, redraw: true).follows(frame(12), rate: 1))
+    }
+
+    func testSceneCutRejectsColorAndLevelChangesNotSmallCaption() throws {
+        let a = try buffer(), b = try buffer(0xffff0000)
+        XCTAssertTrue(SceneChange.isCut(a, b))
+        XCTAssertTrue(try SceneChange.isCut(buffer(0xff040404), buffer(0xffeeeeee)))
+        XCTAssertFalse(try SceneChange.isCut(a, buffer(patch: true)))
+        XCTAssertFalse(try SceneChange.isCut(a, buffer(0xff0907f0)))
+    }
+
+    func testFlowAdmissionReservesTimeForTheNextPair() {
+        var cost = FlowCost()
+        let span = 1.0 / 60
+        XCTAssertFalse(cost.canStart(wait: 0, remaining: 0, span: span))
+        XCTAssertTrue(cost.canStart(wait: 0, remaining: 0.020, span: span))
+        for _ in 0..<5 { cost.record(0.017) }
+        XCTAssertFalse(cost.canStart(wait: 0.012, remaining: 0.012, span: span))
+        XCTAssertTrue(cost.canStart(wait: 0, remaining: 0.022, span: span))
+        cost.record(0.9)
+        XCTAssertTrue(cost.canStart(wait: 0, remaining: 0.016, span: span))
+        for _ in 0..<12 { cost.record(0.006) }
+        XCTAssertTrue(cost.canStart(wait: 0.003, remaining: 0.011, span: span))
+        XCTAssertTrue(cost.canStart(wait: 2, remaining: .infinity, span: 1))
+    }
+
+    func testBoundedQueueKeepsNewestPairAndRejectsExpiredAndRetiredResults() async throws {
+        let target = DispatchQueue(label: "test.motion.deadlines")
+        let estimator = OpticalFlowEstimator(device: try XCTUnwrap(MTLCreateSystemDefaultDevice()), targetQueue: target)
+        let a = try buffer(), b = try buffer(0xffff0000)
+        func request(_ serial: UInt64, deadline: Double = .infinity, cut: Bool = false) {
+            estimator.requestFlow(previous: a, current: cut ? b : a, previousTime: Double(serial) - 1,
+                                  currentTime: Double(serial), serial: serial, deadline: deadline)
+        }
+        func drain() async {
+            await withCheckedContinuation { done in estimator.afterPending { done.resume() } }
+        }
+        target.suspend()
+        for i: UInt64 in 1...60 { request(i, cut: true) }
+        target.resume()
+        await drain()
+        XCTAssertNil(estimator.outcome(serial: 59))
+        XCTAssertEqual(estimator.outcome(serial: 60)?.status, .cut)
+        XCTAssertLessThanOrEqual(estimator.takeMeasurements().attempts, 2)
+        request(61, deadline: CACurrentMediaTime() - 0.1)
+        await drain()
+        XCTAssertEqual(estimator.outcome(serial: 61)?.status, .expired)
+        XCTAssertNil(estimator.latestResult)
+        target.suspend()
+        request(62, cut: true)
+        estimator.reset(releaseBuffers: true)
+        request(63, cut: true)
+        target.resume()
+        await drain()
+        XCTAssertNil(estimator.outcome(serial: 62))
+        XCTAssertEqual(estimator.outcome(serial: 63)?.status, .cut)
+        XCTAssertEqual(estimator.takeMeasurements().cuts, 1)
+    }
+
+    func testRetiredReceiverCannotPostAfterSeek() async throws {
+        let estimator = OpticalFlowEstimator(device: try XCTUnwrap(MTLCreateSystemDefaultDevice()))
+        let feed = estimator.makeFeed(generation: 1, plan: .init(mode: .x2, nominalFPS: 60, displayHz: 120),
+                                      rate: 1, load: 0)
+        estimator.reset()
+        feed.receive(previous: try frame(1), current: try frame(2))
+        await withCheckedContinuation { done in estimator.afterPending { done.resume() } }
+        XCTAssertEqual(estimator.takeMeasurements().requests, 0)
+    }
+
+    func testFeedbackSeparatesGPUCompletionsPresentationAndRepeats() {
+        let counters = MotionFeedback()
+        let real = MotionFeedback.Identity(input: 50, phase: 0)
+        let mid = MotionFeedback.Identity(input: 50, phase: 0.5)
+        counters.complete(real, generated: nil, gpu: 0.003, success: true)
+        counters.complete(mid, generated: .metalFX, gpu: 0.005, success: true)
+        counters.complete(mid, generated: nil, gpu: 0.001, success: true)
+        counters.complete(.init(input: 51, phase: 0.5), generated: .warp, gpu: 0, success: false)
+        XCTAssertEqual(counters.present(real, submitted: 0.99, presented: 1.0, target: 0.987), .real)
+        XCTAssertEqual(counters.present(mid, submitted: 1, presented: 0, target: 1), .missing)
+        XCTAssertEqual(counters.present(mid, submitted: 1.01, presented: 1.02, target: 1.013), .generated)
+        XCTAssertEqual(counters.present(mid, submitted: 1.02, presented: 1.03, target: 1.013), .repeated)
+        let window = counters.take()
+        XCTAssertEqual(window.completed, 3)
+        XCTAssertEqual(window.failures, 1)
+        XCTAssertEqual(window.metalFX, 1)
+        XCTAssertEqual(window.warp, 0)
+        XCTAssertEqual(window.repeats, 1)
+        XCTAssertEqual(window.presented, 3)
+        XCTAssertEqual(window.presentedReal, 1)
+        XCTAssertEqual(window.presentedSynth, 1)
+        XCTAssertEqual(window.clockError.mean ?? 0, 0.010, accuracy: 0.00001)
+        XCTAssertEqual(window.latePresentations, 0)
+        XCTAssertEqual(window.notPresented, 1)
+        XCTAssertEqual(window.gpu.mean ?? 0, 0.004, accuracy: 0.0001)
+        counters.complete(mid, generated: nil, gpu: 0.001, success: true)
+        XCTAssertEqual(counters.take().repeats, 1)
+        XCTAssertEqual(counters.present(real, submitted: 2, presented: 2.10, target: 2), .real)
+        XCTAssertEqual(counters.take().latePresentations, 1)
+        _ = counters.present(mid, submitted: 2.2, presented: 2.21)
+        XCTAssertNil(counters.take().clockError.mean)
+    }
+
+    func testNativeOverrunsRetireFeedbackAndPublishTheChangedBudgetImmediately() throws {
+        let scheduler = MotionScheduler(device: try XCTUnwrap(MTLCreateSystemDefaultDevice()), pressure: PicturePressure())
+        let settings = Renderer.RenderSettings(display: DisplayGeometry(maximumFPS: 120), motionMode: .x2,
+                                                isPlaying: true)
+        XCTAssertTrue(try scheduler.configure(frame(1), settings: settings, now: 1))
+        let old = scheduler.feedback
+        let id = MotionFeedback.Identity(input: 1, phase: 0.5)
+        for input: UInt64 in 1...2 {
+            old.complete(.init(input: input, phase: 0.5), generated: .warp, gpu: 0.025, success: true,
+                         nativeBudget: 1.0 / 60)
+        }
+        XCTAssertTrue(try scheduler.configure(frame(2), settings: settings, now: 1.1))
+        let data = try XCTUnwrap(scheduler.readout)
+        XCTAssertEqual(data.level, 1)
+        XCTAssertEqual(data.sampledLevel, 0)
+        XCTAssertTrue(data.transitioning)
+        XCTAssertEqual(data.frames.generated, 2)
+        XCTAssertFalse(scheduler.feedback === old)
+        old.complete(id, generated: .metalFX, gpu: 0.03, success: true)
+        old.present(id, submitted: 1.1, presented: 1.13)
+        XCTAssertFalse(try scheduler.configure(frame(3), settings: settings, now: 2.15))
+        XCTAssertEqual(scheduler.readout?.frames.metalFX, 0)
+        XCTAssertEqual(scheduler.readout?.frames.presented, 0)
+        XCTAssertEqual(scheduler.readout?.frames.nativeOverruns, 0)
+        XCTAssertEqual(scheduler.level, 1)
+    }
+
+    func testSlowNativeWarmupIsDetectedWithoutCountingCopiesAsGenerated() {
+        let feedback = MotionFeedback()
+        let id = MotionFeedback.Identity(input: 5, phase: 0.5)
+        feedback.complete(id, generated: .warp, gpu: 0.028, success: true, nativeBudget: 1 / 60)
+        XCTAssertFalse(feedback.nativeStalled)
+        feedback.complete(.init(input: 6, phase: 0), generated: nil, gpu: 0.023, success: true)
+        XCTAssertFalse(feedback.nativeStalled)
+        feedback.complete(.init(input: 7, phase: 0.5), generated: .warp, gpu: 0.025,
+                          success: true, nativeBudget: 1 / 60)
+        XCTAssertTrue(feedback.nativeStalled)
+        let sample = feedback.take()
+        XCTAssertEqual(sample.nativePasses, 2)
+        XCTAssertEqual(sample.nativeOverruns, 2)
+        XCTAssertEqual(sample.metalFX, 0)
+        XCTAssertEqual(sample.generated, 2)
+        XCTAssertFalse(feedback.nativeStalled)
+    }
+
+    func testGPUAdmissionReservesTheLastAvailableSlotForSourceFrames() {
+        let limit = FrameSubmissions()
+        XCTAssertTrue(limit.decision(at: 0, period: 1.0 / 120).synthesize)
+        limit.submitted(at: 1)
+        XCTAssertTrue(limit.decision(at: 1.005, period: 1.0 / 120).synthesize)
+        XCTAssertFalse(limit.decision(at: 1.014, period: 1.0 / 120).synthesize)
+        limit.submitted(at: 1.015)
+        XCTAssertFalse(limit.decision(at: 1.016, period: 1.0 / 120).synthesize)
+        XCTAssertTrue(limit.decision(at: 1.016, period: 1.0 / 120).draw)
+        limit.submitted(at: 1.017)
+        XCTAssertFalse(limit.decision(at: 1.025, period: 1.0 / 120).draw)
+        for i in 0..<3 { limit.finished(submittedAt: 1 + [0.015, 0, 0.017][i]) }
+        XCTAssertTrue(limit.decision(at: 1.03, period: 1.0 / 120).synthesize)
+    }
+    func testStageTimestampsRequireAMatchingValidGPUClock() throws {
+        func sample(_ a: UInt64, _ b: UInt64) -> Double? {
+            GPUStageTimer.seconds(start: (100, 200), end: (1_000_100, 500_200), first: a, last: b)
+        }
+        XCTAssertNil(sample(0, 1200))
+        XCTAssertNil(sample(300, UInt64.max))
+        XCTAssertNil(sample(300, 200))
+        XCTAssertNil(sample(300, 300))
+        XCTAssertNil(sample(300, 600_000))
+        XCTAssertNil(GPUStageTimer.seconds(start: (100, 200), end: (100, 250), first: 210, last: 230))
+        XCTAssertEqual(try XCTUnwrap(sample(200, 500_200)), 0.001, accuracy: 1e-8)
+    }
+
+    func testGPUStageSamplesOnlyAfterCompletionAndRecyclesCounter() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        guard let timer = GPUStageTimer(device: device) else { throw XCTSkip("No Metal timestamp set") }
+        let feedback = MotionFeedback()
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let data = try XCTUnwrap(device.makeBuffer(length: 32 << 20, options: .storageModePrivate))
+        for i in 0..<3 {
+            let command = try XCTUnwrap(queue.makeCommandBuffer())
+            let ticket = try XCTUnwrap(timer.begin(on: command, now: Double(i)))
+            let encoder = try XCTUnwrap(command.makeBlitCommandEncoder())
+            encoder.fill(buffer: data, range: 0..<data.length, value: UInt8(i))
+            encoder.endEncoding()
+            timer.finish(ticket, on: command, feedback: feedback, stage: .interpolation)
+            XCTAssertNil(timer.begin(on: command, now: Double(i + 1)))
+            XCTAssertNil(feedback.take().interpolationGPU.mean)
+            command.commit()
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed)
+            let elapsed = try XCTUnwrap(feedback.take().interpolationGPU.mean)
+            XCTAssertGreaterThan(elapsed, 0)
+            XCTAssertLessThanOrEqual(elapsed, command.gpuEndTime - command.gpuStartTime + 0.0001)
+        }
+    }
+    func testStageTimeIncludesActualComputePass() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        guard let timer = GPUStageTimer(device: device) else { throw XCTSkip("No Metal timestamp set") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let library = Renderer.loadShaderLibrary(device: device)
+        let pipeline = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: "clearDepthKernel")))
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: 4096,
+                                                                 height: 2048, mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = [.shaderWrite, .shaderRead]
+        let output = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        let feedback = MotionFeedback()
+        var coverage = [Double]()
+        for i in 0...4 {
+            let command = try XCTUnwrap(queue.makeCommandBuffer())
+            let ticket = try XCTUnwrap(timer.begin(on: command, now: Double(i)))
+            let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
+            encoder.setComputePipelineState(pipeline)
+            encoder.setTexture(output, index: 0)
+            for _ in 0..<24 {
+                encoder.dispatchThreadgroups(.init(width: 256, height: 128, depth: 1),
+                                              threadsPerThreadgroup: .init(width: 16, height: 16, depth: 1))
+            }
+            encoder.endEncoding()
+            timer.finish(ticket, on: command, feedback: feedback, stage: .interpolation, output: output)
+            command.commit()
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed)
+            let seconds = try XCTUnwrap(feedback.take().interpolationGPU.mean)
+            coverage.append(seconds / (command.gpuEndTime - command.gpuStartTime))
+        }
+        print("GPU compute coverage", coverage)
+        XCTAssertGreaterThan(coverage.sorted()[2], 0.75)
+    }
+}

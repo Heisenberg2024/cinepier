@@ -23,7 +23,7 @@ PROFILES = [(720, 24), (1080, 24), (1080, 30), (1080, 60), (1440, 30), (1440, 60
             (2160, 24), (2160, 30), (2160, 60)]
 
 
-def fixtures(directory, soak=0, matrix=False, auto_height=None, auto_rate=None):
+def fixtures(directory, soak=0, matrix=False, auto_height=None, auto_rate=None, profiles=PROFILES):
     def ffmpeg(*args):
         subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", *args],
                        check=True, cwd=directory)
@@ -56,6 +56,18 @@ def fixtures(directory, soak=0, matrix=False, auto_height=None, auto_rate=None):
            "-deadline", "realtime", "-cpu-used", "8", "-c:a", "libopus", "-sn", "clip.webm")
 
     if not matrix and not soak:
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=60:duration=6",
+               "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=6",
+               "-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-c:a", "aac",
+               "-movflags", "+faststart", "sixty.mp4")
+        # Offline A/V sync check. Nested paths are inaccessible to Handler.
+        # Never play this fixture. Only the export and readback test uses it.
+        (directory / "offline").mkdir()
+        ffmpeg("-f", "lavfi", "-i",
+               "color=black:s=320x180:r=24:d=2.5,drawbox=c=white:t=fill:enable='between(n,12,14)+between(n,48,50)'",
+               "-f", "lavfi", "-i",
+               "aevalsrc='0.5*sin(2*PI*1200*t)*(between(t,0.5,0.54)+between(t,2,2.04))':s=48000:d=2.5",
+               "-c:v", "libx264", "-g", "24", "-c:a", "aac", "-b:a", "128k", "offline/markers.mp4")
         # Transfer-tag fixtures only. These prove bypass, not HDR calibration.
         for name, transfer in [("pq", "smpte2084"), ("hlg", "arib-std-b67")]:
             ffmpeg("-i", "clip.mp4", "-t", "3", "-c:v", "libx264", "-preset", "ultrafast",
@@ -72,7 +84,7 @@ def fixtures(directory, soak=0, matrix=False, auto_height=None, auto_rate=None):
                "scale=1280:720,drawbox=0:0:400:200:red:fill,drawbox=0:0:400:200:blue:fill:enable='gte(t,4)'", "-c:v", "libx264",
                "-preset", "ultrafast", "-an", "-sn", "-movflags", "+faststart", "high.mp4")
     if matrix:
-        for height, fps in PROFILES:
+        for height, fps in profiles:
             width = height * 16 // 9
             ffmpeg("-f", "lavfi", "-i", f"testsrc2=size={width}x{height}:rate={fps}:duration=7",
                    "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=7",
@@ -273,8 +285,13 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     args = sys.argv[1:]
+    release = args[:1] == ["--release"]
+    if release:
+        args = args[1:]
     soak = 0
     matrix = None
+    profiles = PROFILES
+    motion_load = False
     auto_height = auto_rate = None
     if args[:1] in (["--auto-displays"], ["--auto-fullscreen"]):
         if len(args) > 3 or any(not re.fullmatch(r"[0-9]{2,4}", arg) for arg in args[1:]):
@@ -284,6 +301,10 @@ def main():
         if (auto_height, auto_rate) not in PROFILES:
             raise SystemExit("Choose a display profile from " + str(PROFILES))
         args = [args[0].replace("--auto-", "--")]
+    elif args[:1] in (["--motion-soak"], ["--motion-load"]):
+        motion_load = args[0] == "--motion-load"
+        auto_height, auto_rate = 2160, 60
+        args[0] = "--soak"
     elif args[:1] == ["--auto-soak"]:
         auto_height = 1080
         args[0] = "--soak"
@@ -292,9 +313,15 @@ def main():
     if displays:
         args = ["--filter", "NetworkPlaybackTests.testWindowAcrossDisplays"]
     elif args[:1] == ["--matrix"]:
-        if args not in (["--matrix"], ["--matrix", "full"], ["--matrix", "motion"], ["--matrix", "auto"]):
-            raise SystemExit("Usage: python3 script/test-network.py --matrix [full|motion|auto]")
         matrix = args[1] if len(args) > 1 else "smoke"
+        if matrix not in ("smoke", "full", "motion", "auto", "targets") or len(args) not in (1, 2, 4):
+            raise SystemExit("Usage: python3 script/test-network.py --matrix [full|motion|auto|targets [height fps]]")
+        if matrix == "targets":
+            profiles = [pair for pair in PROFILES if pair[0] == 1080]
+        if len(args) == 4:
+            profiles = [pair for pair in profiles if args[2:] == list(map(str, pair))]
+            if not profiles:
+                raise SystemExit("Unknown profile for the selected matrix")
         args = ["--filter", "NetworkPlaybackTests.testPlaybackMatrix"]
     elif args[:1] == ["--soak"]:
         if len(args) != 2 or not args[1].isdigit() or not 10 <= int(args[1]) <= 7200:
@@ -303,7 +330,7 @@ def main():
         args = ["--filter", "NetworkPlaybackTests.testContinuousNetworkPlayback"]
     with tempfile.TemporaryDirectory(prefix="srv-test-") as temp:
         directory = Path(temp)
-        fixtures(directory, 60 if displays else soak, matrix, auto_height, auto_rate)
+        fixtures(directory, 60 if displays else soak, matrix, auto_height, auto_rate, profiles)
         # Keep the temporary key outside the directory served over HTTP.
         with tempfile.TemporaryDirectory() as tls_dir, \
                 ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, \
@@ -348,19 +375,21 @@ def main():
                 env["SRV_AUTO_RATE"] = str(auto_rate)
             if displays:
                 env["SRV_WINDOW_TEST"] = "fullscreen" if fullscreen else "window"
+            if motion_load:
+                env["SRV_MOTION_LOAD"] = "1"
             if soak:
                 env["SRV_NETWORK_SOAK_SECONDS"] = str(soak)
             if matrix:
                 env["SRV_PLAYBACK_MATRIX"] = matrix
-                env["SRV_TEST_PROFILES"] = ",".join(f"{height}_{fps}" for height, fps in PROFILES)
-            if args:
+                env["SRV_TEST_PROFILES"] = ",".join(f"{height}_{fps}" for height, fps in profiles)
+            if args or release:
                 scratch = Path(os.environ.get("TMPDIR", "/tmp")) / "SuperResVideoPlayer-build"
                 if soak:
                     scratch = scratch.with_name("SuperResVideoPlayer-soak")
                 if matrix:
                     scratch = scratch.with_name("SuperResVideoPlayer-matrix")
                 command = ["swift", "test", "--scratch-path", str(scratch), "-Xswiftc", "-gnone",
-                           *args]
+                           *(["--configuration", "release"] if release else []), *args]
             else:
                 command = ["bash", "run-tests.sh"]
             try:

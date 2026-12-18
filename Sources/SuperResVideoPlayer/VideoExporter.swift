@@ -46,6 +46,14 @@ enum VideoExportError: LocalizedError {
 /// stack and is coordinated by locks/serial queues within a single call.
 final class VideoExporter: @unchecked Sendable {
 
+    private let makeWarpTexture: @Sendable (MTLDevice, MTLTextureDescriptor) -> MTLTexture?
+
+    init(makeWarpTexture: @escaping @Sendable (MTLDevice, MTLTextureDescriptor) -> MTLTexture? = {
+        $0.makeTexture(descriptor: $1)
+    }) {
+        self.makeWarpTexture = makeWarpTexture
+    }
+
     struct Configuration {
         var superResolutionEnabled: Bool
         var upscaleFactor: Double
@@ -62,6 +70,7 @@ final class VideoExporter: @unchecked Sendable {
         /// audio track.
         var audioTrackIndex: Int = 0
         var automaticScale = false
+        var motionMode: MotionMode?
 
         /// Freeze Auto once, before creating the writer. Moving a window
         /// or receiving thermal notifications must not change export size.
@@ -243,6 +252,9 @@ final class VideoExporter: @unchecked Sendable {
             throw VideoExportError.processingFailed("Couldn't build the compute pipelines.")
         }
 
+        let captionPipeline = library.makeFunction(name: "protectCaptionKernel").flatMap {
+            try? device.makeComputePipelineState(function: $0)
+        }
         var cvCache: CVMetalTextureCache?
         CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cvCache)
         guard let textureCache = cvCache else {
@@ -309,9 +321,14 @@ final class VideoExporter: @unchecked Sendable {
 
         // Enhancement state.
         let configuration = configuration.resolved(for: PixelSize(inputWidth, inputHeight))
-        let multiplier = max(1, configuration.frameInterpolationMultiplier)
+        // Export is independent of the live display and transient load.
+        // Preserve explicit offline 2×/3× even above the playback ceiling.
+        let mode = configuration.motionMode ?? MotionMode(multiplier: configuration.frameInterpolationMultiplier)
+        let manual = mode == .x2 || mode == .x3
+        let schedule = MotionPlan(mode: mode, nominalFPS: sourceFPS, displayHz: MotionPlan.renderLimit)
+        let fixed = mode == .x3 ? 3 : 2
         let frameInterpolator = FrameInterpolator(device: device)
-        var metalFXUsable = (multiplier == 2)
+        var metalFXUsable = manual ? fixed == 2 : schedule.uniformMidpoints
         var spatialScaler: SpatialPass?
         var warpOutput: MTLTexture?
 
@@ -337,7 +354,7 @@ final class VideoExporter: @unchecked Sendable {
         // MARK: Writer
 
         let writer = try AVAssetWriter(outputURL: destination, fileType: .mp4)
-        let outputFPS = sourceFPS * Double(multiplier)
+        let outputFPS = sourceFPS * (manual ? Double(fixed) : schedule.ratio)
         let bitrate = VideoMath.recommendedBitrate(width: outWidth, height: outHeight, fps: outputFPS)
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.hevc,
@@ -455,7 +472,7 @@ final class VideoExporter: @unchecked Sendable {
                     pixelFormat: .bgra8Unorm, width: current.width, height: current.height, mipmapped: false)
                 descriptor.usage = [.shaderRead, .shaderWrite]
                 descriptor.storageMode = .private
-                warpOutput = device.makeTexture(descriptor: descriptor)
+                warpOutput = self.makeWarpTexture(device, descriptor)
             }
             guard let output = warpOutput,
                   let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
@@ -565,7 +582,9 @@ final class VideoExporter: @unchecked Sendable {
                 throw VideoExportError.processingFailed("Couldn't access the decoded video frame.")
             }
 
-            if multiplier > 1, let prev = previous, pts > prev.pts {
+            let multiplier = manual ? fixed : schedule.steps(at: UInt64(max(0, realFrames - 1)))
+            if multiplier > 1, let prev = previous, pts > prev.pts,
+               !SceneChange.isCut(prev.buffer, pixelBuffer) {
                 let flowResult = computeFlow(previous: prev.buffer, current: pixelBuffer)
                 if flowResult == nil, computeFlowFailures < 3 {
                     computeFlowFailures += 1
@@ -575,13 +594,18 @@ final class VideoExporter: @unchecked Sendable {
                     let span = pts - prev.pts
                     for step in 1..<multiplier {
                         let t = Double(step) / Double(multiplier)
-                        guard let commandBuffer = commandQueue.makeCommandBuffer() else { continue }
+                        guard let commandBuffer = commandQueue.makeCommandBuffer() else {
+                            throw VideoExportError.processingFailed("Couldn't schedule the interpolated frame.")
+                        }
+                        PlaybackTextures.retainUntilCompleted(
+                            (prev.buffer, prev.backing, pixelBuffer, flow.backing, frameTextureBackings), by: commandBuffer)
                         var synthesized: MTLTexture?
                         if multiplier == 2, metalFXUsable {
                             synthesized = frameInterpolator.interpolate(
                                 previous: prev.texture, current: texture,
                                 motionTexture: flow.texture, deltaTime: span.seconds,
-                                clearDepthPipeline: clearPipeline, commandBuffer: commandBuffer)
+                                clearDepthPipeline: clearPipeline, captionPipeline: captionPipeline,
+                                commandBuffer: commandBuffer)
                             if synthesized == nil { metalFXUsable = frameInterpolator.isSupported }
                         }
                         if synthesized == nil {
@@ -589,8 +613,9 @@ final class VideoExporter: @unchecked Sendable {
                                                     motion: flow.texture, t: t, commandBuffer: commandBuffer)
                         }
                         guard let synthTexture = synthesized else {
-                            commandBuffer.commit()
-                            continue
+                            // Native warm-up may already be encoded. Discard
+                            // the uncommitted work along with this export.
+                            throw VideoExportError.processingFailed("Couldn't allocate or encode the interpolated frame.")
                         }
                         var enhancementCommands = commandBuffer
                         if maxEnhancer != nil {
@@ -608,11 +633,19 @@ final class VideoExporter: @unchecked Sendable {
                         staged.append((outBuffer, CMTimeSubtract(prev.pts + CMTimeMultiplyByFloat64(span, multiplier: t), timeOffset)))
                         synthFrames += 1
                     }
-                    _ = flow.backing
+                } else {
+                    frameInterpolator.resetHistory()
                 }
+            } else {
+                // A cut preserves the two endpoint timestamps and audio.
+                // No encoded video sample bridges the shot boundary.
+                frameInterpolator.resetHistory()
             }
 
-            guard let commandBuffer = commandQueue.makeCommandBuffer() else { return }
+            guard let commandBuffer = commandQueue.makeCommandBuffer() else {
+                throw VideoExportError.processingFailed("Couldn't schedule the source frame.")
+            }
+            PlaybackTextures.retainUntilCompleted((pixelBuffer, colorBacking), by: commandBuffer)
             let finalTexture = try upscaleIfNeeded(enhanceIfNeeded(texture, commandBuffer: commandBuffer),
                                                commandBuffer: commandBuffer)
             let outBuffer = try renderToOutputBuffer(finalTexture, commandBuffer: commandBuffer)

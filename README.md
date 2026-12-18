@@ -22,9 +22,9 @@ enhancement pipeline for local and streaming video.
   1.5× or 2×. Auto follows the window and display, including Retina pixels.
 - **Compare** the original and enhanced picture with the **V** key or a
   draggable horizontal or vertical divider. See [Picture controls](#picture-controls).
-- **AI Frame Interpolation** — 2x/3x motion smoothing uses Vision optical
-  flow to drive Apple's native **MTLFXFrameInterpolator** (2x midpoints) or a
-  custom motion-compensated warp kernel (3x, and fallback).
+- **AI Frame Interpolation** supports Auto, 2×, 3× and target rates of
+  48, 60, 90 and 120 fps. Vision optical flow drives MetalFX midpoints
+  and a motion-compensated Warp kernel. See [Motion controls](#motion-controls).
 - **Audio & subtitle track selection** — multi-track files (MKVs with
   several audio languages, commentary, or embedded subtitles) get pickers
   in the controls bar, in the video's right-click menu, and in the **Video**
@@ -41,9 +41,8 @@ enhancement pipeline for local and streaming video.
   profile suited to translating existing media.
 - **Enhanced video export** — re-render the whole file offline with Super
   Resolution and frame interpolation applied, encoded to HEVC `.mp4` with
-  audio re-encoded to AAC. Unlike playback (which skips interpolation when
-  optical flow can't keep up in real time), export computes flow for every
-  frame pair.
+  audio re-encoded to AAC. Export computes flow for scheduled phases
+  offline and leaves detected hard cuts intact.
 - **.srt export** of the generated (or translated) subtitles.
 - A live **pipeline stats** readout (input→output resolution, real vs.
   synthesized frames per second, which interpolation engine is active) so
@@ -100,6 +99,48 @@ viewport and color path. Original previews the picture before spatial
 processing. Motion continues and the enhanced result stays warm. Comparing
 does not alter saved choices or exported pixels. **All AI Off** switches off
 enhancement, scaling and interpolation together and saves those choices.
+
+### Motion controls
+
+Open **AI Frame Interpolation** in the player or Video menu. New installs
+start with motion off. The player remembers the selection independently
+of the image and scaling controls.
+
+- **Auto** prefers one generated midpoint between real frames. For example,
+  24 fps can target 48 on a 60 Hz display, 30 can target 60 and 60 can
+  target 120 on a sufficiently fast display. A 60 fps source on a 60 Hz
+  display needs no motion work.
+- **2×** prefers native MetalFX when available. Warp covers startup,
+  discontinuities in MetalFX history and native overload. **3×** uses Warp
+  at one third and two thirds of the interval. Detected hard cuts bypass
+  generation. Both paths preserve the original color texture dimensions.
+- **Target** settings are limited by source cadence, playback speed, the
+  active display mode, the 120 Hz draw ceiling and two generated phases per
+  source interval. For example, 24→60 alternates two and three positions
+  per pair, aligned to available refresh slots. NTSC near-integer multiples
+  retain their cadence. The menu disables out-of-range requests. Changing
+  screens or speed can reduce the effective rate of a saved selection.
+- Real frames get priority. Under load the scheduler can skip late work,
+  reduce the cost of motion estimation, switch from MetalFX to Warp, lower
+  the target or temporarily stop interpolation. Sustained pressure can
+  also reduce automatic scaling and enhancement. Recovery requires several
+  light windows. The app keeps manual picture settings.
+- Open **Frame timing** next to the pipeline readout to see the effective
+  target, actual engine, distinct source inputs, generated frames, repeats,
+  cuts, timing and nonzero presentation callbacks. A target is a request.
+  The most recent sample has its own target and load level, so changing
+  quality cannot relabel older results. Counts for MetalFX and Warp include
+  only new successful outputs. GPU stage samples include marker and
+  dependency costs. Decoder completion, unavailable counters and absent
+  presentation timestamps show **N/A**.
+  Presentation error compares unique callback timestamps with the scheduled
+  video clock including motion compensation. The separate mpv A/V reading
+  cannot verify physical speaker-to-screen synchronization.
+
+Offline export uses the same phase choices without live load or display
+changes. It preserves explicit 2× and 3× exports. Fractional targets space
+samples within each source interval and keep the original frame timestamps.
+No filler sample is inserted at a detected cut.
 
 ## Open a stream
 
@@ -257,6 +298,13 @@ libmpv (demux + decode + audio + A/V sync)
   each keep at most four bindings. Command buffers retain the source
   pixels until GPU completion. A packed buffer without a usable IOSurface
   takes a copy path. This does not expose decoded VideoToolbox surfaces.
+- `PlaybackFrames` holds at most three recent and upcoming inputs.
+  Playback maps nearby mpv deadlines to host time. At matching source
+  and draw rates, early source pictures use a timed Metal presentation.
+  With interpolation active, Vision may start before the display deadline.
+  The renderer keeps one source interval of delay, compensated in mpv
+  while the surface draws. Pausing holds the last due input. A new file
+  waits for its own playback restart before publishing video geometry.
 - `Renderer` keeps the last two real frames and the motion field for that
   pair. It reuses a generated picture when a later refresh asks for the
   same source pair and phase. Image enhancement and spatial scaling then
@@ -283,11 +331,13 @@ libmpv (demux + decode + audio + A/V sync)
   Video has no depth buffer, so the interpolator uses a flat depth field.
   Playback skips interpolation when Vision misses a deadline. To reduce
   latency, VideoToolbox prepares two BGRA images for motion estimation.
-  The long side is capped at 640 pixels for nominal rates of at least
-  48 fps and 960 pixels otherwise. Color textures keep their original
-  dimensions. MetalFX receives full-size motion vectors. Warp fills the
-  MetalFX warm-up interval and handles 3× interpolation. Export uses
-  full-resolution motion estimation.
+  The long side is capped at 640 pixels for rates of at least
+  47 fps after playback speed adjustment, or under pressure, and 960
+  pixels otherwise. High-rate UHD uses a compact motion and flat depth
+  grid when supported. Color textures keep their original dimensions.
+  Export uses full-resolution motion estimation. Detection of cuts and
+  stationary caption strokes is heuristic. Occlusions, rapid camera motion
+  and changing bitmap subtitles can still produce artifacts.
 - Export preserves rotation metadata and works in 8-bit SDR. HDR export
   remains disabled pending a verified color conversion path.
 - Cue grouping can split sentences. Translation quality depends on the
@@ -296,8 +346,8 @@ libmpv (demux + decode + audio + A/V sync)
 - The software video render path requests 16-bit RGBA with an 8-bit
   fallback. The display layer remains SDR. Source HDR metadata alone
   cannot establish the transfer function of software-rendered RGB.
-  Playback bypasses image enhancement and spatial upscaling for identified
-  HDR and while color metadata is pending. HDR highlights and colors may
+  Playback bypasses image enhancement, spatial upscaling and interpolation
+  for identified HDR and while color metadata is pending. HDR highlights and colors may
   be inaccurate. This build makes no HDR or Dolby Vision passthrough claim.
 
 ## File map
@@ -323,6 +373,12 @@ Sources/SuperResVideoPlayer/
   MPVPlayer.swift              — libmpv embedding (render queue, event thread)
   MetalVideoView.swift         — NSViewRepresentable hosting the MTKView
   Renderer.swift               — frame history, interpolation routing, SR, stats, draw
+  PlaybackFrames.swift         — timed source window and source cadence
+  MotionScheduler.swift        — live use of SuperResCore/MotionPolicy.swift
+  MotionFeedback.swift         — generation, presentation and in-flight limits
+  GPUStageTimer.swift          — sparse Metal counter samples
+  MotionControls.swift         — available targets and timing popover
+  SceneChange.swift            — cut detection shared with local export
   AdaptivePicture.swift        — live decisions using SuperResCore/PicturePolicy.swift
   PictureFeedback.swift        — GPU completion timing, pressure and edge samples
   SpatialPass.swift            — validated MetalFX scaler and target texture
@@ -371,6 +427,9 @@ python3 script/test-network.py
 python3 script/test-network.py --soak 1800
 python3 script/test-network.py --matrix full
 python3 script/test-network.py --matrix motion
+python3 script/test-network.py --matrix targets
+python3 script/test-network.py --release --motion-load 55
+python3 script/test-network.py --release --motion-soak 1800
 python3 script/test-network.py --displays
 python3 script/test-network.py --fullscreen
 python3 script/test-network.py --matrix auto
@@ -383,8 +442,11 @@ The loopback suite uses Python 3, ffmpeg with H.264 encoding, ffprobe and OpenSS
 with `req -addext` support. The test certificates live in a temporary
 directory outside the served files and never enter the system trust store.
 
-The second command generates silent FFmpeg media and starts temporary
-loopback servers. It runs the full suite with real libmpv decoding, Metal,
+The second command generates silent FFmpeg playback clips and starts
+temporary loopback servers. An offline-only clip pairs bright frames
+with short audio bursts to verify sync after fractional-rate export.
+That test reads decoded pixels and PCM without playing the sound.
+The full suite covers real libmpv decoding, Metal,
 trusted TLS, untrusted and mismatched certificates, live HLS manifest
 refresh, starvation, interruptions, stale callbacks, split audio, timeouts
 and seek pixel checks across quality changes. Install yt-dlp for the
@@ -399,7 +461,7 @@ To repeat the focused Release checks for the player, Metal and export, run
 
 ```sh
 python3 script/test-network.py --configuration release --filter \
-  'PlaybackTextureTests|InterpolationPixelTests|EnhancementStrengthTests|PicturePolicyTests|PictureSettingsTests|AutoQualityTests|ComparisonTests|NetworkPlaybackTests.test(AutomaticScale|Comparison|ClassicWarp|FailedMotion|TurningMotion|NetworkHDR|PausedProcessing|DirectPlaybackCapabilities|LiveHLS|ReleaseWorkingSet|NetworkRenderer|ReplaceStalled|OnlyLatestPaused|WebsiteSwitches|DefaultTLS|HTTPS|TrustedTLS|UntrustedTLS)|RegressionTests.test(AutomaticLocal|LocalInterpolation|GPUExport|MPVFrameClock)'
+  'MotionPolicyTests|MotionPipelineTests|PlaybackTextureTests|InterpolationPixelTests|EnhancementStrengthTests|PicturePolicyTests|PictureSettingsTests|AutoQualityTests|ComparisonTests|NetworkPlaybackTests.test(Motion|AutomaticScale|Comparison|ClassicWarp|FailedMotion|TurningMotion|NetworkHDR|PausedProcessing|DirectPlaybackCapabilities|LiveHLS|ReleaseWorkingSet|NetworkRenderer|ReplaceStalled|OnlyLatestPaused|WebsiteSwitches|DefaultTLS|HTTPS|TrustedTLS|UntrustedTLS)|RegressionTests.test(Motion|AutomaticLocal|LocalInterpolation|GPUExport|MPVFrameClock)'
 ```
 
 The matrix compares a local file with the same file over HTTP at 720p24,
@@ -408,7 +470,17 @@ offscreen drawable at a nominal 60 submissions per second. After a one-second
 warm-up, each row samples three seconds. Omit `full` for a shorter comparison
 of the original and combined modes. Use `motion` to compare interpolation
 alone and combined effects at 120 scheduled draws per second, including
-60 fps sources. Run the benchmarks separately to avoid GPU contention.
+60 fps sources. The targets matrix checks fractional and fixed cadences
+with 50, 60, 64, 90, 100 and 120 scheduled draws per second. Append a
+height and a frame rate to focus on one profile, for example
+`--matrix auto 2160 60`. The motion soak uses
+4K60 HTTP, a 5K offscreen target, Auto for all three stages and 120
+scheduled draws per second. The load test starts with Neural and 1.5×
+scaling, then switches both back to Auto. Use the `--release` prefix to
+benchmark an optimized test host. Set `SRV_MOTION_SAMPLES=1` on the 4K
+motion soak command to print every completed timing window, including
+expired requests, instead of just changes to the load level. Run the
+tests separately to avoid GPU contention.
 
 The display commands opt into visible tests on attached displays.
 `--displays` moves a non-activating 800 × 450 pt window between screens.
@@ -418,13 +490,16 @@ presentation timestamps separately from generated frames. The tests do
 not change display settings, system volume or power state.
 
 Use `--matrix auto` for Auto alone at 60 scheduled draws per second and
-Auto with 2× motion at 120. This uses the same flat, high-contrast test
+Auto with automatic motion at 120. This uses the same flat, high-contrast test
 pattern as the manual runs. The visible `--auto-displays` and
 `--auto-fullscreen` variants take a height and optional source frame
 rate from the same nine profiles. Defaults are 720p24 or 30 fps at other
 heights, with 1080p30 if neither argument is provided. They add fine
-texture and split comparison. The fullscreen test also checks V press,
-release and cancellation in its own window. `--auto-soak 1800` uses
+texture, automatic motion and split comparison. For 60 fps sources on
+capable displays they also disable interpolation and measure source-only
+presentations at a requested draw rate of 60 without changing the display
+mode. The fullscreen test checks V press, release and cancellation in
+its own window. `--auto-soak 1800` uses
 1080p30, Auto enhancement and SR, 2× motion and a 5K offscreen drawable
 at 60 scheduled draws per second. It checks both media and wall time.
 

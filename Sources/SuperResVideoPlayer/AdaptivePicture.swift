@@ -16,7 +16,7 @@ struct PictureReadout: Equatable, Sendable {
 /// RenderFeedback instance and the optional per-sample GPU counters.
 final class AdaptivePicture {
     private let device: MTLDevice
-    private let pressure = PicturePressure()
+    let pressure = PicturePressure()
     private let probe: DetailProbe?
     private var mailbox = RenderFeedback()
     private var load = QualityLoad()
@@ -38,7 +38,7 @@ final class AdaptivePicture {
         let input: PixelSize
         let image: ImageMode
         let scale: ScaleMode
-        let interpolation: Int
+        let interpolation: MotionMode
         let rate: Double
         let hdr: Bool
     }
@@ -69,10 +69,10 @@ final class AdaptivePicture {
 
     func resolve(settings: Renderer.RenderSettings, source: PixelSize, drawable: PixelSize,
                  generation: UInt64, inputSerial: UInt64, nominalInterval: Double?,
-                 metalFX: Bool, now: Double) -> PicturePlan {
+                 metalFX: Bool, motion: MotionPlan, motionLevel: Int, now: Double) -> PicturePlan {
         let request = settings.picture
         let current = Epoch(generation: generation, input: source, image: request.image, scale: request.scale,
-                            interpolation: settings.frameInterpolationMultiplier, rate: settings.rate,
+                            interpolation: settings.motionMode, rate: settings.rate,
                             hdr: settings.hdrSource)
         let newEpoch = epoch != current
         if newEpoch {
@@ -104,18 +104,18 @@ final class AdaptivePicture {
                 observedFPS = Double(inputs) / interval / settings.rate
             }
             let sourceFPS = nominalInterval.map { 1 / $0 } ?? observedFPS
-            let drawCap = settings.frameInterpolationMultiplier > 1 ? 120 : 60
-            let screenHz = settings.display.maximumFPS
-            let targetFPS = min(Double(screenHz > 0 ? min(screenHz, drawCap) : drawCap),
-                                sourceFPS * settings.rate * Double(settings.frameInterpolationMultiplier))
+            let targetFPS = motion.targetFPS > 0 ? motion.targetFPS : sourceFPS * settings.rate
+            let adjustPicture = !motion.enabled || motionLevel >= 2
             let dropped = countDrops(settings.decoderDrops, last: decoderDrops)
                 + countDrops(settings.outputDrops, last: outputDrops)
             if playing { gpuMilliseconds = window.meanGPU }
             let stress = pressure.current(on: device)
             if request.automatic {
+                // Keep sampling on recovery even when motion has first
+                // priority for the next reduction.
                 load.observe(now: now, gpuMilliseconds: playing ? window.meanGPU : nil,
                              targetFPS: targetFPS, missed: playing ? missed + dropped : 0,
-                             pressure: window.failed ? .critical : stress)
+                             pressure: window.failed ? .critical : stress, allowReduction: adjustPicture)
             }
             if let isLine = window.lineArt {
                 // Require consecutive votes in both directions. A title
@@ -135,7 +135,7 @@ final class AdaptivePicture {
         let fps = (nominalInterval.map { 1 / $0 } ?? observedFPS) * settings.rate
         var plan = PicturePlan.resolve(request, source: source, canvas: settings.display.canvas(drawable: drawable),
                                        fullScreen: settings.display.fullScreen, fps: fps, load: level,
-                                       metalFX: metalFX, hdr: settings.hdrSource, lineArt: lineArt)
+                                       motionLoad: motionLevel, metalFX: metalFX, hdr: settings.hdrSource, lineArt: lineArt)
         plan.scale = stabilizer.choose(plan.scale, at: now, immediate: request.scale != .auto ||
                                        level >= 2 || !metalFX || settings.hdrSource)
         return plan

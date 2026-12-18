@@ -102,7 +102,7 @@ public struct PicturePlan: Equatable, Sendable {
 
     public static func resolve(_ request: PictureRequest, source: PixelSize, canvas: PixelSize,
                                fullScreen: Bool = false, fps: Double = 30, load: Int = 0,
-                               metalFX: Bool = true, hdr: Bool = false, lineArt: Bool = false,
+                               motionLoad: Int = 0, metalFX: Bool = true, hdr: Bool = false, lineArt: Bool = false,
                                allowOverscan: Bool = true) -> PicturePlan {
         // Until mpv software RGB has a verified transfer function, never feed
         // HDR through an SDR reconstruction or perceptual spatial scaler.
@@ -145,8 +145,16 @@ public struct PicturePlan: Equatable, Sendable {
         // Dropping the Neural pass already removes a 2x reconstruction
         // and downsample. Avoid also rebuilding the scaler in that window.
         else if load == 1 && !autoNeural { ceiling = uhd ? 1 : min(ceiling, large ? 1.3 : 1.5) }
+        // Motion sheds synthetic slots before asking Auto scaling to
+        // release one tier. Further sustained pressure may then change
+        // the Auto engine. Explicit user-selected factors returned above.
+        if motionLoad >= 3 { return result }
+        var trimOne = motionLoad == 2 && load < 2
         for factor in [2.0, 1.5, 1.3] where factor <= ceiling && factor <= fit * tolerance {
-            if source.upscaled(by: factor) != nil { result.scale = factor; break }
+            guard source.upscaled(by: factor) != nil else { continue }
+            if trimOne { trimOne = false; continue }
+            result.scale = factor
+            break
         }
         return result
     }
@@ -165,7 +173,7 @@ public struct QualityLoad: Sendable {
     public init() {}
 
     public mutating func observe(now: Double, gpuMilliseconds: Double?, targetFPS: Double,
-                                 missed: Int, pressure: Pressure) {
+                                 missed: Int, pressure: Pressure, allowReduction: Bool = true) {
         if pressure.rawValue > level {
             level = pressure.rawValue
             nextChange = now + 3
@@ -178,7 +186,7 @@ public struct QualityLoad: Sendable {
         let measured = gpuMilliseconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         let heavy = missed >= 2 || (measured.map { $0 > budget * 0.88 } ?? false)
         let light = missed == 0 && (measured.map { $0 < budget * 0.55 } ?? false)
-        expensive = heavy ? min(2, expensive + 1) : 0
+        expensive = allowReduction && heavy ? min(2, expensive + 1) : 0
         inexpensive = light ? min(6, inexpensive + 1) : 0
         if expensive >= 2 && level < 3 {
             level += 1

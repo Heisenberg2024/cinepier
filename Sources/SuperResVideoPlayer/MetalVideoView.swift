@@ -35,12 +35,14 @@ struct MetalVideoView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: MTKView, context: Context) {
-        // Frame interpolation needs the view to redraw faster than the
-        // source video's own frame rate so the synthesized in-between
-        // frames actually get displayed. 120fps gives headroom for both the
-        // 2x and 3x modes on ProMotion displays; on 60Hz displays this just
-        // clamps to 60.
-        nsView.preferredFramesPerSecond = playerViewModel.frameInterpolationMultiplier > 1 ? 120 : 60
+        // Keep spare display ticks for fractional cadences, capped by
+        // the active display mode. No 120 Hz loop for ordinary source-only playback.
+        let sample = playerViewModel.currentMotion
+        let wantsMotion = playerViewModel.motionMode != .off
+        let sourceRate = (sample?.nominalFPS ?? 0) * playerViewModel.playbackRate
+        let limit = min(MotionPlan.renderLimit, sample?.screenHz ?? MotionPlan.renderLimit)
+        let rate = wantsMotion || sourceRate > 60 ? limit : min(60, limit)
+        if nsView.preferredFramesPerSecond != rate { nsView.preferredFramesPerSecond = rate }
 
         configureDynamicRange(on: nsView, hdr: playerViewModel.hdrOutputActive)
 
@@ -175,14 +177,19 @@ final class VideoSurface: MTKView {
     private func publishDisplay() {
         guard let window, let screen = window.screen else { return }
         var pixels: PixelSize?
+        var maximumFPS = screen.maximumFramesPerSecond
         if let number = screen.deviceDescription[.init("NSScreenNumber")] as? NSNumber,
            let mode = CGDisplayCopyDisplayMode(number.uint32Value) {
             pixels = PixelSize(mode.pixelWidth, mode.pixelHeight)
+            if mode.refreshRate.isFinite, (1...1000).contains(mode.refreshRate) {
+                let active = Int(mode.refreshRate.rounded())
+                maximumFPS = maximumFPS > 0 ? min(maximumFPS, active) : active
+            }
         }
         renderer?.setDisplay(DisplayGeometry(screen: pixels, points: bounds.size,
                                               backing: window.backingScaleFactor,
                                               fullScreen: window.styleMask.contains(.fullScreen),
-                                              maximumFPS: screen.maximumFramesPerSecond))
+                                              maximumFPS: maximumFPS))
     }
 
     private func handlePreview(_ event: NSEvent) -> Bool {

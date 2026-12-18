@@ -22,6 +22,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private var presentation: VideoPresentation!
+    private var captionPipelineState: MTLComputePipelineState?
     private var clearDepthPipelineState: MTLComputePipelineState!
     private var warpBlendPipelineState: MTLComputePipelineState!
     private let colorTextures: PlaybackTextures
@@ -44,12 +45,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         var picture = PictureRequest(image: .off, scale: .off, strength: 0)
         var display = DisplayGeometry()
         var comparison = PictureComparison()
-        var frameInterpolationMultiplier = 1
+        var motionMode: MotionMode = .off
         var isPlaying = false
         var rate = 1.0
         var hdrSource = false
         var decoderDrops: Int64?
         var outputDrops: Int64?
+        var avSync: Double?
         var frameSource: MPVPlayer?
         var sourceEpoch: UInt64 = 0
         var mediaID: UUID?
@@ -76,7 +78,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         var snapshot = RenderSettings(
             picture: viewModel.pictureRequest,
             comparison: viewModel.comparison,
-            frameInterpolationMultiplier: viewModel.frameInterpolationMultiplier,
+            motionMode: viewModel.motionMode,
             isPlaying: viewModel.isPlaying,
             rate: viewModel.playbackRate,
             // Do not process an unclassified first frame as SDR while
@@ -84,17 +86,35 @@ final class Renderer: NSObject, MTKViewDelegate {
             hdrSource: viewModel.colorInfo?.isHDR ?? true,
             decoderDrops: viewModel.metrics.decoderDrops,
             outputDrops: viewModel.metrics.outputDrops,
+            avSync: viewModel.metrics.avSync,
             frameSource: viewModel.mpv,
             sourceEpoch: source.epoch,
             mediaID: viewModel.playbackState == .failed ? nil : viewModel.mediaSource?.id,
             hdrOutputActive: viewModel.hdrOutputActive,
             sourcePixelFormat: source.format
         )
-        viewModel.mpv.setInterpolationEnabled(viewModel.frameInterpolationMultiplier > 1)
         settingsLock.lock()
+        if snapshot.motionMode == .off || !snapshot.isPlaying || snapshot.hdrSource || snapshot.mediaID == nil {
+            viewModel.mpv.setInterpolationEnabled(false, forLoad: source.epoch)
+        }
         snapshot.display = _settings.display
         _settings = snapshot
         settingsLock.unlock()
+    }
+
+    // An old draw may finish configuring Vision after pause, disable or a
+    // display change. Serialize registration against the latest snapshot.
+    // The player takes only its state lock and calls no clients from here.
+    private func publishFeed(for snapshot: RenderSettings, generation: UInt64) {
+        settingsLock.lock()
+        defer { settingsLock.unlock() }
+        guard _settings.frameSource === snapshot.frameSource,
+              _settings.sourceEpoch == snapshot.sourceEpoch, _settings.mediaID == snapshot.mediaID,
+              _settings.isPlaying == snapshot.isPlaying, _settings.motionMode == snapshot.motionMode,
+              _settings.hdrSource == snapshot.hdrSource, _settings.rate == snapshot.rate,
+              _settings.display.maximumFPS == snapshot.display.maximumFPS else { return }
+        snapshot.frameSource?.setInterpolationEnabled(motion.feed != nil, receiver: motion.feed,
+                                                      forLoad: snapshot.sourceEpoch, generation: generation)
     }
 
     func setDisplay(_ display: DisplayGeometry) {
@@ -132,7 +152,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var pipelinePixelFormat: MTLPixelFormat = PipelineFormat.metal
 
     // MARK: Frame Interpolation state
-    private lazy var opticalFlow = OpticalFlowEstimator(device: device)
+    private var motion: MotionScheduler!
+    private var cursor = MotionCursor()
+    private let submissions = FrameSubmissions()
+    private let interpolationTimer: GPUStageTimer?
+    private let scaleTimer: GPUStageTimer?
     private var frameInterpolator: FrameInterpolator
     private var warpOutputTexture: MTLTexture?
     private var lastWarpSize: (width: Int, height: Int) = (0, 0)
@@ -143,12 +167,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// CVPixelBuffers (needed by Vision), scheduled host times and arrival
     /// times (needed to interpolate one frame behind the decoder).
     private struct FrameSample {
-        let pixelBuffer: CVPixelBuffer
+        let frame: MPVPlayer.Frame
         let texture: MTLTexture
-        let serial: UInt64
-        let nominalInterval: Double?
-        let itemTimeSeconds: Double
-        let arrivalHostTime: Double
+        var serial: UInt64 { frame.serial }
+        var itemTimeSeconds: Double { frame.timeSeconds }
     }
     private var previousSample: FrameSample?
     private var currentSample: FrameSample?
@@ -187,6 +209,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let succeeded: Bool
     }
     private let observeFrame: (@Sendable (CompletedFrame) -> Void)?
+    private let observePresentation: (@Sendable (MotionFeedback.Presentation) -> Void)?
 
     enum FrameKind: Sendable {
         case real        // decoded frame shown as-is
@@ -194,10 +217,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         case warp        // synthesized by the custom warp kernel
     }
     private var lastResolvedKind: FrameKind = .real
-    private var statReal = 0
-    private var statMetalFX = 0
-    private var statWarp = 0
-    private var lastStatsPushTime = CACurrentMediaTime()
+    private var generatedKind: FrameKind?
+    private var skippedPhase: Double?
+    private var lastStatsPushTime = -Double.infinity
 
     /// Tracks live renderer instances. Each owns Metal resources, a texture
     /// cache and an optical-flow estimator, so more than one alive at a time
@@ -225,14 +247,18 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// the video view and multiplying Metal resources (see MetalVideoView's
     /// RendererStore, which exists to prevent exactly that).
     init(device: MTLDevice, playerViewModel: PlayerViewModel,
+         observePresentation: (@Sendable (MotionFeedback.Presentation) -> Void)? = nil,
          observeFrame: (@Sendable (CompletedFrame) -> Void)? = nil) {
         self.observeFrame = observeFrame
+        self.observePresentation = observePresentation
         let registration = Self.registerInstance()
         self.instanceID = registration.id
         if registration.active > 1 {
             print("SuperResVideoPlayer: WARNING — renderer #\(registration.id) created while \(registration.active - 1) other renderer(s) remain alive.")
         }
         self.device = device
+        interpolationTimer = GPUStageTimer(device: device)
+        scaleTimer = GPUStageTimer(device: device)
         self.colorTextures = PlaybackTextures(device: device)
         self.playerViewModel = playerViewModel
         guard let queue = device.makeCommandQueue() else {
@@ -249,6 +275,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     deinit {
+        if let feed = motion?.feed { _settings.frameSource?.detach(feed) }
         Self.unregisterInstance()
     }
 
@@ -284,9 +311,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         let library = Self.loadShaderLibrary(device: device)
         self.shaderLibrary = library
         adaptive = AdaptivePicture(device: device, library: library)
+        motion = MotionScheduler(device: device, pressure: adaptive.pressure)
         metalFXUpscaleSupported = MTLFXSpatialScalerDescriptor.supportsDevice(device)
 
         buildRenderPipeline()
+        if let fn = library.makeFunction(name: "protectCaptionKernel") {
+            captionPipelineState = try? device.makeComputePipelineState(function: fn)
+        }
 
         guard let clearDepthFn = library.makeFunction(name: "clearDepthKernel"),
               let warpBlendFn = library.makeFunction(name: "warpBlendKernel") else {
@@ -325,6 +356,23 @@ final class Renderer: NSObject, MTKViewDelegate {
     func draw(in view: MTKView) {
         guard drawGate.try() else { return }
         defer { drawGate.unlock() }
+        // Release on close even when a hidden layer stops supplying
+        // drawables. Never renew a motion feed for an unavailable surface.
+        let initial = self.settings
+        if initial.mediaID == nil, residentMediaID != nil {
+            releaseMediaResources()
+            residentMediaID = nil
+        }
+        if view.colorPixelFormat != drawablePixelFormat {
+            drawablePixelFormat = view.colorPixelFormat
+            buildRenderPipeline()
+        }
+        guard let drawable = view.currentDrawable,
+              let passDescriptor = view.currentRenderPassDescriptor,
+              let commandBuffer = commandQueue.makeCommandBuffer() else { return }
+
+        // The layer can block during acquisition. Only now sample player
+        // state and source clocks, which may have changed under us.
         let settings = self.settings
         guard let source = settings.frameSource else { return }
         if settings.mediaID != residentMediaID {
@@ -365,7 +413,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             previousSample = nil
             currentSample = nil
             lastFrameSerial = 0
-            opticalFlow.reset()
+            motion.reset()
             frameInterpolator.resetHistory()
             pipelinePixelFormat = sourceFormat
             spatialScaler = nil
@@ -382,24 +430,45 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
         }
 
-        let wantsMotion = settings.frameInterpolationMultiplier > 1
-        if motionEnabled && !wantsMotion { releaseMotionResources() }
-        motionEnabled = wantsMotion
-        // A new movie may have produced its first frame before SwiftUI
-        // updates the settings. Never pair it with the old SDR/HDR policy.
-        let frame = settings.mediaID == nil ? nil : source.latestFrame(forLoad: settings.sourceEpoch)
-        updateFrameHistory(frame: frame, interpolationEnabled: wantsMotion)
-
-        if view.colorPixelFormat != drawablePixelFormat {
-            drawablePixelFormat = view.colorPixelFormat
-            buildRenderPipeline()
+        // Use one post-acquisition clock for input and phase selection.
+        let tick = CACurrentMediaTime()
+        let capacity = submissions.decision(at: tick, period: 1 / Double(max(1, motion.plan.displayHz)))
+        if !capacity.draw, settings.mediaID != nil {
+            motion.timing.deferredDraws += 1
+            return
         }
+        let limit = settings.display.maximumFPS > 0 ? min(settings.display.maximumFPS, MotionPlan.renderLimit)
+            : MotionPlan.renderLimit
+        let hz = settings.motionMode == .off && motion.plan.sourceFPS <= 60 ? min(60, limit) : limit
+        let frame = settings.mediaID == nil ? nil : source.frameForDisplay(
+            forLoad: settings.sourceEpoch, at: tick, after: lastInputSerial,
+            rate: settings.rate, playing: settings.isPlaying,
+            acceptEarlyPair: cursor.canAdvanceEarly, displayHz: hz)
+        if let frame {
+            if motion.configure(frame, settings: settings, now: tick) {
+                previousSample = nil
+                cursor = MotionCursor()
+                cachedInterpolation = nil
+                frameInterpolator.resetHistory()
+            }
+            publishFeed(for: settings, generation: frame.generation)
+            if motionEnabled && !motion.plan.enabled { releaseMotionResources() }
+            motionEnabled = motion.plan.enabled
+        }
+        updateFrameHistory(frame: frame, interpolationEnabled: motionEnabled && settings.isPlaying, rate: settings.rate)
 
-        // Acquire presentation resources before encoding or caching GPU work.
-        // Otherwise a missing drawable leaves cached textures uninitialized.
-        guard let drawable = view.currentDrawable,
-              let passDescriptor = view.currentRenderPassDescriptor,
-              let commandBuffer = commandQueue.makeCommandBuffer() else { return }
+        // An early pair may display only its already due predecessor.
+        // Source-only playback may schedule a timed frame but must never
+        // present it immediately. Discard invalid or unclocked lookahead.
+        var futureTarget: Double?
+        if settings.isPlaying, let current = currentSample, current.itemTimeSeconds > tick {
+            if motionEnabled {
+                guard previousSample != nil else { return }
+            } else {
+                guard current.frame.hasTarget, current.itemTimeSeconds - tick <= MotionClock.scheduledLead else { return }
+                futureTarget = current.itemTimeSeconds
+            }
+        }
         PlaybackTextures.retainUntilCompleted((previousSample, currentSample), by: commandBuffer)
         commandBuffer.label = "SuperResVideoPlayer.frame"
 
@@ -413,11 +482,11 @@ final class Renderer: NSObject, MTKViewDelegate {
             enhancementProcessor?.releaseTextures()
             spatialScaler = nil
         }
-        let generatedBefore = statMetalFX + statWarp
-        guard let frameTexture = resolveDisplayTexture(
-            multiplier: settings.isPlaying ? max(1, settings.frameInterpolationMultiplier) : 1,
-            commandBuffer: commandBuffer
-        ) else {
+        generatedKind = nil
+        let nativePasses = frameInterpolator.encodedPasses
+        let inSync = abs(settings.avSync ?? 0) < 0.075
+        guard let frameTexture = resolveDisplayTexture(at: tick, canGenerate: capacity.synthesize && inSync,
+                                                       commandBuffer: commandBuffer) else {
             // No frame to show (startup, or a new file just loaded):
             // present a clear (black) frame so stale content doesn't linger.
             guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) else {
@@ -432,14 +501,19 @@ final class Renderer: NSObject, MTKViewDelegate {
         // One source pair spans several display ticks. Cache only the
         // exact image we processed. In 3x mode the two generated phases
         // share the same warp texture, so object identity is insufficient.
-        let generated = statMetalFX + statWarp > generatedBefore ? lastResolvedKind : nil
+        let generated = generatedKind
+        // Include history preheating even when Warp provided the output.
+        let nativeBudget = frameInterpolator.encodedPasses != nativePasses && motion.plan.sourceFPS > 0
+            ? 1 / motion.plan.sourceFPS : nil
+        if generated != nil { motion.timing.interpolationEncode.add(CACurrentMediaTime() - now) }
         let serial = frameTexture === previousSample?.texture ? previousSample?.serial : nil
         let input = PixelSize(frameTexture.width, frameTexture.height)
         let canvas = PixelSize(drawable.texture.width, drawable.texture.height)
         var plan = adaptive.resolve(settings: settings, source: input, drawable: canvas,
                                     generation: lastMediaGeneration ?? 0, inputSerial: lastInputSerial,
-                                    nominalInterval: currentSample?.nominalInterval,
-                                    metalFX: metalFXUpscaleSupported, now: now)
+                                    nominalInterval: currentSample?.frame.nominalInterval,
+                                    metalFX: metalFXUpscaleSupported, motion: motion.plan,
+                                    motionLevel: motion.level, now: now)
         if now < bypassUntil { plan = .original }
         if !prepareScaler(input: input, factor: plan.scale, now: now) { plan.scale = 1 }
         let processingKey = ProcessingKey(serial: serial ?? lastFrameSerial,
@@ -463,7 +537,16 @@ final class Renderer: NSObject, MTKViewDelegate {
                 plan.lineArt = false
             }
             if let scaler = spatialScaler {
+                let ticket = scaleTimer?.begin(on: commandBuffer, now: now, input: textureToDisplay)
+                defer {
+                    if let ticket {
+                        scaleTimer?.finish(ticket, on: commandBuffer, feedback: motion.feedback, stage: .scaling,
+                                           output: textureToDisplay)
+                    }
+                }
+                let encodeStart = CACurrentMediaTime()
                 if let scaled = scaler.encode(textureToDisplay, on: commandBuffer) {
+                    motion.timing.scaleEncode.add(CACurrentMediaTime() - encodeStart)
                     textureToDisplay = scaled
                 } else {
                     failedScale = (input, plan.scale, now + 5)
@@ -488,24 +571,60 @@ final class Renderer: NSObject, MTKViewDelegate {
                           comparison: settings.comparison)
         encoder.endEncoding()
 
+        // A seek can also arrive during encoding. Submit already encoded
+        // work so retained buffers and GPU counters retire, but never
+        // present the old generation or include it in visible statistics.
+        guard let frame, source.isCurrent(frame, forLoad: settings.sourceEpoch, playing: settings.isPlaying) else {
+            commandBuffer.commit()
+            return
+        }
         processedFrame = (processingKey, textureToDisplay, plan)
         let readout = PictureReadout(input: input, output: PixelSize(textureToDisplay.width, textureToDisplay.height),
                                      plan: plan, load: adaptive.level, scalerCreations: scalerCreations)
         updateStats(readout, settings: settings)
-        if let observeFrame {
-            let reused = cached != nil
-            let serial = lastInputSerial
-            let width = textureToDisplay.width, height = textureToDisplay.height
-            commandBuffer.addCompletedHandler { buffer in
-                let elapsed = buffer.gpuEndTime - buffer.gpuStartTime
-                observeFrame(CompletedFrame(inputSerial: serial, generated: generated,
-                                            reusedProcessing: reused, width: width,
-                                            height: height, gpuSeconds: elapsed > 0 ? elapsed : nil,
-                                            succeeded: buffer.status == .completed))
-            }
+        let reused = cached != nil
+        let inputSerial = lastInputSerial
+        let width = textureToDisplay.width, height = textureToDisplay.height
+        let phase = processingKey.phase ?? 0
+        let real = previousSample?.frame.inputSerial
+        let base = serial != nil || phase != 0 ? real ?? inputSerial : inputSerial
+        let id = MotionFeedback.Identity(input: base, phase: phase)
+        let feedback = motion.feedback
+        let submitted = CACurrentMediaTime()
+        submissions.submitted(at: submitted)
+        commandBuffer.addCompletedHandler { [observeFrame, submissions] buffer in
+            submissions.finished(submittedAt: submitted)
+            let elapsed = buffer.gpuEndTime - buffer.gpuStartTime
+            let success = buffer.status == .completed
+            feedback.complete(id, generated: generated, gpu: elapsed, success: success, nativeBudget: nativeBudget)
+            observeFrame?(CompletedFrame(inputSerial: inputSerial, generated: generated,
+                                         reusedProcessing: reused, width: width, height: height,
+                                         gpuSeconds: elapsed > 0 ? elapsed : nil, succeeded: success))
         }
-        commandBuffer.present(drawable)
+        if !reused { motion.timing.submissionAge.add(submitted - frame.arrivalHostTime) }
+        // Compare the actual presentation to mpv's scheduled picture
+        // time plus our one-interval compensation. This is independent
+        // of mpv's audio clock. Never substitute an arrival timestamp.
+        let target = scheduledTime(for: id, settings: settings)
+        drawable.addPresentedHandler { [observePresentation] item in
+            let kind = feedback.present(id, submitted: submitted, presented: item.presentedTime, target: target)
+            observePresentation?(kind)
+        }
+        if let futureTarget, futureTarget > submitted {
+            commandBuffer.present(drawable, atTime: futureTarget)
+        } else {
+            commandBuffer.present(drawable)
+        }
         commandBuffer.commit()
+    }
+
+    private func scheduledTime(for id: MotionFeedback.Identity, settings: RenderSettings) -> Double? {
+        guard settings.isPlaying, let current = currentSample?.frame, current.hasTarget else { return nil }
+        guard motionEnabled else { return current.timeSeconds }
+        guard let previous = previousSample?.frame, previous.hasTarget,
+              let interval = current.nominalInterval, settings.rate > 0 else { return nil }
+        let t = id.input == current.inputSerial ? 1 : id.phase
+        return previous.timeSeconds + (current.timeSeconds - previous.timeSeconds) * t + interval / settings.rate
     }
 
     // MARK: Frame history / pull from mpv
@@ -521,7 +640,6 @@ final class Renderer: NSObject, MTKViewDelegate {
     private func releaseMotionResources() {
         previousSample = nil
         discardMotionTargets()
-        opticalFlow.reset(releaseBuffers: true)
         motionEnabled = false
     }
 
@@ -530,6 +648,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     // and the pixel buffers captured above. A seek keeps allocated targets.
     private func releaseMediaResources() {
         releaseMotionResources()
+        motion.reset()
         currentSample = nil
         lastFrameSerial = 0
         lastMediaGeneration = nil
@@ -542,7 +661,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         colorTextures.removeAll()
     }
 
-    private func updateFrameHistory(frame: MPVPlayer.Frame?, interpolationEnabled: Bool) {
+    private func updateFrameHistory(frame: MPVPlayer.Frame?, interpolationEnabled: Bool, rate: Double) {
         // mpv renders frames on its own dedicated queue; here we only pick
         // up the latest finished frame (never triggering mpv work from the
         // draw path — that caused menu-tracking deadlocks).
@@ -554,7 +673,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             currentSample = nil
             cachedInterpolation = nil
             processedFrame = nil
-            opticalFlow.reset()
+            motion.reset()
             frameInterpolator.resetHistory()
             return
         }
@@ -567,11 +686,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             bypassUntil = -Double.infinity
             previousSample = nil
             currentSample = nil
-            opticalFlow.reset()
-            statReal = 0
-            statMetalFX = 0
-            statWarp = 0
-            lastStatsPushTime = CACurrentMediaTime()
+            lastStatsPushTime = -Double.infinity
             lastInputSerial = 0
             lastMediaGeneration = frame.generation
             lastReadout = nil
@@ -585,79 +700,41 @@ final class Renderer: NSObject, MTKViewDelegate {
         // A redraw may have replaced a video frame before this draw.
         // Count its underlying input exactly once and never treat multiple
         // publications of the same input as missed frames.
-        if lastInputSerial != frame.inputSerial {
-            lastInputSerial = frame.inputSerial
-            statReal += 1
-        }
+        lastInputSerial = frame.inputSerial
+        cursor = MotionCursor()
+        skippedPhase = nil
 
         if !loggedFirstFrame {
             loggedFirstFrame = true
             print("SuperResVideoPlayer: first video frame received (\(texture.width)x\(texture.height)) [renderer #\(instanceID)]")
         }
 
-        let newSample = FrameSample(pixelBuffer: frame.pixelBuffer, texture: texture, serial: frame.serial, nominalInterval: frame.nominalInterval, itemTimeSeconds: frame.timeSeconds, arrivalHostTime: frame.arrivalHostTime)
-
-        // Ignore duplicate/backwards timestamps (can happen right after a seek).
-        if let current = currentSample,
-           newSample.itemTimeSeconds <= current.itemTimeSeconds ||
-           newSample.itemTimeSeconds - current.itemTimeSeconds > 0.5 ||
-           texture.width != current.texture.width || texture.height != current.texture.height {
-            opticalFlow.reset()
-            frameInterpolator.resetHistory()
+        if interpolationEnabled, let current = currentSample, frame.follows(current.frame, rate: rate) {
+            previousSample = current
+        } else {
             previousSample = nil
-            currentSample = newSample
-            return
+            frameInterpolator.resetHistory()
         }
-
-        previousSample = interpolationEnabled ? currentSample : nil
-        currentSample = newSample
-
-        // Vision's optical flow is expensive (CPU/ANE); only run it when
-        // Frame Interpolation is actually switched on, so leaving it "Off"
-        // doesn't burn cycles for no visible benefit.
-        if interpolationEnabled, let previous = previousSample, let current = currentSample {
-            opticalFlow.requestFlow(
-                previous: previous.pixelBuffer,
-                current: current.pixelBuffer,
-                previousTime: previous.itemTimeSeconds,
-                currentTime: current.itemTimeSeconds,
-                highRate: frame.nominalInterval.map { $0 <= 1.0 / 48 } ?? false
-            )
-        }
+        currentSample = FrameSample(frame: frame, texture: texture)
     }
 
-    /// Decides which texture to actually display this frame: a real decoded
-    /// frame, or a synthesized in-between frame, based on host time elapsed
-    /// since the current sample arrived and the
-    /// user's chosen interpolation multiplier.
-    private func resolveDisplayTexture(multiplier: Int, commandBuffer: MTLCommandBuffer) -> MTLTexture? {
+    /// Display one real interval behind mpv. The same delay applies when
+    /// there is no synthetic slot, a cut was found, or Vision ran late.
+    private func resolveDisplayTexture(at tick: Double, canGenerate: Bool,
+                                       commandBuffer: MTLCommandBuffer) -> MTLTexture? {
         lastResolvedKind = .real
         guard let current = currentSample else { return nil }
-        guard multiplier > 1, let previous = previousSample, current.itemTimeSeconds > previous.itemTimeSeconds else {
-            return current.texture
-        }
-
+        guard motionEnabled, let previous = previousSample else { return current.texture }
         let span = current.itemTimeSeconds - previous.itemTimeSeconds
-        let phase = VideoMath.interpolationPhase(now: CACurrentMediaTime(),
-            arrival: current.arrivalHostTime, interval: span, multiplier: multiplier)
-        let stepIndex = Int((phase * Double(multiplier)).rounded())
-
-        if stepIndex <= 0 { return previous.texture }
-        if stepIndex >= multiplier { return current.texture }
-        if CACurrentMediaTime() < bypassUntil { return previous.texture }
-
-        let t = Double(stepIndex) / Double(multiplier)
-
-        guard let flow = opticalFlow.latestResult,
-              approximatelyEqual(flow.previousTime, previous.itemTimeSeconds),
-              approximatelyEqual(flow.currentTime, current.itemTimeSeconds) else {
-            // No motion field for this exact pair yet (Vision is still
-            // catching up asynchronously) — hold the previous frame to
-            // preserve the same one-frame delay as the audio compensation.
+        let outcome = motion.opticalFlow.outcome(serial: current.serial)
+        if outcome?.status == .cut { frameInterpolator.resetHistory() }
+        let t = cursor.phase(elapsed: tick - current.itemTimeSeconds, span: span, plan: motion.plan,
+                             ordinal: previous.frame.inputSerial, ready: outcome?.flow != nil && tick >= bypassUntil)
+        guard t < 1 else { return current.texture }
+        guard t > 0, tick >= bypassUntil, let flow = outcome?.flow,
+              flow.previousTime == previous.itemTimeSeconds, flow.currentTime == current.itemTimeSeconds else {
             return previous.texture
         }
-
-        PlaybackTextures.retainUntilCompleted(flow, by: commandBuffer)
 
         // Already synthesized this exact (pair, t) on an earlier display
         // refresh? Reuse it instead of re-encoding identical GPU work.
@@ -669,10 +746,32 @@ final class Renderer: NSObject, MTKViewDelegate {
             return cached.texture
         }
 
+        guard canGenerate else {
+            if skippedPhase != t { motion.timing.skippedPhases += 1 }
+            skippedPhase = t
+            // A second 3× slot can miss its budget after a successful first
+            // warp. Hold it, never rewind to the beginning of the interval.
+            if let cached = cachedInterpolation {
+                lastResolvedKind = cached.kind
+                return cached.texture
+            }
+            return previous.texture
+        }
+        PlaybackTextures.retainUntilCompleted(flow, by: commandBuffer)
+
+        let ticket = interpolationTimer?.begin(on: commandBuffer, now: tick, input: current.texture)
+        defer {
+            if let ticket {
+                interpolationTimer?.finish(ticket, on: commandBuffer, feedback: motion.feedback, stage: .interpolation,
+                                           output: cachedInterpolation?.texture)
+            }
+        }
         // Native MetalFX interpolator only produces a fixed midpoint frame,
         // so it's only usable for the 2x case (the sole intermediate step,
         // t == 0.5). Everything else uses the custom warp/blend kernel.
-        if multiplier == 2, metalFXInterpolationUsable, abs(t - 0.5) < 0.001 {
+        let size = PixelSize(current.texture.width, current.texture.height)
+        if motion.preferNative(source: size),
+           metalFXInterpolationUsable, abs(t - 0.5) < 0.001 {
             if let interpolated = frameInterpolator.interpolate(
                 previous: previous.texture,
                 current: current.texture,
@@ -680,11 +779,13 @@ final class Renderer: NSObject, MTKViewDelegate {
                 serials: (previous.serial, current.serial),
                 deltaTime: current.itemTimeSeconds - previous.itemTimeSeconds,
                 clearDepthPipeline: clearDepthPipelineState,
+                captionPipeline: captionPipelineState,
+                compactMotion: motion.plan.sourceFPS >= 47 && size.width * size.height >= 5_500_000,
                 commandBuffer: commandBuffer
             ) {
                 cachedInterpolation = (previous.itemTimeSeconds, current.itemTimeSeconds, t, interpolated, .metalFX)
                 lastResolvedKind = .metalFX
-                statMetalFX += 1 // counted at synthesis, not per display refresh
+                generatedKind = .metalFX
                 return interpolated
             }
             if !frameInterpolator.isSupported {
@@ -702,7 +803,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         ) {
             cachedInterpolation = (previous.itemTimeSeconds, current.itemTimeSeconds, t, warped, .warp)
             lastResolvedKind = .warp
-            statWarp += 1 // counted at synthesis, not per display refresh
+            generatedKind = .warp
             return warped
         }
 
@@ -788,10 +889,9 @@ final class Renderer: NSObject, MTKViewDelegate {
                 model.currentPicture = readout
             }
         }
-        let now = CACurrentMediaTime()
-        let interval = now - lastStatsPushTime
-        guard interval >= 1.0 || changed else { return }
-        func rate(_ frames: Int) -> Int { interval >= 1.0 ? Int((Double(frames) / interval).rounded()) : 0 }
+        guard let sample = motion.readout, changed || sample.sampledAt != lastStatsPushTime else { return }
+        lastStatsPushTime = sample.sampledAt
+        func rate(_ frames: Int) -> Int { Int((sample.perSecond(frames) ?? 0).rounded()) }
         let sr: String
         if !metalFXUpscaleSupported && settings.picture.scale != .off {
             sr = "unsupported"
@@ -804,18 +904,22 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
 
         let smoothing: String
-        if settings.frameInterpolationMultiplier > 1 && interval < 1 {
-            smoothing = "\(settings.frameInterpolationMultiplier)x target"
-        } else if settings.frameInterpolationMultiplier > 1 {
-            let synth = statMetalFX + statWarp
-            let engine: String
-            if statMetalFX > 0 && statWarp > 0 { engine = "MetalFX + warp" }
-            else if statMetalFX > 0 { engine = "MetalFX" }
-            else if statWarp > 0 { engine = "warp" }
-            else { engine = settings.isPlaying ? "waiting for motion data" : "inactive" }
-            smoothing = "\(settings.frameInterpolationMultiplier)x target — \(rate(statReal)) real + \(rate(synth)) synth/s (\(engine))"
-        } else {
+        let target = String(format: "%.1f fps", sample.plan.targetFPS)
+        if settings.motionMode == .off {
             smoothing = "off"
+        } else if settings.hdrSource {
+            smoothing = "unavailable for HDR"
+        } else if sample.nominalFPS == 0 {
+            smoothing = "waiting for frame rate"
+        } else if !sample.plan.enabled {
+            smoothing = "source only (\(sample.level >= 3 ? "budget" : "rate limit"))"
+        } else if !settings.isPlaying || sample.interval == 0 {
+            smoothing = "\(target) target · \(settings.isPlaying ? "starting" : "paused")"
+        } else if sample.transitioning {
+            smoothing = "\(target) target · adjusting"
+        } else {
+            let count = sample.frames.generated
+            smoothing = "\(target) target · \(rate(sample.inputs)) real + \(rate(count)) synth/s (\(sample.engine))"
         }
 
         let plan = readout.plan
@@ -824,16 +928,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         let limit = readout.load > 0 ? " · reduced" : ""
         let gpu = adaptive.gpuMilliseconds.map { String(format: " · GPU %.1f ms", $0) } ?? ""
         let text = "\(input.width)×\(input.height) → \(output.width)×\(output.height) · Enhance: \(enhance)\(detail) · Super Res: \(sr)\(limit) · Smoothing: \(smoothing)\(gpu)"
-        if interval >= 1 {
-            lastStatsPushTime = now
-            statReal = 0
-            statMetalFX = 0
-            statWarp = 0
-        }
-
         DispatchQueue.main.async { [weak playerViewModel] in
             guard let model = playerViewModel, model.mediaSource?.id == mediaID,
                   model.mpv.latestFrame?.generation == generation else { return }
+            model.currentMotion = sample
             if model.pipelineStatus != text { model.pipelineStatus = text }
         }
     }

@@ -142,12 +142,10 @@ struct PictureControls: View {
                 .help("Auto uses the visible video size, frame rate, GPU time and system pressure.")
             Spacer(minLength: 0)
             Text("Motion").foregroundStyle(.secondary)
-            Picker("AI Frame Interpolation", selection: $model.frameInterpolationMultiplier) {
-                Text("Off").tag(1)
-                Text("2×").tag(2)
-                Text("3×").tag(3)
-            }
-            .pickerStyle(.segmented).labelsHidden().frame(width: 149)
+            Menu(model.motionMode.title) { PictureOptions.motion(model).actions }
+                .frame(width: 149)
+                .accessibilityLabel("AI Frame Interpolation")
+                .help("Choose a multiplier or a target. The actual engine and rate appear below.")
         }
 
         HStack(spacing: 12) {

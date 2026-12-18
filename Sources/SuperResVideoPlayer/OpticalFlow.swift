@@ -3,68 +3,124 @@ import VideoToolbox
 import CoreVideo
 import Metal
 import Foundation
+import QuartzCore
+import SuperResCore
 
-/// Estimates dense optical flow between two consecutive decoded video frames
-/// using Vision's built-in optical flow request, and hands back a Metal
-/// texture suitable for use as a MetalFX `motionTexture` (or for the custom
-/// warp/blend fallback in `Shaders.metal`).
-///
-/// NOTE ON MOTION VECTOR CONVENTION: per Apple's documentation,
-/// `VNGenerateOpticalFlowRequest` produces *forward* flow — the observation
-/// describes, for each pixel `p` of the request handler's image (our
-/// *previous* frame), the displacement to that content's location in the
-/// targeted image (our *current* frame), i.e. `currentPosition ≈ p + flow(p)`.
-/// MetalFX's temporal effects and the custom warp kernel both want the
-/// *backward* convention (`previousPosition = p + flow(p)`), so consumers
-/// negate and rescale to the color texture's pixel dimensions. The texture
-/// stored here is the raw (forward) Vision output — negation happens at the
-/// point of use, since this is a zero-copy wrap of Vision's own buffer.
+/// Per-worker running cost, in host seconds. Discard queued requests
+/// unlikely to finish, but let a fresh pair probe for recovery. A single
+/// slow request cannot push the estimate beyond a source interval.
+struct FlowCost {
+    private var seconds: Double?
+    mutating func record(_ duration: Double) {
+        guard duration.isFinite, duration > 0 else { return }
+        let bounded = min(0.05, duration)
+        seconds = seconds.map { $0 * 0.75 + bounded * 0.25 } ?? bounded
+    }
+
+    func canStart(wait: Double, remaining: Double, span: Double) -> Bool {
+        guard remaining > 0 else { return false }
+        guard let seconds, wait >= 0.001, span.isFinite, span > 0 else { return true }
+        return remaining >= min(span * 0.85, seconds * 0.90)
+    }
+}
+
+/// Vision produces forward displacement in motion-field pixels. Consumers
+/// rescale to source pixels and convert direction at the point of use.
+/// Only the serial worker touches the downsampled images and Metal bindings.
 final class OpticalFlowEstimator {
+    typealias Flow = (motionTexture: MTLTexture, flowBuffer: CVPixelBuffer, previousTime: Double, currentTime: Double)
+
+    enum Status { case ready, cut, expired, failed }
+
+    struct Outcome {
+        let serial: UInt64
+        let status: Status
+        let flow: Flow?
+    }
+
+    struct Measurements {
+        var attempts = 0, replaced = 0, expired = 0, failed = 0, cuts = 0, late = 0
+        var computed = 0, waitSeconds = 0.0, computeSeconds = 0.0
+        var requests: Int { attempts + replaced }
+        var missed: Int { replaced + expired + failed }
+    }
+
+    /// Immutable configuration for the producer. Retired feeds cannot submit
+    /// to a new epoch even if mpv already acquired the weak receiver.
+    final class Feed: FramePairReceiver {
+        weak var estimator: OpticalFlowEstimator?
+        let epoch: UInt64
+        let generation: UInt64
+        let plan: MotionPlan
+        let rate: Double
+        let edge: Int
+        let light: Bool
+        private let tickLock = NSLock()
+        private var tick: Double?
+
+        func observeTick(_ now: Double) {
+            tickLock.lock()
+            tick = now
+            tickLock.unlock()
+        }
+
+        fileprivate init(_ estimator: OpticalFlowEstimator, epoch: UInt64, generation: UInt64,
+                         plan: MotionPlan, rate: Double, load: Int) {
+            self.estimator = estimator
+            self.epoch = epoch
+            self.generation = generation
+            self.plan = plan
+            self.rate = rate
+            self.edge = plan.flowEdge(load: load)
+            self.light = load >= 2 || (load > 0 && plan.sourceFPS >= 47)
+        }
+
+        func receive(previous: MPVPlayer.Frame, current: MPVPlayer.Frame) {
+            guard generation == current.generation, plan.enabled, current.follows(previous, rate: rate) else { return }
+            let span = current.timeSeconds - previous.timeSeconds
+            tickLock.lock()
+            let anchor = tick
+            tickLock.unlock()
+            let steps = plan.predictedSteps(at: previous.inputSerial, span: span, target: current.timeSeconds, tick: anchor)
+            guard steps > 1 else { return }
+            estimator?.requestFlow(previous: previous.pixelBuffer, current: current.pixelBuffer,
+                                   previousTime: previous.timeSeconds, currentTime: current.timeSeconds,
+                                   serial: current.serial, deadline: current.timeSeconds + span,
+                                   firstSlot: current.timeSeconds + span / Double(steps),
+                                   edge: edge, epoch: epoch, previousSerial: previous.serial, light: light)
+        }
+    }
+
+    private struct Job {
+        let previous: CVPixelBuffer
+        let current: CVPixelBuffer
+        let previousTime: Double
+        let currentTime: Double
+        let previousSerial: UInt64?
+        let serial: UInt64
+        let epoch: UInt64
+        let submitted: Double
+        let firstSlot: Double
+        let deadline: Double
+        let edge: Int
+        let light: Bool
+    }
 
     private let textures: PlaybackTextures
     private let queue: DispatchQueue
     private let inputs = MotionInputs()
+    private var cost = FlowCost() // worker queue only
+    private var costEpoch: UInt64?
 
-    /// `requestFlow` runs on `queue` (a background thread) but `latestResult`
-    /// is read from `Renderer.draw(in:)`, which MTKView calls on its own
-    /// render thread — not necessarily main. `latestResult` holds an
-    /// `MTLTexture` reference, so an unsynchronized concurrent read/write
-    /// here would be a real (if intermittent) ARC-related race, not just a
-    /// style nit. `stateLock` guards both `_latestResult` and `_isComputing`.
+    // One running request, one replaceable pending request. Up to three
+    // outcomes cover the display window including one prefetched frame.
     private let stateLock = NSLock()
-    typealias Flow = (motionTexture: MTLTexture, flowBuffer: CVPixelBuffer, previousTime: Double, currentTime: Double)
-    private var _latestResult: Flow?
-    private var _isComputing = false
     private var generation: UInt64 = 0
-
-    func reset(releaseBuffers: Bool = false) {
-        stateLock.lock()
-        generation &+= 1
-        _latestResult = nil
-        if releaseBuffers {
-            // Drain on disable, close or replacement. A seek keeps the small images.
-            queue.async { [weak self] in
-                guard let self else { return }
-                self.inputs.clear()
-                self.textures.removeAll()
-            }
-        }
-        stateLock.unlock()
-    }
-
-    /// Latest computed motion texture (rg32Float, one (dx, dy) pixel-space
-    /// vector per motion-field pixel) plus the pair of source-frame timestamps it
-    /// was computed from, so the renderer can tell whether it's still valid
-    /// for the current previous/current pair. The backing `flowBuffer` is
-    /// kept alongside the texture because `motionTexture` is a zero-copy
-    /// wrap of Vision's own CVPixelBuffer — retaining the buffer for as long
-    /// as the texture is in use keeps the underlying memory alive while the
-    /// GPU samples it. Safe to read from any thread.
-    var latestResult: Flow? {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return _latestResult
-    }
+    private var scheduled = false
+    private var releaseRequested = false
+    private var pending: Job?
+    private var results: [Outcome] = []
+    private var measurements = Measurements()
 
     init(device: MTLDevice, targetQueue: DispatchQueue? = nil) {
         textures = PlaybackTextures(device: device)
@@ -72,63 +128,143 @@ final class OpticalFlowEstimator {
                               autoreleaseFrequency: .workItem, target: targetQueue)
     }
 
-    /// Kicks off an async optical flow computation for the given pair, if
-    /// one isn't already running. Cheap to call every frame; it no-ops while
-    /// a computation is in flight so the render loop never blocks on Vision.
-    /// Callers should only invoke this when frame interpolation is actually
-    /// enabled — Vision's optical flow is genuinely expensive (CPU/ANE), so
-    /// running it unconditionally on every decoded frame would waste real
-    /// work whenever interpolation is switched off.
-    func requestFlow(previous: CVPixelBuffer, current: CVPixelBuffer, previousTime: Double, currentTime: Double,
-                     highRate: Bool = false) {
+    func makeFeed(generation media: UInt64, plan: MotionPlan, rate: Double, load: Int) -> Feed {
         stateLock.lock()
-        if _isComputing {
-            stateLock.unlock()
-            return
+        defer { stateLock.unlock() }
+        return Feed(self, epoch: generation, generation: media, plan: plan, rate: rate,
+                    load: load)
+    }
+
+    func reset(releaseBuffers: Bool = false) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        generation &+= 1
+        pending = nil
+        results.removeAll(keepingCapacity: true)
+        measurements = Measurements()
+        if releaseBuffers {
+            releaseRequested = true
+            scheduleLocked()
         }
-        _isComputing = true
-        let requestGeneration = generation
-        stateLock.unlock()
+    }
 
-        queue.async { [weak self] in
-            guard let self else { return }
-            var result: Flow?
-            defer {
-                // Observing a new result must also mean the next pair
-                // can be submitted. Never publish across a reset.
-                self.stateLock.lock()
-                if self.generation == requestGeneration { self._latestResult = result }
-                self._isComputing = false
-                self.stateLock.unlock()
-            }
+    var latestResult: Flow? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return results.last?.flow
+    }
 
-            let (from, to) = self.inputs.pair(previous: previous, current: current, previousTime: previousTime,
-                                              currentTime: currentTime, epoch: requestGeneration,
-                                              maximumEdge: highRate ? 640 : 960)
-            let request = VNGenerateOpticalFlowRequest(targetedCVPixelBuffer: to, options: [:])
-            // The newer ML revision can finish after the next source frame
-            // even at 360p. Keep offline export independent of this deadline.
-            if VNGenerateOpticalFlowRequest.supportedRevisions.contains(VNGenerateOpticalFlowRequestRevision1) {
-                request.revision = VNGenerateOpticalFlowRequestRevision1
-            }
-            request.computationAccuracy = .medium
-            request.outputPixelFormat = kCVPixelFormatType_TwoComponent32Float
+    func outcome(serial: UInt64) -> Outcome? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return results.last { $0.serial == serial }
+    }
 
-            let handler = VNImageRequestHandler(cvPixelBuffer: from, options: [:])
-            do {
-                try handler.perform([request])
-                guard let observation = request.results?.first else { return }
-                let flowBuffer = observation.pixelBuffer
-                if let texture = self.textures.texture(for: flowBuffer, format: .rg32Float) {
-                    result = (texture, flowBuffer, previousTime, currentTime)
+    func takeMeasurements() -> Measurements {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let value = measurements
+        measurements = Measurements()
+        return value
+    }
+
+    func afterPending(_ completion: @escaping @Sendable () -> Void) {
+        queue.async(execute: completion)
+    }
+
+    func requestFlow(previous: CVPixelBuffer, current: CVPixelBuffer, previousTime: Double, currentTime: Double,
+                     highRate: Bool = false, serial: UInt64 = 0, deadline: Double = .infinity,
+                     firstSlot: Double = .infinity, edge: Int? = nil, epoch: UInt64? = nil,
+                     previousSerial: UInt64? = nil, light: Bool = false) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if let epoch, generation != epoch { return }
+        if pending != nil { measurements.replaced += 1 }
+        pending = Job(previous: previous, current: current, previousTime: previousTime, currentTime: currentTime,
+                      previousSerial: previousSerial, serial: serial, epoch: generation,
+                      submitted: CACurrentMediaTime(), firstSlot: firstSlot, deadline: deadline,
+                      edge: edge ?? (highRate ? 640 : 960), light: light)
+        scheduleLocked()
+    }
+
+    private func scheduleLocked() {
+        guard !scheduled else { return }
+        scheduled = true
+        queue.async { [weak self] in self?.drain() }
+    }
+
+    private func drain() {
+        while true {
+            stateLock.lock()
+            let clear = releaseRequested
+            releaseRequested = false
+            let next = pending
+            pending = nil
+            if next == nil { scheduled = false }
+            stateLock.unlock()
+            if clear { inputs.clear(); textures.removeAll() }
+            guard let job = next else { return }
+            autoreleasepool {
+                let start = CACurrentMediaTime()
+                if costEpoch != job.epoch {
+                    cost = FlowCost()
+                    costEpoch = job.epoch
                 }
-            } catch {
-                // Optical flow failed for this pair (e.g. Vision couldn't
-                // find enough correspondence). The renderer falls back to
-                // showing the nearest real frame when no valid flow exists,
-                // so this is a soft failure — just skip this pair.
-                print("SuperResVideoPlayer: optical flow failed: \(error)")
+                let admitted = cost.canStart(wait: start - job.submitted, remaining: job.deadline - start,
+                                             span: job.currentTime - job.previousTime)
+                var result = admitted ? compute(job) : Outcome(serial: job.serial, status: .expired, flow: nil)
+                let end = CACurrentMediaTime()
+                if result.status == .ready {
+                    cost.record(end - start)
+                }
+                if end >= job.deadline && result.status == .ready {
+                    result = Outcome(serial: job.serial, status: .expired, flow: nil)
+                }
+                stateLock.lock()
+                defer { stateLock.unlock() }
+                guard job.epoch == generation else { return }
+                measurements.attempts += 1
+                measurements.waitSeconds += start - job.submitted
+                if admitted && result.status != .cut {
+                    measurements.computed += 1
+                    measurements.computeSeconds += end - start
+                }
+                switch result.status {
+                case .ready: if end > job.firstSlot { measurements.late += 1 }
+                case .cut: measurements.cuts += 1
+                case .expired: measurements.expired += 1
+                case .failed: measurements.failed += 1
+                }
+                if results.count == 3 { results.removeFirst() }
+                results.append(result)
             }
+        }
+    }
+
+    private func compute(_ job: Job) -> Outcome {
+        func skip(_ status: Status) -> Outcome { Outcome(serial: job.serial, status: status, flow: nil) }
+        guard CACurrentMediaTime() < job.deadline else { return skip(.expired) }
+        let (from, to) = inputs.pair(previous: job.previous, current: job.current, previousTime: job.previousTime,
+                                     currentTime: job.currentTime, epoch: job.epoch, maximumEdge: job.edge,
+                                     previousSerial: job.previousSerial, serial: job.serial)
+        guard !SceneChange.isCut(from, to) else { return skip(.cut) }
+        guard CACurrentMediaTime() < job.deadline else { return skip(.expired) }
+        // If pixel transfer failed, never launch a full 4K request on the
+        // realtime queue. The next pair is free to retry the conversion.
+        guard max(CVPixelBufferGetWidth(to), CVPixelBufferGetHeight(to)) <= job.edge else { return skip(.failed) }
+        let request = VNGenerateOpticalFlowRequest(targetedCVPixelBuffer: to, options: [:])
+        if VNGenerateOpticalFlowRequest.supportedRevisions.contains(VNGenerateOpticalFlowRequestRevision1) {
+            request.revision = VNGenerateOpticalFlowRequestRevision1
+        }
+        request.computationAccuracy = job.light ? .low : .medium
+        request.outputPixelFormat = kCVPixelFormatType_TwoComponent32Float
+        do {
+            try VNImageRequestHandler(cvPixelBuffer: from, options: [:]).perform([request])
+            guard let buffer = request.results?.first?.pixelBuffer,
+                  let texture = textures.texture(for: buffer, format: .rg32Float) else { return skip(.failed) }
+            return Outcome(serial: job.serial, status: .ready, flow: (texture, buffer, job.previousTime, job.currentTime))
+        } catch {
+            return skip(.failed)
         }
     }
 }
@@ -140,7 +276,7 @@ private final class MotionInputs {
     private let transfer: VTPixelTransferSession?
     private var first: CVPixelBuffer?
     private var second: CVPixelBuffer?
-    private var stamp: (epoch: UInt64, time: Double)?
+    private var stamp: (epoch: UInt64, time: Double, serial: UInt64)?
 
     init() {
         var session: VTPixelTransferSession?
@@ -155,7 +291,8 @@ private final class MotionInputs {
     }
 
     func pair(previous: CVPixelBuffer, current: CVPixelBuffer, previousTime: Double,
-              currentTime: Double, epoch: UInt64, maximumEdge: Int) -> (CVPixelBuffer, CVPixelBuffer) {
+              currentTime: Double, epoch: UInt64, maximumEdge: Int,
+              previousSerial: UInt64?, serial: UInt64) -> (CVPixelBuffer, CVPixelBuffer) {
         let width = CVPixelBufferGetWidth(current), height = CVPixelBufferGetHeight(current)
         guard let transfer, width == CVPixelBufferGetWidth(previous), height == CVPixelBufferGetHeight(previous),
               width > 0, height > 0 else { stamp = nil; return (previous, current) }
@@ -179,6 +316,7 @@ private final class MotionInputs {
             second = makeBuffer(width: w, height: h)
         }
         let reuse = stamp?.epoch == epoch && stamp?.time == previousTime
+            && (previousSerial == nil || previousSerial == stamp?.serial)
         stamp = nil
         if reuse { swap(&first, &second) }
         guard let first, let second,
@@ -187,7 +325,7 @@ private final class MotionInputs {
             // Keep the existing native-input path on unsupported conversions.
             return (previous, current)
         }
-        stamp = (epoch, currentTime)
+        stamp = (epoch, currentTime, serial)
         return (first, second)
     }
 

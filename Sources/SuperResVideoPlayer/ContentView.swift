@@ -14,6 +14,7 @@ struct ContentView: View {
     // Auto-hiding controls (full screen only).
     @State private var isFullScreen = false
     @State private var controlsVisible = true
+    @State private var showFrameTiming = false
     @State private var hideControlsTask: Task<Void, Never>?
 
     var body: some View {
@@ -249,20 +250,27 @@ struct ContentView: View {
 
             PictureControls(model: playerViewModel)
 
-            if playerViewModel.frameInterpolationMultiplier > 1 && playerViewModel.nativeFrameInterpolationUnsupported {
-                Text("Native MetalFX interpolation isn't supported here — using the custom warp fallback instead.")
+            if playerViewModel.currentMotion?.plan.enabled == true && playerViewModel.nativeFrameInterpolationUnsupported {
+                Text("MetalFX interpolation is unavailable. Warp handles supported motion phases.")
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
 
             if let stats = playerViewModel.pipelineStatus {
-                Text(stats)
-                    .lineLimit(2, reservesSpace: true)
-                    .help(stats)
-                    .font(.caption2)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack {
+                    Text(stats)
+                        .lineLimit(2, reservesSpace: true)
+                        .help(stats)
+                        .font(.caption2)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Frame timing", systemImage: "waveform.path.ecg") { showFrameTiming.toggle() }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                        .help("Frame timing, generation and presentation")
+                        .popover(isPresented: $showFrameTiming) { MotionDetails(model: playerViewModel) }
+                }
             }
 
             // Say whether HDR is reaching the display or being tone-mapped,
@@ -489,14 +497,7 @@ struct SettingsMenuContent: View {
         PictureOptions.image(viewModel).menu
         PictureOptions.scale(viewModel).menu
 
-        Picker("AI Frame Interpolation", selection: Binding(
-            get: { viewModel.frameInterpolationMultiplier },
-            set: { viewModel.frameInterpolationMultiplier = $0 }
-        )) {
-            Text("Off").tag(1)
-            Text("2x").tag(2)
-            Text("3x").tag(3)
-        }
+        Menu("AI Frame Interpolation") { PictureOptions.motion(viewModel).actions }
         PictureOptions.compare(viewModel).menu
         Button("Turn Off All AI Effects") { viewModel.disableAllEffects() }
             .disabled(!viewModel.hasEffects && viewModel.compareMode == .enhanced)

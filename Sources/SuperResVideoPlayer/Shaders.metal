@@ -173,21 +173,38 @@ kernel void clearDepthKernel(texture2d<float, access::write> depthTexture [[text
     depthTexture.write(float4(1.0, 0.0, 0.0, 0.0), gid);
 }
 
-/// Custom motion-compensated blend used for the 3x interpolation mode (and
-/// as a soft fallback if the native MetalFX interpolator is unsupported).
-/// MTLFXFrameInterpolator only produces one fixed intermediate frame per
-/// pair, so to get an arbitrary temporal phase `t` between `previousTexture`
-/// and `currentTexture` we do a simple bidirectional backward-warp + linear
-/// blend using the same optical-flow motion field, instead of Apple's ML
-/// interpolator. This is a much cruder technique than MetalFX's (no
-/// disocclusion/hole-filling), but it's straightforward, well-understood
-/// math, and doesn't depend on an undocumented API capability.
-///
-/// Motion vector convention: `motionTexture` holds Vision's raw *forward*
-/// flow — at a pixel of the previous frame, the (dx, dy) pixel-space
-/// displacement to that content's location in the current frame (see
-/// OpticalFlowEstimator's doc comment). The warp below wants the backward
-/// convention, so the sampled vector is negated here.
+// Text tracks are composited later. For bitmap or burnt-in captions
+// preserve stationary detail in the usual upper and lower caption bands.
+// Comparing both endpoints also suppresses displaced copies of a glyph.
+inline float colorError(float4 a, float4 b) {
+    float3 v = abs(a.rgb - b.rgb);
+    return max(max(v.x, v.y), v.z);
+}
+
+inline bool staticEdge(float4 center, float4 a, float4 b) {
+    return colorError(center, a) > 0.22 && colorError(a, b) < 0.035;
+}
+
+// Matching endpoints alone do not prove a stationary feature. A small
+// moving object can pass through the same background between endpoints.
+// Restrict restoration to bright caption ink and stable stroke contours.
+inline bool stableCaption(texture2d<float> previous, texture2d<float> current,
+                          uint2 p, float4 a, float4 b, float y) {
+    if ((y >= 0.12 && y <= 0.72) || colorError(a, b) >= 0.016) return false;
+    if (a.r > 0.98 && a.g > 0.98 && (a.b > 0.92 || a.b < 0.15)) return true;
+    uint2 lo = max(p, uint2(2)) - 2;
+    uint2 hi = min(p + 2, uint2(previous.get_width(), previous.get_height()) - 1);
+    uint2 left = uint2(lo.x, p.y), right = uint2(hi.x, p.y);
+    uint2 up = uint2(p.x, lo.y), down = uint2(p.x, hi.y);
+    return staticEdge(a, previous.read(left), current.read(left))
+        || staticEdge(a, previous.read(right), current.read(right))
+        || staticEdge(a, previous.read(up), current.read(up))
+        || staticEdge(a, previous.read(down), current.read(down));
+}
+
+/// Arbitrary phases and native warm-up use the same forward Vision flow.
+/// Reproject both endpoints in source pixel units and reject low-confidence
+/// correspondences instead of cross-fading unrelated colors at occlusions.
 kernel void warpBlendKernel(texture2d<float, access::sample> previousTexture [[texture(0)]],
                              texture2d<float, access::sample> currentTexture [[texture(1)]],
                              texture2d<float, access::sample> motionTexture [[texture(2)]],
@@ -205,24 +222,48 @@ kernel void warpBlendKernel(texture2d<float, access::sample> previousTexture [[t
     float2 pixel = float2(gid) + float2(0.5, 0.5);
     float2 texSize = float2(width, height);
 
-    // Negate: Vision provides forward flow (previous -> current); the warp
-    // math below is written for backward flow (current -> previous).
-    float2 motionSize = float2(motionTexture.get_width(), motionTexture.get_height());
-    float2 flow = -motionTexture.sample(s, pixel / texSize).xy * (texSize / motionSize);
+    float2 uv = pixel / texSize;
+    float4 first = previousTexture.sample(s, uv);
+    float4 second = currentTexture.sample(s, uv);
+    if (stableCaption(previousTexture, currentTexture, gid, first, second, uv.y)) {
+        outputTexture.write(first, gid);
+        return;
+    }
 
-    // Move partway toward the previous frame's sample position as t -> 0,
-    // and partway toward the un-shifted current position as t -> 1.
-    float2 currentSamplePos = pixel - flow * (1.0 - t);
-    float2 previousSamplePos = pixel + flow * t;
+    float2 field = float2(motionTexture.get_width(), motionTexture.get_height());
+    float2 motion = motionTexture.sample(s, uv).xy / field;
+    float2 from = uv - motion * t;
+    float2 to = uv + motion * (1.0 - t);
+    float4 anchor = t <= 0.5 ? first : second;
+    if (!all(abs(motion) < 0.25) || !all(min(from, to) >= 0) || !all(max(from, to) <= 1)) {
+        outputTexture.write(anchor, gid);
+        return;
+    }
 
-    float2 currentUV = currentSamplePos / texSize;
-    float2 previousUV = previousSamplePos / texSize;
+    float4 a = previousTexture.sample(s, from);
+    float4 b = currentTexture.sample(s, to);
+    float error = colorError(a, b);
+    // A vector taken from the other side of a moving silhouette can
+    // disagree with the field at the reprojected previous position.
+    float jump = length(motionTexture.sample(s, from).xy - motion * field);
+    float seam = smoothstep(1.5, 6.0, jump) * smoothstep(0.02, 0.12, error);
+    float reject = max(seam, smoothstep(0.10, 0.32, error));
+    outputTexture.write(mix(mix(a, b, t), anchor, reject), gid);
+}
 
-    float4 colorFromCurrent = currentTexture.sample(s, currentUV);
-    float4 colorFromPrevious = previousTexture.sample(s, previousUV);
-
-    float4 blended = mix(colorFromPrevious, colorFromCurrent, t);
-    outputTexture.write(blended, gid);
+// Restore only stationary pixels after native interpolation. Dispatch over
+// the two bands, without reading or copying MetalFX's full output texture.
+kernel void protectCaptionKernel(texture2d<float> previous [[texture(0)]],
+                                 texture2d<float> current [[texture(1)]],
+                                 texture2d<float, access::write> output [[texture(2)]],
+                                 uint2 p [[thread_position_in_grid]]) {
+    uint height = output.get_height();
+    if (p.y >= (height * 12 + 99) / 100) { p.y += height * 60 / 100; }
+    if (p.x >= output.get_width() || p.y >= height) { return; }
+    float4 first = previous.read(p);
+    if (stableCaption(previous, current, p, first, current.read(p), (float(p.y) + 0.5) / float(height))) {
+        output.write(first, p);
+    }
 }
 
 /// Strength control for the offline Core ML enhancer.

@@ -101,6 +101,90 @@ final class InterpolationPixelTests: XCTestCase {
         }
     }
 
+    func testUHDNativeMotionGridPreservesFineMovingTextureAndCaption() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              MTLFXFrameInterpolatorDescriptor.supportsDevice(device) else { throw XCTSkip("Requires MetalFX") }
+        let library = Renderer.loadShaderLibrary(device: device)
+        let clear = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: "clearDepthKernel")))
+        let protection = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: "protectCaptionKernel")))
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let width = 3840, height = 2160, edge = 640
+        func image(_ format: MTLPixelFormat, factor: Int = 1) throws -> MTLTexture {
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width / factor,
+                                                            height: height / factor, mipmapped: false)
+            d.storageMode = .shared
+            d.usage = .shaderRead
+            return try XCTUnwrap(device.makeTexture(descriptor: d))
+        }
+        let inputs = try [image(.rgba16Unorm), image(.rgba16Unorm)]
+        let motion = try image(.rg32Float, factor: 6)
+        fill(motion, Array(repeating: SIMD2<Float>(4, 0), count: edge * 360))
+        func value(_ x: Int) -> UInt16 {
+            if (2050..<2310).contains(x) { return (2240..<2246).contains(x) ? 62000 : 1000 }
+            var bits = UInt32((x + 1600) / 7)
+            bits ^= bits >> 16
+            bits &*= 0x7f4a7c15
+            bits ^= bits >> 15
+            return bits & 1 == 0 ? 1000 : 62000
+        }
+        func frame(_ index: Int) -> MTLTexture {
+            let texture = inputs[index % 2]
+            let row = (0..<width).map { x -> SIMD4<UInt16> in
+                let code = value(x - index * 24)
+                return SIMD4(code, code, code, 65535)
+            }
+            row.withUnsafeBytes { bytes in
+                for y in 0..<height {
+                    texture.replace(region: MTLRegionMake2D(0, y, width, 1), mipmapLevel: 0,
+                                    withBytes: bytes.baseAddress!, bytesPerRow: bytes.count)
+                }
+            }
+            let text = [SIMD4<UInt16>](repeating: .init(65535, 65535, 65535, 65535), count: 4 * 20)
+            text.withUnsafeBytes { bytes in
+                texture.replace(region: MTLRegionMake2D(1200, 1800, 4, 20), mipmapLevel: 0,
+                                withBytes: bytes.baseAddress!, bytesPerRow: 32)
+            }
+            return texture
+        }
+        let interpolator = FrameInterpolator(device: device, pixelFormat: .rgba16Unorm)
+        let buffer = try XCTUnwrap(device.makeBuffer(length: width * 16, options: .storageModeShared))
+        var previous = frame(0)
+        for index in 1...6 {
+            let current = frame(index)
+            let command = try XCTUnwrap(queue.makeCommandBuffer())
+            let mid = interpolator.interpolate(previous: previous, current: current, motionTexture: motion,
+                                               serials: (UInt64(index - 1), UInt64(index)), deltaTime: 1 / 60,
+                                               clearDepthPipeline: clear, captionPipeline: protection,
+                                               compactMotion: true, commandBuffer: command)
+            if let mid {
+                let blit = try XCTUnwrap(command.makeBlitCommandEncoder())
+                for (line, y) in [height / 2, 1810].enumerated() {
+                    blit.copy(from: mid, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(x: 0, y: y, z: 0),
+                              sourceSize: .init(width: width, height: 1, depth: 1), to: buffer,
+                              destinationOffset: line * width * 8, destinationBytesPerRow: width * 8,
+                              destinationBytesPerImage: width * 8)
+                }
+                blit.endEncoding()
+            }
+            command.commit()
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed)
+            if index <= 2 { XCTAssertNil(mid); previous = current; continue }
+            XCTAssertNotNil(mid)
+            let row = buffer.contents().assumingMemoryBound(to: SIMD4<UInt16>.self)
+            var error = 0
+            for x in 1600..<3500 { error += abs(Int(row[x].x) - Int(value(x - index * 24 + 12))) }
+            XCTAssertLessThan(error / 1900, 500)
+            var bandError = 0
+            for x in 1600..<3500 { bandError += abs(Int(row[width + x].x) - Int(value(x - index * 24 + 12))) }
+            XCTAssertLessThan(bandError / 1900, 500, "Caption protection must not freeze moving detail in the same row")
+            XCTAssertGreaterThan(row[width + 1202].x, 65000)
+            XCTAssertGreaterThan(row[width + 2243 + index * 24 - 12].x, 56000)
+            print("NATIVE 4K grid=\(interpolator.motionWidth ?? 0) MAE16=\(error / 1900) gpuMs=\((command.gpuEndTime - command.gpuStartTime)*1000)")
+            previous = current
+        }
+    }
+
     func testVisionMotionUnitsAndResetOnSameTimestamps() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Requires Metal") }
         let target = DispatchQueue(label: "test.motion")
@@ -183,6 +267,65 @@ final class InterpolationPixelTests: XCTestCase {
         XCTAssertNil(estimator.latestResult)
         try await checkPair(b, a, time: 3, direction: -1)
         try await checkPair(a, b, time: 4, direction: 1, highRate: true)
+    }
+
+    func testWarpProtectsStaticCaptionsAndRejectsConflictingSamples() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Requires Metal") }
+        let library = Renderer.loadShaderLibrary(device: device)
+        let kernel = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: "warpBlendKernel")))
+        let previous = try texture(device, .rgba16Unorm), current = try texture(device, .rgba16Unorm)
+        let output = try texture(device, .rgba16Unorm)
+        let flow = try motion(device, divisor: 1)
+        let dark = SIMD4<UInt16>(1000, 1000, 1000, 65535)
+        let light = SIMD4<UInt16>(62000, 62000, 62000, 65535)
+        var a = [SIMD4<UInt16>](repeating: dark, count: width * height)
+        var b = a
+        for y in 430..<450 {
+            for x in 350..<354 { a[y * width + x] = light; b[y * width + x] = light }
+        }
+        // The same dark pixels at both endpoints belong to a moving
+        // highlight at the midpoint. Do not freeze the whole caption band.
+        for y in [30, 440] {
+            for x in 600..<606 {
+                a[y * width + x] = light
+                b[y * width + x + shift] = light
+            }
+        }
+        // Uncovered background and an unrelated new foreground. A naive
+        // 50/50 blend places a gray ghost at x=500.
+        for y in 80..<150 {
+            for x in 460..<550 { b[y * width + x] = light }
+        }
+        fill(previous, a)
+        fill(current, b)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        for step in [Float(1) / 3, 0.5, Float(2) / 3] {
+            let commands = try XCTUnwrap(queue.makeCommandBuffer())
+            let encoder = try XCTUnwrap(commands.makeComputeCommandEncoder())
+            encoder.setComputePipelineState(kernel)
+            for (i, image) in [previous, current, flow, output].enumerated() { encoder.setTexture(image, index: i) }
+            var t = step
+            encoder.setBytes(&t, length: MemoryLayout<Float>.stride, index: 0)
+            encoder.dispatchThreads(.init(width: width, height: height, depth: 1),
+                                    threadsPerThreadgroup: .init(width: 16, height: 16, depth: 1))
+            encoder.endEncoding()
+            commands.commit()
+            commands.waitUntilCompleted()
+            XCTAssertEqual(commands.status, .completed)
+            func pixel(_ x: Int, _ y: Int) -> Int {
+                var item = SIMD4<UInt16>.zero
+                output.getBytes(&item, bytesPerRow: 8, from: MTLRegionMake2D(x, y, 1, 1), mipmapLevel: 0)
+                return Int(item.x)
+            }
+            for y in [30, 440] {
+                XCTAssertGreaterThan(pixel(603 + Int(Float(shift) * t), y), 56000)
+            }
+            XCTAssertGreaterThan(pixel(352, 440), 56000)
+            XCTAssertLessThan(pixel(352 - Int(Float(shift) * (1 - t)), 440), 6000)
+            XCTAssertLessThan(pixel(352 + Int(Float(shift) * t), 440), 6000)
+            if t <= 0.5 { XCTAssertLessThan(pixel(500, 100), 6000) }
+            else { XCTAssertGreaterThan(pixel(500, 100), 56000) }
+        }
     }
 
     func testWarpConvertsReducedFlowBackToSourcePixels() throws {

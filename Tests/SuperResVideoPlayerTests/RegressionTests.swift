@@ -46,6 +46,65 @@ final class RegressionTests: XCTestCase {
         player.setPaused(true)
     }
 
+    func testMotionDelayRetriesAreBoundedAndSupersededByDisableOrClose() async throws {
+        guard let path = ProcessInfo.processInfo.environment["SRV_TEST_PLAYBACK_FILE"] else {
+            throw XCTSkip("Needs a synthetic playback fixture")
+        }
+        final class Writes: @unchecked Sendable {
+            private let lock = NSLock()
+            private var attempts = [Double]()
+            var values: [Double] { lock.lock(); defer { lock.unlock() }; return attempts }
+            func write(_ handle: OpaquePointer, _ requested: Double) -> Bool {
+                lock.lock()
+                attempts.append(requested)
+                let number = attempts.count
+                lock.unlock()
+                // Enable succeeds on its third try. Disable keeps failing
+                // until the next load, which must retry even a zero request.
+                return number >= 3 && !(4...6).contains(number) && MPVPlayer.setAudioDelay(handle, requested)
+            }
+        }
+        let writes = Writes()
+        let player = MPVPlayer(writeAudioDelay: { writes.write($0, $1) })
+        defer { player.shutdown() }
+        let source = try MediaSource(file: URL(fileURLWithPath: path))
+        player.setInterpolationEnabled(true)
+        player.load(source)
+        for _ in 0..<100 where writes.values.count < 3 { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertGreaterThan(player.interpolationDelay, 0)
+        player.setInterpolationEnabled(false)
+        try await Task.sleep(nanoseconds: 450_000_000)
+        XCTAssertEqual(writes.values.count, 6)
+        XCTAssertGreaterThan(player.interpolationDelay, 0)
+        player.load(source)
+        for _ in 0..<50 where writes.values.count < 7 { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertEqual(player.interpolationDelay, 0)
+        XCTAssertEqual(writes.values.count, 7)
+        XCTAssertTrue(writes.values.prefix(3).allSatisfy { $0 > 0 })
+        XCTAssertTrue(writes.values.dropFirst(3).allSatisfy { abs($0) < 0.0001 })
+    }
+
+    func testMotionExportReportsMissingWarpInsteadOfSubmittingAnUntrackedWarmup() async throws {
+        guard let file = ProcessInfo.processInfo.environment["SRV_TEST_PLAYBACK_FILE"],
+              ProcessInfo.processInfo.environment["SRV_TEST_HTTP"] != nil,
+              MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Needs synthetic frames and Metal") }
+        let folder = try temporaryDirectory()
+        var config = exportConfiguration
+        config.motionMode = .x2
+        config.durationLimitSeconds = 0.5
+        let exporter = VideoExporter(makeWarpTexture: { _, _ in nil })
+        let watchdog = DispatchWorkItem { exporter.cancel() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: watchdog)
+        defer { watchdog.cancel() }
+        do {
+            try await exporter.export(source: URL(fileURLWithPath: file), to: folder.appendingPathComponent("failed.mp4"),
+                                      configuration: config) { _ in }
+            XCTFail("Warp allocation failed during MetalFX warm-up")
+        } catch VideoExportError.processingFailed(let message) {
+            XCTAssertTrue(message.contains("interpolated frame"))
+        }
+    }
+
     func testFFmpegProgressBuffersSplitLines() {
         var parser = FFmpegProgressParser(duration: 10)
         XCTAssertEqual(parser.append(Data("out_time_".utf8)), [])
@@ -453,6 +512,142 @@ final class RegressionTests: XCTestCase {
             XCTAssertEqual(reader.status, .completed)
             // Source PTS 0 through 0.5 inclusive → 13 inputs, 12 intervals.
             XCTAssertEqual(count, 12 * multiplier + 1)
+        }
+    }
+
+    func testMotionExportKeepsFractionalTimingAndLeavesShotBoundaryEmpty() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["SRV_TEST_HTTP"]?.hasPrefix("http://127.0.0.1:") == true,
+              let file = env["SRV_TEST_PLAYBACK_FILE"], MTLCreateSystemDefaultDevice() != nil else {
+            throw XCTSkip("Needs the synthetic loopback fixture")
+        }
+        let directory = try temporaryDirectory()
+        let root = URL(fileURLWithPath: file).deletingLastPathComponent()
+        func export(_ name: String, mode: MotionMode, length: Double) async throws -> [Double] {
+            let destination = directory.appendingPathComponent(name)
+            var config = exportConfiguration
+            config.motionMode = mode
+            config.durationLimitSeconds = length
+            let exporter = VideoExporter()
+            let watchdog = DispatchWorkItem { exporter.cancel() }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: watchdog)
+            defer { watchdog.cancel() }
+            try await exporter.export(source: root.appendingPathComponent(name), to: destination,
+                                      configuration: config) { _ in }
+            let movie = AVURLAsset(url: destination)
+            let audio = try await movie.loadTracks(withMediaType: .audio)
+            XCTAssertEqual(audio.count, name == "clip.mp4" ? 1 : 0)
+            let video = try await movie.loadTracks(withMediaType: .video)
+            let reader = try AVAssetReader(asset: movie)
+            let output = AVAssetReaderTrackOutput(track: try XCTUnwrap(video.first), outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            ])
+            reader.add(output)
+            XCTAssertTrue(reader.startReading())
+            var times = [Double]()
+            while let sample = output.copyNextSampleBuffer() { times.append(sample.presentationTimeStamp.seconds) }
+            XCTAssertEqual(reader.status, .completed)
+            XCTAssertTrue(zip(times, times.dropFirst()).allSatisfy(<))
+            return times
+        }
+        let fractional = try await export("clip.mp4", mode: .fps60, length: 0.5)
+        XCTAssertEqual(fractional.count, 31)
+        for i in 0...12 {
+            XCTAssertTrue(fractional.contains { abs($0 - Double(i) / 24) < 0.002 })
+        }
+        let shots = try await export("colors.mp4", mode: .x2, length: 3.15)
+        let red = 71.0 / 24, blue = 3.0
+        XCTAssertTrue(shots.contains { abs($0 - red) < 0.002 })
+        XCTAssertTrue(shots.contains { abs($0 - blue) < 0.002 })
+        XCTAssertFalse(shots.contains { $0 > red + 0.002 && $0 < blue - 0.002 })
+        XCTAssertTrue(shots.contains { abs($0 - (blue + 1.0 / 48)) < 0.002 })
+    }
+
+    /// Offline only. Read back flashes and the start of the corresponding
+    /// AAC bursts independently, without opening an audio device.
+    func testMotionExportAlignsDecodedAudioBurstsWithSceneCuts() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["SRV_TEST_HTTP"]?.hasPrefix("http://127.0.0.1:") == true,
+              let file = env["SRV_TEST_PLAYBACK_FILE"], MTLCreateSystemDefaultDevice() != nil else {
+            throw XCTSkip("Needs the synthetic A/V marker fixture")
+        }
+        let source = URL(fileURLWithPath: file).deletingLastPathComponent().appendingPathComponent("offline/markers.mp4")
+        let output = try temporaryDirectory().appendingPathComponent("motion.mp4")
+        var config = exportConfiguration
+        config.motionMode = .fps60
+        let exporter = VideoExporter()
+        let watchdog = DispatchWorkItem { exporter.cancel() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: watchdog)
+        defer { watchdog.cancel() }
+        try await exporter.export(source: source, to: output, configuration: config) { _ in }
+
+        let original = AVURLAsset(url: source)
+        func markers(_ asset: AVAsset, type: AVMediaType) async throws -> [Double] {
+            let tracks = try await asset.loadTracks(withMediaType: type)
+            let track = try XCTUnwrap(tracks.first)
+            let reader = try AVAssetReader(asset: asset)
+            let settings: [String: Any] = type == .audio ? [
+                AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false
+            ] : [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            let decoded = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+            reader.add(decoded)
+            guard reader.startReading() else {
+                XCTFail("Cannot decode the A/V markers")
+                return []
+            }
+            var times = [Double]()
+            var samples = 0
+            while let sample = decoded.copyNextSampleBuffer() {
+                samples += 1
+                var time = sample.presentationTimeStamp.seconds
+                if type == .audio {
+                    let format = try XCTUnwrap(sample.formatDescription)
+                    let desc = try XCTUnwrap(CMAudioFormatDescriptionGetStreamBasicDescription(format)).pointee
+                    let block = try XCTUnwrap(sample.dataBuffer)
+                    let count = CMBlockBufferGetDataLength(block)
+                    var pcm = [Int16](repeating: 0, count: count / 2)
+                    guard desc.mChannelsPerFrame == 1, desc.mSampleRate == 48000, count.isMultiple(of: 2), count > 0,
+                          pcm.withUnsafeMutableBytes({ bytes in
+                              CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count,
+                                                         destination: bytes.baseAddress!)
+                          }) == kCMBlockBufferNoErr else {
+                        XCTFail("Expected 48 kHz mono PCM")
+                        break
+                    }
+                    guard let offset = pcm.firstIndex(where: { abs(Int($0)) > 6000 }) else { continue }
+                    time += Double(offset) / desc.mSampleRate
+                } else {
+                    let image = try XCTUnwrap(sample.imageBuffer)
+                    guard CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else {
+                        XCTFail("Cannot read decoded pixels")
+                        break
+                    }
+                    defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+                    let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(image))
+                    let center = CVPixelBufferGetHeight(image) / 2 * CVPixelBufferGetBytesPerRow(image)
+                        + CVPixelBufferGetWidth(image) / 2 * 4
+                    guard base.load(fromByteOffset: center, as: UInt8.self) > 160 else { continue }
+                }
+                if time - (times.last ?? -.infinity) > 0.25 { times.append(time) }
+            }
+            XCTAssertEqual(reader.status, .completed)
+            // 59 source intervals give 148 samples including both endpoints.
+            // Each flash suppresses two steps on entry and one on exit.
+            if type == .video { XCTAssertEqual(samples, asset === original ? 60 : 142) }
+            return times
+        }
+
+        for movie in [original, AVURLAsset(url: output)] {
+            let video = try await markers(movie, type: .video)
+            let audio = try await markers(movie, type: .audio)
+            XCTAssertEqual(video.count, 2)
+            XCTAssertEqual(audio.count, 2)
+            for ((flash, pulse), expected) in zip(zip(video, audio), [0.5, 2.0]) {
+                XCTAssertEqual(flash, expected, accuracy: 0.002)
+                XCTAssertEqual(pulse, flash, accuracy: 0.003)
+            }
+            print("MARKERS source=\(movie === original) flashes=\(video) bursts=\(audio)")
         }
     }
 

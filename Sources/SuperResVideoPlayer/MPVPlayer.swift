@@ -55,6 +55,10 @@ final class MPVPlayer {
         let inputSerial: UInt64
         let redraw: Bool
         let generation: UInt64
+        // mpv exposes a render-ready notification, not hardware decoder PTS.
+        var notifiedAt: Double? = nil
+        var renderStartedAt: Double? = nil
+        var hasTarget = false
     }
 
     /// Color characteristics of the decoded video, read from mpv's
@@ -165,17 +169,26 @@ final class MPVPlayer {
     }
     private var session: Session? // handleLock, paired with loadfile's command result
     private var startedEntry: Int64? // event thread only
+    private var outputStarted = false // event thread only
     private var networkAvailable = false
     private weak var eventThread: Thread?
     private var renderContext: OpaquePointer?
+    // Valid until shutdown drains the render queue and retires the handle.
+    private var renderClock: OpaquePointer?
+    private var videoSize: PixelSize? // stateLock, from the event thread
 
     private let stateLock = NSLock()
-    private var _latestFrame: Frame?
+    private var frames = PlaybackFrames()
+    private weak var receiver: FramePairReceiver?
+    private var receiveUntil: Double = 0
+    private var pauseRequested = false // stateLock, independent of possibly stale draw snapshots
+    private var timedDrawUntil: Double = 0 // stateLock, separate from the Vision/audio lease
+    private var maximumLead = 0.045
     private var frameSequence = FrameSequence()
     private var loadEpoch: UInt64 = 0 // callbacks, including deliveries queued on main
     private var fileReady = false
     private var initialStatePublished = false
-    private var frameDuration: Double? // stateLock, media time
+    private var cadence = SourceCadence(container: nil) // stateLock, media time
     private struct SeekRequest {
         let epoch: UInt64
         let generation: UInt64
@@ -191,14 +204,23 @@ final class MPVPlayer {
     private var shuttingDown = false
     private var _pendingTimePos: Double?
     private var observedPlaybackTime: Double = 0
-    private var requestedInterpolationEnabled = false // stateLock
-    private var interpolationEnabled = false // renderQueue
-    private var appliedInterpolationDelay = 0.0 // renderQueue
+    // Standalone clients can opt into a delay without registering a
+    // renderer. Normal playback renews a short-lived weak feed on draws.
+    private var standaloneDelay = false // stateLock
+    private var requestedDelay = 0.0 // stateLock
+    private var delayRevision: UInt64 = 0 // stateLock
+    private var appliedInterpolationDelay = 0.0 // handleLock, transportQueue
     var interpolationDelay: Double {
         handleLock.lock(); defer { handleLock.unlock() }
         return appliedInterpolationDelay
     }
-    private var baselineAudioDelay = 0.0 // renderQueue
+    private var baselineAudioDelay = 0.0 // transportQueue
+    private let writeAudioDelay: @Sendable (OpaquePointer, Double) -> Bool
+
+    static func setAudioDelay(_ handle: OpaquePointer, _ seconds: Double) -> Bool {
+        var value = seconds
+        return mpv_set_property(handle, "audio-delay", MPV_FORMAT_DOUBLE, &value) >= 0
+    }
 
     private var pixelBufferPool: CVPixelBufferPool?
     private var poolSize: (width: Int, height: Int) = (0, 0)
@@ -223,10 +245,38 @@ final class MPVPlayer {
         return (loadEpoch, _usingHighBitDepth ? PipelineFormat.metal : PipelineFormat.Fallback.metal)
     }
 
+    func isCurrent(_ frame: Frame, forLoad epoch: UInt64, playing: Bool) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return !shuttingDown && fileReady && !seeking && loadEpoch == epoch &&
+            mediaGeneration == frame.generation && !(playing && pauseRequested)
+    }
+
     func latestFrame(forLoad epoch: UInt64) -> Frame? {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return epoch == loadEpoch ? _latestFrame : nil
+        return epoch == loadEpoch ? frames.latest : nil
+    }
+
+    func frameForDisplay(forLoad epoch: UInt64, at now: Double, after input: UInt64,
+                         rate: Double, playing: Bool, acceptEarlyPair: Bool, displayHz: Int) -> Frame? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard epoch == loadEpoch else { return nil }
+        guard playing && !pauseRequested else {
+            timedDrawUntil = 0
+            return frames.paused(at: now)
+        }
+        // Near 1:1, blocking until the target can race the display callback
+        // on every tick. Permit prefetch without requesting flow or audio
+        // delay. Keep at least one due picture in the three-frame window.
+        let interval = (cadence.interval ?? 0) / max(0.25, rate)
+        let timed = abs(interval * Double(displayHz) - 1) <= 0.0011
+        maximumLead = interval > 0 ? min(0.045, interval * 1.75) : 0.045
+        timedDrawUntil = timed ? now + 0.25 : 0
+        return frames.due(at: now, after: input, rate: rate,
+                          interpolating: acceptEarlyPair && receiver != nil && receiveUntil >= now,
+                          displayHz: displayHz, scheduledSource: timed)
     }
 
     /// All mpv software rendering happens on this queue — NEVER on the UI
@@ -262,7 +312,9 @@ final class MPVPlayer {
     // The bundled OpenSSL was compiled against a Homebrew certificate
     // directory. Use the OS-provided PEM file even when Homebrew is absent.
     // Loopback tests inject their own CA without changing the system store.
-    init(tlsCAFile: URL = URL(fileURLWithPath: "/etc/ssl/cert.pem", isDirectory: false)) {
+    init(tlsCAFile: URL = URL(fileURLWithPath: "/etc/ssl/cert.pem", isDirectory: false),
+         writeAudioDelay: @escaping @Sendable (OpaquePointer, Double) -> Bool = { MPVPlayer.setAudioDelay($0, $1) }) {
+        self.writeAudioDelay = writeAudioDelay
         renderQueue.setSpecific(key: Self.renderQueueKey, value: true)
 
         guard let handle = mpv_create() else {
@@ -356,11 +408,14 @@ final class MPVPlayer {
         shuttingDown = true
         loadEpoch &+= 1
         mediaGeneration &+= 1
-        _latestFrame = nil
+        frames.clear()
+        timedDrawUntil = 0
+        receiver = nil
         fileReady = false
         initialStatePublished = false
         let context = renderContext
         renderContext = nil
+        renderClock = nil
         stateLock.unlock()
 
         // The render context must be freed before the handle is destroyed,
@@ -424,6 +479,7 @@ final class MPVPlayer {
             return
         }
         renderContext = context
+        renderClock = handle
 
         // mpv tells us when a new frame is ready; render it on our
         // dedicated queue. Neither the callback nor the enqueued block may
@@ -436,7 +492,8 @@ final class MPVPlayer {
         mpv_render_context_set_update_callback(context, { userdata in
             guard let userdata else { return }
             let box = Unmanaged<WeakBox>.fromOpaque(userdata).takeUnretainedValue()
-            box.queue.async { box.player?.renderNewFrame() }
+            let notifiedAt = CACurrentMediaTime()
+            box.queue.async { box.player?.renderNewFrame(notifiedAt: notifiedAt) }
         }, retainedBox.toOpaque())
     }
 
@@ -543,6 +600,12 @@ final class MPVPlayer {
             avSync: getDouble("avsync"),
             decoderDrops: getInt64("decoder-frame-drop-count"),
             outputDrops: getInt64("frame-drop-count"))
+        let estimate = getDouble("estimated-vf-fps")
+        stateLock.lock()
+        if loadEpoch == active.epoch && fileReady && !seeking {
+            cadence.observe(fps: estimate, decoderDrops: sample.decoderDrops)
+        }
+        stateLock.unlock()
         deliver(active.epoch) { $0.onMetrics?(sample) }
     }
 
@@ -550,6 +613,7 @@ final class MPVPlayer {
         if event.pointee.event_id == MPV_EVENT_START_FILE {
             lastIssue = nil
             lastMetricsTime = 0
+            outputStarted = false
             startedEntry = event.pointee.data?.assumingMemoryBound(to: mpv_event_start_file.self).pointee.playlist_entry_id
             return
         }
@@ -577,6 +641,8 @@ final class MPVPlayer {
                     lastIssue = Failure("The media connection was interrupted.", reason: .transient)
                 }
             }
+        case MPV_EVENT_VIDEO_RECONFIG:
+            if outputStarted { publishSize(epoch) }
         case MPV_EVENT_PROPERTY_CHANGE:
             stateLock.lock()
             let ready = fileReady
@@ -637,7 +703,10 @@ final class MPVPlayer {
             case "track-list":
                 publishTracks(epoch)
             case "video-params":
-                publishColorInfo(epoch)
+                if outputStarted {
+                    publishColorInfo(epoch)
+                    publishSize(epoch)
+                }
             default: break
             }
 
@@ -655,15 +724,12 @@ final class MPVPlayer {
             stateLock.lock()
             guard epoch == loadEpoch else { stateLock.unlock(); return }
             fileReady = true
-            frameDuration = (5...240).contains(fps) ? 1 / fps : nil
+            cadence = SourceCadence(container: fps)
             stateLock.unlock()
             let length = getDouble("duration") ?? 0
             let canSeek = getPropertyString("seekable") == "yes"
             let paused = getPropertyString("pause") == "yes"
             let buffering = getPropertyString("paused-for-cache") == "yes"
-            // Deliver the initial color metadata before opening the frame
-            // gate in the next main-queue callback for this same load.
-            publishColorInfo(epoch)
             deliver(epoch) { player in
                 player.onTracksChanged?(tracks)
                 player.onSubtitleTextChanged?(text)
@@ -683,6 +749,14 @@ final class MPVPlayer {
             if submittedSeek?.epoch == epoch { submittedSeek?.started = true }
             stateLock.unlock()
         case MPV_EVENT_PLAYBACK_RESTART:
+            // FILE_LOADED can still describe the retiring video output.
+            // Even a stale REDRAW can be pending after a paused seek.
+            // Keep videoSize nil until mpv starts this entry's timeline.
+            if !outputStarted {
+                outputStarted = true
+                publishColorInfo(epoch)
+                publishSize(epoch)
+            }
             stateLock.lock()
             let seek = submittedSeek
             stateLock.unlock()
@@ -734,22 +808,26 @@ final class MPVPlayer {
     // MARK: Transport
 
     @discardableResult
-    private func invalidate() -> UInt64 {
+    private func invalidate(startPaused: Bool = false) -> UInt64 {
         stateLock.lock()
+        pauseRequested = startPaused
         loadEpoch &+= 1
         let epoch = loadEpoch
         fileReady = false
         initialStatePublished = false
-        frameDuration = nil
+        cadence = SourceCadence(container: nil)
+        videoSize = nil
+        requestDelayLocked(0, renew: true)
         pendingSeek = nil
         submittedSeek = nil
-        _latestFrame = nil
+        frames.clear()
+        timedDrawUntil = 0
+        receiver = nil
         mediaGeneration &+= 1
         observedPlaybackTime = 0
         _pendingTimePos = nil
         stateLock.unlock()
         renderQueue.async { [weak self] in
-            self?.applyInterpolationDelay(0)
             self?.pixelBufferPool = nil
         }
         return epoch
@@ -767,7 +845,7 @@ final class MPVPlayer {
 
     func load(_ source: MediaSource, headers: HTTPHeaders = HTTPHeaders(), audio: MediaSource? = nil,
               network: NetworkConfiguration = NetworkConfiguration(), startPaused: Bool = false) {
-        let epoch = invalidate()
+        let epoch = invalidate(startPaused: startPaused)
         transportQueue.async { [weak self] in
             guard let self, self.isCurrent(epoch) else { return }
             self.open(source, headers: headers, audio: audio, network: network, startPaused: startPaused, epoch: epoch)
@@ -833,8 +911,12 @@ final class MPVPlayer {
     // concurrent loadfile or decoder operation to release handleLock.
     private func setTransportProperty(_ name: String, _ value: String, perFile: Bool = true) {
         stateLock.lock()
+        defer { stateLock.unlock() }
+        enqueuePropertyLocked(name, value, perFile: perFile)
+    }
+
+    private func enqueuePropertyLocked(_ name: String, _ value: String, perFile: Bool = true) {
         let epoch = loadEpoch
-        stateLock.unlock()
         transportQueue.async { [weak self] in
             guard let self, !perFile || self.isCurrent(epoch) else { return }
             self.handleLock.lock(); defer { self.handleLock.unlock() }
@@ -849,7 +931,16 @@ final class MPVPlayer {
     }
 
     func setPaused(_ paused: Bool) {
-        setTransportProperty("pause", paused ? "yes" : "no")
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        pauseRequested = paused
+        if paused {
+            timedDrawUntil = 0
+            receiver = nil
+            requestDelayLocked(0)
+            frames.paused(at: CACurrentMediaTime())
+        }
+        enqueuePropertyLocked("pause", paused ? "yes" : "no")
     }
 
     func seek(to seconds: Double) {
@@ -860,7 +951,10 @@ final class MPVPlayer {
         let schedule = !seeking
         pendingSeek = SeekRequest(epoch: loadEpoch, generation: mediaGeneration, seconds: max(0, seconds))
         _pendingTimePos = nil
-        _latestFrame = nil
+        frames.clear()
+        timedDrawUntil = 0
+        receiver = nil
+        requestDelayLocked(0, renew: true)
         stateLock.unlock()
         if schedule { transportQueue.async { [weak self] in self?.submitSeek() } }
     }
@@ -921,42 +1015,72 @@ final class MPVPlayer {
 
     /// Queue property changes off the Metal draw path. Delay only our own
     /// contribution, preserving any audio-delay configured in mpv.
-    func setInterpolationEnabled(_ enabled: Bool) {
+    func setInterpolationEnabled(_ enabled: Bool, receiver: FramePairReceiver? = nil,
+                                 forLoad epoch: UInt64? = nil, generation: UInt64? = nil) {
         stateLock.lock()
-        let changed = requestedInterpolationEnabled != enabled
-        requestedInterpolationEnabled = enabled
+        defer { stateLock.unlock() }
+        if let epoch, loadEpoch != epoch { return }
+        if let generation, mediaGeneration != generation { return }
+        if enabled && pauseRequested { return }
+        self.receiver = enabled ? receiver : nil
+        receiveUntil = CACurrentMediaTime() + 0.25
+        standaloneDelay = enabled && receiver == nil
+        if !enabled { requestDelayLocked(0) }
+    }
+
+    func detach(_ feed: FramePairReceiver) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard receiver === feed else { return }
+        receiver = nil
+        requestDelayLocked(0)
+    }
+
+    /// stateLock serializes requests from draw, publication and transport.
+    /// The render queue never calls client properties or waits on handleLock.
+    private func requestDelayLocked(_ delay: Double, renew: Bool = false) {
+        guard renew || abs(requestedDelay - delay) > 0.002 else { return }
+        delayRevision &+= 1
+        let revision = delayRevision
+        requestedDelay = delay
+        transportQueue.async { [weak self] in self?.applyInterpolationDelay(delay, revision: revision) }
+    }
+
+    private func applyInterpolationDelay(_ delay: Double, revision: UInt64, attempt: Int = 0) {
+        handleLock.lock(); defer { handleLock.unlock() }
+        guard let handle, abs(appliedInterpolationDelay - delay) > 0.002 else { return }
+        stateLock.lock()
+        let current = !shuttingDown && revision == delayRevision
         stateLock.unlock()
-        guard changed else { return }
-        renderQueue.async { [weak self] in
-            guard let self else { return }
-            self.interpolationEnabled = enabled
-            if enabled {
-                self.baselineAudioDelay = self.getDoubleUnlocked("audio-delay") ?? 0
-            } else {
-                self.applyInterpolationDelay(0)
-            }
+        guard current else { return }
+        if appliedInterpolationDelay == 0 {
+            baselineAudioDelay = getDouble("audio-delay") ?? 0
         }
-    }
-
-    private func hostTime(for target: Int64) -> Double? {
-        handleLock.lock(); defer { handleLock.unlock() }
-        guard let handle, target > 0 else { return nil }
-        let delta = Double(target - mpv_get_time_us(handle)) / 1_000_000
-        // Some embedded builds expose a different time base despite the
-        // header contract. Never turn that into a multi-second frame span;
-        // use the actual arrival clock when the target is implausible.
-        guard abs(delta) <= 0.5 else { return nil }
-        return CACurrentMediaTime() + delta
-    }
-
-    private func applyInterpolationDelay(_ delay: Double) {
-        guard abs(appliedInterpolationDelay - delay) > 0.002 else { return }
-        handleLock.lock(); defer { handleLock.unlock() }
-        guard let handle else { return }
-        var value = baselineAudioDelay + delay
-        if mpv_set_property(handle, "audio-delay", MPV_FORMAT_DOUBLE, &value) >= 0 {
+        if writeAudioDelay(handle, baselineAudioDelay + delay) {
             appliedInterpolationDelay = delay
+        } else if attempt < 2 {
+            // mpv may reject a property write during track setup. A newer
+            // request (including a seek or a new load) retires this retry.
+            transportQueue.asyncAfter(deadline: .now() + .milliseconds(attempt == 0 ? 50 : 150)) { [weak self] in
+                self?.applyInterpolationDelay(delay, revision: revision, attempt: attempt + 1)
+            }
+        } else {
+            print("SuperResVideoPlayer: mpv couldn't apply motion audio compensation after three attempts.")
         }
+    }
+
+    /// dwidth/dheight are not always known at FILE_LOADED. Leave the
+    /// render-update flag pending until video reconfiguration supplies both.
+    /// Never synchronously query client properties from mpv's render thread.
+    private func publishSize(_ epoch: UInt64) {
+        guard let w = getInt64("dwidth"), let h = getInt64("dheight"),
+              w > 0, h > 0 else { return }
+        let size = PixelSize(Int(w), Int(h))
+        stateLock.lock()
+        guard loadEpoch == epoch, fileReady, size != videoSize else { stateLock.unlock(); return }
+        videoSize = size
+        stateLock.unlock()
+        renderQueue.async { [weak self] in self?.renderNewFrame() }
     }
 
     // MARK: HDR output
@@ -1104,14 +1228,23 @@ final class MPVPlayer {
     /// callback). If mpv has a new video frame ready, software-renders it
     /// into a pooled CVPixelBuffer and publishes it via `latestFrame`,
     /// which the Metal draw loop consumes without doing any mpv work itself.
-    private func renderNewFrame(redrawAfterSeek: UInt64? = nil) {
+    private func renderNewFrame(redrawAfterSeek: UInt64? = nil, notifiedAt: Double? = nil) {
         stateLock.lock()
         let context = renderContext
         let isShuttingDown = shuttingDown || !fileReady || !initialStatePublished || seeking
         let generation = mediaGeneration
-        let redrawMissing = redrawAfterSeek == generation && _latestFrame == nil
+        // While paused, the VO may already have moved its pending image
+        // to cur_frame before PLAYBACK_RESTART. No more callbacks will
+        // arrive in that case. videoSize gates this redraw on the current
+        // entry having started, and the seek guard still applies.
+        let redrawMissing = frames.latest == nil && (pauseRequested || redrawAfterSeek == generation)
+        let now = CACurrentMediaTime()
+        let canPrepare = (receiver != nil && receiveUntil >= now) || timedDrawUntil >= now
+        let leadLimit = maximumLead
+        let clock = renderClock
+        let dimensions = videoSize
         stateLock.unlock()
-        guard let context, !isShuttingDown else { return }
+        guard let context, let clock, let dimensions, !isShuttingDown else { return }
 
         let flags = mpv_render_context_update(context)
         guard redrawMissing || flags & UInt64(MPV_RENDER_UPDATE_FRAME.rawValue) != 0 else { return }
@@ -1121,16 +1254,19 @@ final class MPVPlayer {
             mpv_render_context_get_info(context, mpv_render_param(
                 type: MPV_RENDER_PARAM_NEXT_FRAME_INFO, data: UnsafeMutableRawPointer(pointer)))
         }
-        let targetHostTime = infoStatus >= 0 ? hostTime(for: frameInfo.target_time) : nil
-
-        let width = Int(getInt64("dwidth") ?? 0)
-        let height = Int(getInt64("dheight") ?? 0)
-        guard width > 0, height > 0 else { return }
+        // The mpv time API is explicitly safe on render threads. The
+        // handle remains live through this queued invocation (see shutdown).
+        let targetHostTime = infoStatus >= 0
+            ? MotionClock.target(frameInfo.target_time, nowUS: mpv_get_time_us(clock), host: CACurrentMediaTime())
+            : nil
+        let width = dimensions.width
+        let height = dimensions.height
         guard VideoMath.canAllocatePlaybackFrame(width: width, height: height) else {
             stateLock.lock()
             guard mediaGeneration == generation else { stateLock.unlock(); return }
             fileReady = false
-            _latestFrame = nil
+            frames.clear()
+            receiver = nil
             let epoch = loadEpoch
             stateLock.unlock()
             deliver(epoch) { $0.onError?(Failure("The video dimensions exceed this renderer’s frame size limit.")) }
@@ -1164,6 +1300,13 @@ final class MPVPlayer {
             ? PipelineFormat.mpvSoftwareFormat
             : PipelineFormat.Fallback.mpvSoftwareFormat
 
+        // Only release a frame early with a trustworthy nearby target.
+        // PlaybackFrames keeps it invisible until that time. mpv retains
+        // its usual blocking clock for redraws and untimed inputs.
+        let renderStartedAt = CACurrentMediaTime()
+        let lead = (targetHostTime ?? renderStartedAt) - renderStartedAt
+        let repeated = frameInfo.flags & UInt64(MPV_RENDER_FRAME_INFO_REDRAW.rawValue | MPV_RENDER_FRAME_INFO_REPEAT.rawValue) != 0
+        var block: Int32 = canPrepare && !repeated && lead > 0 && lead <= leadLimit ? 0 : 1
         let status = formatName.withCString { format -> Int32 in
             size.withUnsafeMutableBufferPointer { sizePointer in
                 withUnsafeMutablePointer(to: &stride) { stridePointer -> Int32 in
@@ -1178,7 +1321,11 @@ final class MPVPlayer {
                                          data: baseAddress),
                         mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil)
                     ]
-                    return mpv_render_context_render(context, &params)
+                    return withUnsafeMutablePointer(to: &block) { pointer in
+                        params.insert(mpv_render_param(type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                                                       data: UnsafeMutableRawPointer(pointer)), at: 0)
+                        return mpv_render_context_render(context, &params)
+                    }
                 }
             }
         }
@@ -1200,36 +1347,39 @@ final class MPVPlayer {
 
         let arrivalHostTime = CACurrentMediaTime()
         stateLock.lock()
-        let oldFrame = _latestFrame
-        let interpolate = interpolationEnabled
-        let nominal = frameDuration
-        stateLock.unlock()
-        let repeated = frameInfo.flags & UInt64(MPV_RENDER_FRAME_INFO_REDRAW.rawValue | MPV_RENDER_FRAME_INFO_REPEAT.rawValue) != 0
+        guard generation == mediaGeneration, dimensions == videoSize else { stateLock.unlock(); return }
+        let oldFrame = frames.latest
+        let nominal = cadence.interval
         let timeSeconds = repeated ? (oldFrame?.timeSeconds ?? arrivalHostTime) : (targetHostTime ?? arrivalHostTime)
-        if interpolate, let oldFrame, oldFrame.generation == generation {
+        let consumer = receiveUntil >= arrivalHostTime ? receiver : nil
+        if pauseRequested || (!standaloneDelay && consumer == nil) {
+            requestDelayLocked(0)
+        } else if let oldFrame, oldFrame.generation == generation {
+            // mpv audio-delay is a media-time offset. Playback speed affects
+            // the corresponding host duration, not this value.
             let interval = timeSeconds - oldFrame.timeSeconds
-            // Rewriting audio-delay for every network jitter, resume or
-            // decoder warm-up creates a feedback loop in mpv's A/V clock.
-            // Use source time; for unknown rates lock to a plausible pair.
             if let nominal {
-                applyInterpolationDelay(nominal)
-            } else if appliedInterpolationDelay == 0, (1.0 / 120...0.1).contains(interval) {
-                applyInterpolationDelay(interval)
+                requestDelayLocked(nominal)
+            } else if requestedDelay == 0, (1.0 / 120...0.1).contains(interval) {
+                requestDelayLocked(interval)
             }
         }
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        guard generation == mediaGeneration else { return }
         let redraw = repeated && oldFrame != nil
         frameSequence.publish(redraw: redraw)
-        _latestFrame = Frame(pixelBuffer: pixelBuffer,
-                             timeSeconds: timeSeconds,
-                             arrivalHostTime: arrivalHostTime,
-                             nominalInterval: nominal,
-                             serial: frameSequence.publication,
-                             inputSerial: frameSequence.input,
-                             redraw: redraw,
-                             generation: generation)
+        let frame = Frame(pixelBuffer: pixelBuffer,
+                          timeSeconds: timeSeconds,
+                          arrivalHostTime: arrivalHostTime,
+                          nominalInterval: nominal,
+                          serial: frameSequence.publication,
+                          inputSerial: frameSequence.input,
+                          redraw: redraw,
+                          generation: generation,
+                          notifiedAt: notifiedAt,
+                          renderStartedAt: renderStartedAt,
+                          hasTarget: !repeated && targetHostTime != nil)
+        frames.append(frame)
+        stateLock.unlock()
+        if !redraw, let oldFrame { consumer?.receive(previous: oldFrame, current: frame) }
     }
 
     /// Most recently rendered frame; consumed by the Metal draw loop.
@@ -1237,7 +1387,7 @@ final class MPVPlayer {
     var latestFrame: Frame? {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return _latestFrame
+        return frames.latest
     }
 
     private func rebuildPixelBufferPool(width: Int, height: Int) {
@@ -1270,10 +1420,6 @@ final class MPVPlayer {
     }
 
     private func getDouble(_ name: String) -> Double? {
-        getDoubleUnlocked(name)
-    }
-
-    private func getDoubleUnlocked(_ name: String) -> Double? {
         handleLock.lock(); defer { handleLock.unlock() }
         guard let handle else { return nil }
         var value: Double = 0

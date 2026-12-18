@@ -13,10 +13,22 @@ private final class GPUFrames: @unchecked Sendable {
         var timed = 0, seconds = 0.0
         var processed = 0, processedSeconds = 0.0
         var reused = 0
+        var realPresentations = 0, syntheticPresentations = 0, repeatedPresentations = 0, missingPresentations = 0
         var width = 0, height = 0
     }
     private let lock = NSLock()
     private var total = Sample()
+
+    func presented(_ kind: MotionFeedback.Presentation) {
+        lock.lock()
+        defer { lock.unlock() }
+        switch kind {
+        case .real: total.realPresentations += 1
+        case .generated: total.syntheticPresentations += 1
+        case .repeated: total.repeatedPresentations += 1
+        case .missing: total.missingPresentations += 1
+        }
+    }
 
     func record(_ frame: Renderer.CompletedFrame) {
         lock.lock()
@@ -49,6 +61,30 @@ private final class GPUFrames: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return total
+    }
+}
+
+private extension MotionReadout {
+    // The final complete window is deliberately separate from whole-run averages.
+    var diagnostics: String {
+        func value(_ seconds: Double?) -> String { seconds.map { String(format: "%.3f", $0 * 1000) } ?? "N/A" }
+        func rate(_ count: Int) -> String { perSecond(count).map { String(format: "%.2f", $0) } ?? "N/A" }
+        let mean = flow.computed > 0 ? flow.computeSeconds / Double(flow.computed) : nil
+        let queue = flow.attempts > 0 ? flow.waitSeconds / Double(flow.attempts) : nil
+        return "target=\(String(format: "%.2f", plan.targetFPS)) budget=\(level) " +
+            "missed=\(missed) deferred=\(timing.deferredDraws) skippedSlots=\(timing.skippedPhases) " +
+            "flowMs=\(value(mean)) queueMs=\(value(queue)) requests=\(flow.requests) " +
+            "late=\(flow.late) expired=\(flow.expired) replaced=\(flow.replaced) failed=\(flow.failed) cuts=\(flow.cuts) " +
+            "sourceMs=\(value(timing.notificationToFrame.mean)) swMs=\(value(timing.softwareRender.mean)) " +
+            "fiGpuMs=\(value(frames.interpolationGPU.mean)) srGpuMs=\(value(frames.scalingGPU.mean)) " +
+            "fiEncodeMs=\(value(timing.interpolationEncode.mean)) srEncodeMs=\(value(timing.scaleEncode.mean)) " +
+            "submitMs=\(value(timing.submissionAge.mean)) displayMs=\(value(frames.submitToPresent.mean)) " +
+            "repeats=\(frames.repeats) shownReal=\(frames.presented > 0 ? rate(frames.presentedReal) : "N/A") " +
+            "shownSynth=\(frames.presented > 0 ? rate(frames.presentedSynth) : "N/A") " +
+            "nativePasses=\(frames.nativePasses) nativeOverruns=\(frames.nativeOverruns) " +
+            "clockErrorMs=\(value(frames.clockError.mean)) latePresents=\(frames.latePresentations) " +
+            "sampleTarget=\(String(format: "%.2f", sampledPlan.targetFPS)) sampleBudget=\(sampledLevel) " +
+            "sampleSec=\(String(format: "%.3f", interval))"
     }
 }
 
@@ -131,7 +167,7 @@ extension NetworkPlaybackTests {
         guard let device = MTLCreateSystemDefaultDevice(),
               MTLFXSpatialScalerDescriptor.supportsDevice(device) else { throw XCTSkip("Needs MetalFX") }
         let frames = GPUFrames()
-        let renderer = Renderer(device: device, playerViewModel: model) { frames.record($0) }
+        let renderer = Renderer(device: device, playerViewModel: model, observeFrame: { frames.record($0) })
         let view = makeView(device, width: 1440, height: 900)
         view.delegate = renderer
         func draw() {
@@ -211,7 +247,7 @@ extension NetworkPlaybackTests {
         model.enhancementEngine = .classic
         model.superResolutionEnabled = false
         model.frameInterpolationMultiplier = 3
-        let renderer = Renderer(device: device, playerViewModel: model) { frames.record($0) }
+        let renderer = Renderer(device: device, playerViewModel: model, observeFrame: { frames.record($0) })
         let view = makeView(device, width: 640, height: 360)
         view.delegate = renderer
         model.load(try MediaSource(network: base + "/clip.mp4"))
@@ -240,7 +276,7 @@ extension NetworkPlaybackTests {
         let model = try makeModel()
         defer { model.closeMedia(); model.mpv.shutdown() }
         let frames = GPUFrames()
-        let renderer = Renderer(device: device, playerViewModel: model) { frames.record($0) }
+        let renderer = Renderer(device: device, playerViewModel: model, observeFrame: { frames.record($0) })
         let view = makeView(device, width: 1280, height: 720)
         view.delegate = renderer
         model.imageEnhancementEnabled = true
@@ -354,7 +390,7 @@ extension NetworkPlaybackTests {
         guard let device = MTLCreateSystemDefaultDevice(), MTLFXFrameInterpolatorDescriptor.supportsDevice(device)
         else { throw XCTSkip("Needs native interpolation") }
         let frames = GPUFrames()
-        let renderer = Renderer(device: device, playerViewModel: model) { frames.record($0) }
+        let renderer = Renderer(device: device, playerViewModel: model, observeFrame: { frames.record($0) })
         let view = makeView(device, width: 1280, height: 720)
         view.delegate = renderer
         func draw() { renderer.sync(with: model); view.draw() }
@@ -410,7 +446,7 @@ extension NetworkPlaybackTests {
         defer { model.closeMedia(); model.mpv.shutdown() }
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Needs Metal") }
         let frames = GPUFrames()
-        let renderer = Renderer(device: device, playerViewModel: model) { frames.record($0) }
+        let renderer = Renderer(device: device, playerViewModel: model, observeFrame: { frames.record($0) })
         let view = makeView(device, width: 1600, height: 900)
         view.delegate = renderer
         model.imageMode = .neural
@@ -505,6 +541,49 @@ extension NetworkPlaybackTests {
         }
     }
 
+    func testMotionSixtyOnSixtyKeepsUpAcrossJitterAtTheSourceBoundary() async throws {
+        let base = try server()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let frames = GPUFrames()
+        let renderer = Renderer(device: device, playerViewModel: model, observeFrame: { frames.record($0) })
+        renderer.setDisplay(DisplayGeometry(maximumFPS: 60))
+        let view = makeView(device, width: 1280, height: 720)
+        view.delegate = renderer
+        model.imageMode = .off
+        model.resolutionMode = .off
+        model.motionMode = .auto
+        model.load(try MediaSource(network: base + "/sixty.mp4"), remember: false)
+        try await waitFor("60 fps with a running presentation clock") {
+            model.isPlaying && model.mpv.playbackTime > 0.5 && model.mpv.latestFrame?.hasTarget == true
+        }
+        let period = 1.0 / 60
+        // Alternate around the scheduled time instead of relying on the
+        // process start phase to hit this small but destructive window.
+        let start = try XCTUnwrap(model.mpv.latestFrame).timeSeconds + 4 * period
+        var initial = frames.snapshot
+        for i in 0..<145 {
+            let tick = start + Double(i) * period + (i.isMultiple(of: 2) ? -0.0011 : 0.0005)
+            let delay = tick - CACurrentMediaTime()
+            if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
+            if i == 24 { initial = frames.snapshot }
+            renderer.sync(with: model)
+            autoreleasepool { view.draw() }
+        }
+        let last = frames.snapshot
+        let count = last.inputs - initial.inputs
+        let draws = last.completed - initial.completed
+        let timing = try XCTUnwrap(model.currentMotion)
+        print("ALIGNED input=\(count) draws=\(draws) \(timing.diagnostics)")
+        XCTAssertGreaterThanOrEqual(draws, 116)
+        XCTAssertGreaterThanOrEqual(count, 114)
+        XCTAssertEqual(last.errors, 0)
+        XCTAssertEqual(last.warp + last.metalFX, 0)
+        XCTAssertEqual(timing.flow.requests, 0)
+        XCTAssertEqual(model.mpv.interpolationDelay, 0, accuracy: 0.0001)
+    }
+
     func testContinuousNetworkPlayback() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let seconds = Int(env["SRV_NETWORK_SOAK_SECONDS"] ?? ""), (10...7200).contains(seconds) else {
@@ -515,13 +594,19 @@ extension NetworkPlaybackTests {
         defer { model.closeMedia(); model.mpv.shutdown() }
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let frames = GPUFrames()
-        let automatic = env["SRV_AUTO_HEIGHT"] == "1080"
+        let uhd = env["SRV_AUTO_HEIGHT"] == "2160"
+        let stress = env["SRV_MOTION_LOAD"] == "1"
+        let logAllSamples = seconds < 180 || env["SRV_MOTION_SAMPLES"] == "1"
+        let automatic = env["SRV_AUTO_HEIGHT"] == "1080" || uhd
+        let cadence = uhd ? 120.0 : 60.0
         let view = makeView(device, width: automatic ? 5120 : 1920, height: automatic ? 2880 : 1080)
         model.imageMode = automatic ? .auto : .neural
         model.enhancementStrength = automatic ? 0.65 : 0.6
         model.resolutionMode = automatic ? .auto : .x15
-        model.frameInterpolationMultiplier = 2
-        let renderer = Renderer(device: device, playerViewModel: model) { frames.record($0) }
+        model.motionMode = uhd ? .auto : .x2
+        if stress { model.imageMode = .neural; model.resolutionMode = .x15 }
+        let renderer = Renderer(device: device, playerViewModel: model, observeFrame: { frames.record($0) })
+        renderer.setDisplay(DisplayGeometry(maximumFPS: Int(cadence)))
         view.delegate = renderer
         model.load(try MediaSource(network: base + "/continuous.mp4"), remember: false)
         try await waitFor("continuous movie", timeout: 10) { model.isPlaying && model.mpv.latestFrame != nil }
@@ -532,6 +617,8 @@ extension NetworkPlaybackTests {
         var maxSync = 0.0, syncCount = 0, sumSync = 0.0
         var count = 0, lastPosition = first
         var footprints = [Int]()
+        var lastMotionTime: Double?
+        var lastLevel: Int?
         while true {
             let now = CACurrentMediaTime()
             let elapsed = now - start
@@ -544,6 +631,23 @@ extension NetworkPlaybackTests {
                 renderer.sync(with: model)
                 view.draw()
             }
+            if uhd, let data = model.currentMotion, data.interval > 0, data.sampledAt != lastMotionTime {
+                lastMotionTime = data.sampledAt
+                if logAllSamples || lastLevel != data.level {
+                    // Only completed windows. A minute-end snapshot alone
+                    // can miss a short burst of expired requests.
+                    let gpu = data.frames.gpu.mean.map { String(format: "%.3f", $0 * 1000) } ?? "N/A"
+                    let line = "LOAD t=\(Int(elapsed)) \(data.diagnostics) inputs=\(data.inputs) " +
+                        "generated=\(data.frames.generated) gpuMs=\(gpu) drops=\(data.mpvDrops) " +
+                        "computed=\(data.flow.computed) flowSec=\(data.flow.computeSeconds)\n"
+                    FileHandle.standardOutput.write(Data(line.utf8))
+                }
+                lastLevel = data.level
+            }
+            if stress, elapsed > Double(seconds) * 0.55 && model.imageMode != .auto {
+                model.imageMode = .auto
+                model.resolutionMode = .auto
+            }
             if now - lastSample >= 1 {
                 XCTAssertGreaterThan(position, lastPosition)
                 lastPosition = position
@@ -554,7 +658,7 @@ extension NetworkPlaybackTests {
                     syncCount += 1
                 }
             }
-            if now - lastReport >= (seconds >= 180 ? 60 : 5) || finished {
+            if finished || (now - lastReport >= (seconds >= 180 ? 60 : 5) && elapsed + 1 < Double(seconds)) {
                 let sample = frames.snapshot
                 let interval = now - lastReport
                 let measured = sample.timed - previous.timed
@@ -571,17 +675,18 @@ extension NetworkPlaybackTests {
                 let details = "image=\(picture.plan.engine.rawValue) strength=\(picture.plan.strength) " +
                     "scale=\(picture.plan.scale) load=\(picture.load) lines=\(picture.plan.lineArt) " +
                     "scalers=\(picture.scalerCreations) output=\(sample.width)x\(sample.height)"
+                let diagnostics = try XCTUnwrap(model.currentMotion).diagnostics
                 let line = "SOAK t=\(Int(elapsed)) media=\(Int(position)) input/synth/submitsPerSec=\(rates) " +
                     "gpuMs=\(gpu) footprintMiB=\(footprint) metalMiB=\(device.currentAllocatedSize >> 20) " +
                     "dropsDec/Out=\(drops) avAbsMean/MaxMs=\(sync) cacheSec=\(data.bufferSeconds.map { String(format: "%.1f", $0) } ?? "N/A") " +
-                    "cachedBytes=\(data.totalBytes.map(String.init) ?? "N/A") errors=\(sample.errors) \(details)\n"
+                    "cachedBytes=\(data.totalBytes.map(String.init) ?? "N/A") errors=\(sample.errors) \(details) \(diagnostics)\n"
                 FileHandle.standardOutput.write(Data(line.utf8))
                 previous = sample
                 lastReport = now
                 count += 1
             }
             if finished { break }
-            next = max(next + 1.0 / 60, CACurrentMediaTime() + 0.0005)
+            next = max(next + 1.0 / cadence, CACurrentMediaTime() + 0.0005)
             try await Task.sleep(for: .seconds(max(0.0005, next - CACurrentMediaTime())))
         }
         let sample = frames.snapshot
@@ -591,7 +696,18 @@ extension NetworkPlaybackTests {
         XCTAssertGreaterThan(sample.timed, 0)
         XCTAssertGreaterThan(sample.metalFX + sample.warp, 0)
         XCTAssertEqual(sample.errors, 0)
-        if automatic {
+        if uhd {
+            let picture = try XCTUnwrap(model.currentPicture)
+            XCTAssertEqual(picture.input, PixelSize(3840, 2160))
+            XCTAssertEqual(picture.plan.engine, .off)
+            XCTAssertEqual(picture.plan.scale, 1)
+            XCTAssertEqual(picture.output, PixelSize(3840, 2160))
+            XCTAssertGreaterThan(Double(sample.inputs) / Double(seconds), 55)
+            XCTAssertLessThan(maxSync, 0.1)
+            if !stress {
+                XCTAssertGreaterThan(Double(sample.metalFX + sample.warp) / Double(seconds), 40)
+            }
+        } else if automatic {
             let picture = try XCTUnwrap(model.currentPicture)
             XCTAssertEqual(picture.input, PixelSize(1920, 1080))
             XCTAssertEqual(PixelSize(sample.width, sample.height), picture.output)
@@ -630,7 +746,7 @@ extension NetworkPlaybackTests {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let frames = GPUFrames()
         let view = makeView(device, width: 5120, height: 2880)
-        let renderer = Renderer(device: device, playerViewModel: model) { frames.record($0) }
+        let renderer = Renderer(device: device, playerViewModel: model, observeFrame: { frames.record($0) })
         view.delegate = renderer
         let automatic = mode == "auto"
         let modes: [String]
@@ -646,14 +762,26 @@ extension NetworkPlaybackTests {
             let name = "profile_\(descriptor[0])_\(descriptor[1]).mp4"
             let sources = [try MediaSource(file: directory.appendingPathComponent(name)),
                            try MediaSource(network: base + "/" + name)]
+            let targets: [(MotionMode, Int)]
+            switch descriptor[1] {
+            case 24: targets = [(.auto, 60), (.fps48, 60), (.fps60, 60), (.fps60, 64), (.fps60, 120), (.x3, 120)]
+            case 30: targets = [(.auto, 60), (.fps48, 50), (.fps48, 60), (.fps60, 60), (.fps90, 120)]
+            case 60: targets = [(.auto, 60), (.fps90, 90), (.fps90, 100), (.fps90, 120), (.auto, 120), (.fps120, 120)]
+            default: targets = []
+            }
+            let cases: [(String, MotionMode, Int)] = mode == "targets"
+                ? targets.map { ("fi-\($0.rawValue)-\($1)", $0, $1) }
+                : modes.map { ($0, $0.contains("fi") ? automatic ? .auto : .x2 : .off,
+                               mode == "motion" || (automatic && $0.contains("fi")) ? 120 : 60) }
             for source in sources {
-                for effects in modes {
+                for (effects, selection, hz) in cases {
                     let id = "\(source.isStream ? "http" : "local") \(spec) \(effects)"
-                    let cadence = mode == "motion" || (automatic && effects.contains("fi")) ? 120.0 : 60.0
+                    let cadence = Double(hz)
+                    renderer.setDisplay(DisplayGeometry(screen: PixelSize(5120, 2880), maximumFPS: Int(cadence)))
                     model.imageMode = automatic ? .auto : effects.contains("neural") ? .neural : .off
                     model.enhancementStrength = automatic ? 0.65 : 0.6
                     model.resolutionMode = automatic ? .auto : effects.contains("sr") ? .x15 : .off
-                    model.frameInterpolationMultiplier = effects.contains("fi") ? 2 : 1
+                    model.motionMode = selection
                     model.load(source, remember: false)
                     try await waitFor(id, timeout: 12) { model.isPlaying && model.mpv.latestFrame != nil }
                     let buffer = try XCTUnwrap(model.mpv.latestFrame?.pixelBuffer)
@@ -665,6 +793,7 @@ extension NetworkPlaybackTests {
                     var initialDrops: Int64?
                     var peakAV: Double?
                     var warmed = false
+                    var sampledAt = 0.0
                     while !warmed || CACurrentMediaTime() - start < 3 {
                         let now = CACurrentMediaTime()
                         if !warmed && now - start >= 1 {
@@ -677,6 +806,13 @@ extension NetworkPlaybackTests {
                         autoreleasepool {
                             renderer.sync(with: model)
                             view.draw()
+                        }
+                        if let timing = model.currentMotion, timing.sampledAt != sampledAt {
+                            sampledAt = timing.sampledAt
+                            if timing.interval >= 1 {
+                                let row = "BUDGET \(id) \(timing.diagnostics) inputs=\(timing.inputs) synth=\(timing.frames.generated) gpuMs=\((timing.frames.gpu.mean ?? 0) * 1000) drops=\(timing.mpvDrops)\n"
+                                FileHandle.standardOutput.write(Data(row.utf8))
+                            }
                         }
                         next = max(next + 1.0 / cadence, CACurrentMediaTime() + 0.0005)
                         try await Task.sleep(for: .seconds(max(0.0005, next - CACurrentMediaTime())))
@@ -696,12 +832,13 @@ extension NetworkPlaybackTests {
                     let details = "image=\(picture.plan.engine.rawValue) strength=\(measurement(picture.plan.strength)) " +
                         "lines=\(picture.plan.lineArt) scale=\(picture.plan.scale) load=\(picture.load) " +
                         "scalers=\(picture.scalerCreations) cadence=\(Int(cadence)) processingMs=\(measurement(cost))"
+                    let motion = try XCTUnwrap(model.currentMotion)
                     let line = "MATRIX \(id) input=\(measurement(actual)) synth=\(measurement(generated)) " +
                         "completed=\(measurement(completed)) gpuMs=\(measurement(gpu)) avPeakMs=\(measurement(peakAV)) " +
                         "drops=\(drops.map(String.init) ?? "N/A") decoderDrops=\(model.metrics.decoderDrops.map(String.init) ?? "N/A") " +
                         "cacheSec=\(measurement(model.metrics.bufferSeconds)) footprintMiB=\(try XCTUnwrap(physicalFootprint())) " +
                         "metalMiB=\(device.currentAllocatedSize >> 20) metalFXFrames=\(final.metalFX - initial.metalFX) " +
-                        "warpFrames=\(final.warp - initial.warp) output=\(final.width)x\(final.height) \(details)\n"
+                        "warpFrames=\(final.warp - initial.warp) output=\(final.width)x\(final.height) \(details) \(motion.diagnostics)\n"
                     FileHandle.standardOutput.write(Data(line.utf8))
                     XCTAssertGreaterThan(actual, 0, id)
                     XCTAssertGreaterThan(completed, 0, id)
@@ -709,7 +846,27 @@ extension NetworkPlaybackTests {
                     XCTAssertEqual(model.retryAttempt, 0, id)
                     XCTAssertNil(model.playbackErrorMessage, id)
                     XCTAssertGreaterThan(model.mpv.playbackTime, 2, id)
-                    if !effects.contains("fi") { XCTAssertEqual(generated, 0, id) }
+                    if descriptor[1] == 60 && (automatic || effects == "off" || effects == "fi") {
+                        // The renderer must not lose a large fraction of 60 fps inputs
+                        // when source and display cadences align at an unlucky phase.
+                        XCTAssertGreaterThan(actual, 55, id)
+                    }
+                    if mode == "targets" {
+                        let fps = Double(descriptor[1])
+                        let expected = MotionPlan(mode: selection, nominalFPS: fps, displayHz: hz)
+                        XCTAssertEqual(motion.plan.targetFPS, expected.targetFPS, accuracy: 0.2, id)
+                        XCTAssertGreaterThan(actual, fps * 0.94, id)
+                        XCTAssertLessThanOrEqual(generated, expected.targetFPS - fps + 1, id)
+                        if expected.enabled {
+                            XCTAssertGreaterThan(generated, (expected.targetFPS - fps) * 0.8, id)
+                        }
+                        XCTAssertLessThan(try XCTUnwrap(peakAV, id), 100, id)
+                    }
+                    if !effects.contains("fi") || descriptor[1] >= Int(cadence) {
+                        XCTAssertEqual(generated, 0, id)
+                        XCTAssertEqual(motion.flow.requests, 0, id)
+                        XCTAssertEqual(model.mpv.interpolationDelay, 0, accuracy: 0.002, id)
+                    }
                     if automatic {
                         let size = PixelSize(descriptor[0] * 16 / 9, descriptor[0])
                         XCTAssertEqual(picture.input, size, id)
@@ -853,7 +1010,17 @@ extension NetworkPlaybackTests {
         defer { model.closeMedia(); model.mpv.shutdown() }
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let frames = GPUFrames()
-        let renderer = Renderer(device: device, playerViewModel: model) { frames.record($0) }
+        let renderer = Renderer(device: device, playerViewModel: model,
+                                observePresentation: { frames.presented($0) }, observeFrame: { frames.record($0) })
+        // Mirror SwiftUI's publication of changes to mpv metrics during the
+        // test. Neither the native window nor the test polls on draw.
+        let updates = Task { @MainActor in
+            while !Task.isCancelled {
+                renderer.sync(with: model)
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
+        defer { updates.cancel() }
         let draws = WindowDraws(renderer)
         let view = VideoSurface(frame: CGRect(x: 0, y: 0, width: 800, height: 450), device: device)
         view.renderer = renderer
@@ -888,7 +1055,7 @@ extension NetworkPlaybackTests {
         model.imageMode = automatic ? .auto : .neural
         model.enhancementStrength = automatic ? 0.65 : 0.6
         model.resolutionMode = automatic ? .auto : .x15
-        model.frameInterpolationMultiplier = 2
+        model.motionMode = automatic ? .auto : .x2
         let file = URL(fileURLWithPath: try XCTUnwrap(env["SRV_TEST_PLAYBACK_FILE"]))
             .deletingLastPathComponent().appendingPathComponent("continuous.mp4")
         let sources = [try MediaSource(file: file), try MediaSource(network: base + "/continuous.mp4")]
@@ -964,7 +1131,15 @@ extension NetworkPlaybackTests {
                     "output=\(final.width)x\(final.height) image=\(picture.plan.engine.rawValue) " +
                     "strength=\(picture.plan.strength) scale=\(picture.plan.scale) load=\(picture.load) " +
                     "lines=\(picture.plan.lineArt) scalers=\(picture.scalerCreations) compare=\(model.compareMode) processingMs=\(cost)"
-                print("WINDOW \(source.kind.rawValue) \(role) layout=\(modeName) mode=\(mode.pixelWidth)x\(mode.pixelHeight) maxHz=\(screen.maximumFramesPerSecond) backing=\(screen.backingScaleFactor) drawable=\(Int(size.width))x\(Int(size.height)) input=\(rate(inputs)) synth=\(rate(synth)) completed=\(rate(completed)) presented=\(rate(shown)) skippedCallbacks=\(skipped) gpuMs=\(gpu) avMs=\(av) \(details)")
+                let motion = try XCTUnwrap(model.currentMotion)
+                let real = final.realPresentations - initial.realPresentations
+                let generated = final.syntheticPresentations - initial.syntheticPresentations
+                let repeated = final.repeatedPresentations - initial.repeatedPresentations
+                let breakdown = "shownInputs=\(rate(real)) shownGenerated=\(rate(generated)) shownRepeats=\(rate(repeated)) " +
+                    "metalFXFrames=\(final.metalFX - initial.metalFX) warpFrames=\(final.warp - initial.warp)"
+                XCTAssertLessThanOrEqual(abs(shown - real - generated - repeated), 2)
+                XCTAssertLessThanOrEqual(generated, synth + 3)
+                print("WINDOW \(source.kind.rawValue) \(role) layout=\(modeName) mode=\(mode.pixelWidth)x\(mode.pixelHeight) maxHz=\(screen.maximumFramesPerSecond) backing=\(screen.backingScaleFactor) drawable=\(Int(size.width))x\(Int(size.height)) input=\(rate(inputs)) synth=\(rate(synth)) completed=\(rate(completed)) presented=\(rate(shown)) skippedCallbacks=\(skipped) gpuMs=\(gpu) avMs=\(av) \(details) \(breakdown) \(motion.diagnostics)")
                 XCTAssertEqual(view.convertToBacking(view.bounds).size, size)
                 XCTAssertEqual(model.mpv.latestFrame?.generation, generation)
                 XCTAssertEqual(model.retryAttempt, 0)
@@ -976,11 +1151,18 @@ extension NetworkPlaybackTests {
                     XCTAssertEqual(sourceFPS, requestedFPS, accuracy: 0.01)
                     let expected = PicturePlan.resolve(model.pictureRequest, source: picture.input, canvas: canvas,
                                                        fullScreen: fullscreen, fps: sourceFPS,
-                                                       load: picture.load, metalFX: MTLFXSpatialScalerDescriptor.supportsDevice(device),
+                                                       load: picture.load, motionLoad: motion.level, metalFX: MTLFXSpatialScalerDescriptor.supportsDevice(device),
                                                        lineArt: picture.plan.lineArt)
                     XCTAssertEqual(picture.plan, expected)
                     XCTAssertEqual(PixelSize(final.width, final.height), expected.output(for: picture.input))
-                    XCTAssertGreaterThan(synth, 0)
+                    let capable = MotionPlan(mode: .auto, nominalFPS: sourceFPS, displayHz: motion.screenHz)
+                    if capable.enabled {
+                        XCTAssertGreaterThan(synth, 0)
+                    } else {
+                        XCTAssertEqual(synth, 0)
+                        XCTAssertEqual(motion.flow.requests, 0)
+                        XCTAssertEqual(model.mpv.interpolationDelay, 0)
+                    }
                     XCTAssertLessThan(abs(try XCTUnwrap(data.avSync)), 0.1)
                 } else {
                     XCTAssertEqual(final.height, 1080)
@@ -988,6 +1170,64 @@ extension NetworkPlaybackTests {
                 XCTAssertGreaterThan(inputs, 0)
                 XCTAssertGreaterThan(shown, 0, "Window visible: \(panel.occlusionState.contains(.visible)), zero timestamps: \(skipped)")
                 XCTAssertGreaterThan(model.mpv.playbackTime - position, 2)
+                if automatic, sourceFPS == 60, motion.screenHz >= 60 {
+                    // The same video, screen and comparison at a 60 Hz draw
+                    // cadence. Verify real 1:1 presentations after detaching
+                    // the receiver. Do not change the physical display mode.
+                    model.motionMode = .off
+                    view.preferredFramesPerSecond = 60
+                    renderer.sync(with: model)
+                    // An occluded CAMetalLayer can finish 60 GPU commands
+                    // per second without presenting a single frame. Recheck
+                    // visibility after the refresh-rate transition as well.
+                    let prior = draws.counter.counts.shown
+                    func surfaceState() -> String {
+                        "visible=\(panel.occlusionState.contains(.visible)) activeSpace=\(panel.isOnActiveSpace) " +
+                        "sameScreen=\(panel.screen == screen) fullscreen=\(panel.styleMask.contains(.fullScreen))"
+                    }
+                    do {
+                        try await waitFor("visible source-only timing on \(role)", timeout: 10) {
+                            model.currentMotion?.mode == .off && model.mpv.interpolationDelay == 0 &&
+                            panel.screen == screen && panel.occlusionState.contains(.visible) &&
+                            draws.counter.counts.shown > prior
+                        }
+                    } catch {
+                        print("SOURCE60 unavailable \(role) \(surfaceState())")
+                        throw error
+                    }
+                    try await Task.sleep(for: .seconds(1.15))
+                    let baseline = draws.counter.counts, before = frames.snapshot, then = CACurrentMediaTime()
+                    let startState = surfaceState()
+                    try await Task.sleep(for: .seconds(3))
+                    let after = frames.snapshot, seconds = CACurrentMediaTime() - then
+                    let callbacks = draws.counter.counts
+                    let shown = callbacks.shown - baseline.shown
+                    let zero = callbacks.skipped - baseline.skipped
+                    let accounted = after.realPresentations - before.realPresentations
+                        + (after.repeatedPresentations - before.repeatedPresentations)
+                        + (after.syntheticPresentations - before.syntheticPresentations)
+                    let visibility = "\(startState) → \(surfaceState()), shown=\(shown), zero=\(zero)"
+                    XCTAssertTrue(panel.screen == screen && panel.occlusionState.contains(.visible), visibility)
+                    XCTAssertLessThanOrEqual(abs(shown - accounted), 2, visibility)
+                    let real = Double(after.realPresentations - before.realPresentations) / seconds
+                    let repeats = Double(after.repeatedPresentations - before.repeatedPresentations) / seconds
+                    let picked = Double(after.inputs - before.inputs) / seconds
+                    let synth = after.syntheticPresentations - before.syntheticPresentations
+                    let clock = try XCTUnwrap(model.currentMotion)
+                    func fmt(_ n: Double) -> String { String(format: "%.2f", n) }
+                    let stats = "input=\(fmt(picked)) shownInputs=\(fmt(real)) repeated=\(fmt(repeats)) shownSynthCount=\(synth)"
+                    print("SOURCE60 \(source.kind.rawValue) \(role) layout=\(modeName) height=\(picture.input.height) \(stats) \(clock.diagnostics) shownCount=\(shown) zeroCount=\(zero) \(surfaceState())")
+                    XCTAssertGreaterThan(picked, 55, visibility)
+                    XCTAssertGreaterThan(real, 54, visibility)
+                    XCTAssertEqual(synth, 0)
+                    XCTAssertEqual(after.errors, 0)
+                    XCTAssertEqual(clock.flow.requests, 0)
+                    XCTAssertEqual(model.mpv.interpolationDelay, 0)
+                    XCTAssertEqual(model.mpv.latestFrame?.generation, generation)
+                    model.motionMode = .auto
+                    view.preferredFramesPerSecond = 120
+                    renderer.sync(with: model)
+                }
                 if fullscreen {
                     XCTAssertTrue(panel.styleMask.contains(.fullScreen))
                     panel.toggleFullScreen(nil)

@@ -87,6 +87,7 @@ final class PlayerViewModel: ObservableObject {
         guard rate.isFinite, (0.25...4).contains(rate) else { return }
         mpv.setPlaybackRate(rate)
         playbackRate = rate
+        menuState.changed()
     }
 
     // MARK: Audio / subtitle track selection (the container's own streams)
@@ -140,6 +141,13 @@ final class PlayerViewModel: ObservableObject {
     /// Super Resolution / frame interpolation are actually running.
     @Published var pipelineStatus: String?
     @Published var currentPicture: PictureReadout?
+    @Published var currentMotion: MotionReadout? {
+        didSet {
+            if oldValue?.nominalFPS != currentMotion?.nominalFPS || oldValue?.screenHz != currentMotion?.screenHz {
+                menuState.changed()
+            }
+        }
+    }
 
     // Comparison is transient. It never changes the media, mpv clock,
     // interpolation schedule, saved preferences or export configuration.
@@ -241,14 +249,17 @@ final class PlayerViewModel: ObservableObject {
         PictureRequest(image: imageMode, scale: resolutionMode, strength: enhancementStrength)
     }
 
-    /// AI Frame Interpolation smoothing multiplier: 1 = off, 2 = one
-    /// synthesized in-between frame per real pair (native MetalFX), 3 = two
-    /// synthesized frames per real pair (custom warp fallback).
-    @Published var frameInterpolationMultiplier: Int = 1 {
+    @Published var motionMode: MotionMode = .off {
         didSet {
-            preferences.set(frameInterpolationMultiplier, .frameInterpolationMultiplier)
-            if oldValue != frameInterpolationMultiplier { menuState.changed() }
+            preferences.set(motionMode.rawValue, .motionMode)
+            if oldValue != motionMode { menuState.changed() }
         }
+    }
+
+    /// Compatibility with the original manual controls and saved 1/2/3 preference.
+    var frameInterpolationMultiplier: Int {
+        get { motionMode == .off ? 1 : motionMode == .x3 ? 3 : 2 }
+        set { motionMode = MotionMode(multiplier: newValue) }
     }
 
     /// Set by `Renderer` if MetalFX spatial scaling is unsupported on this GPU.
@@ -379,7 +390,7 @@ final class PlayerViewModel: ObservableObject {
     /// Keys + typed accessors for the settings that persist across launches.
     private enum Key: String {
         case imageEnhancementEnabled, enhancementEngine, enhancementStrength
-        case superResolutionEnabled, upscaleFactor, scaleMode, frameInterpolationMultiplier
+        case superResolutionEnabled, upscaleFactor, scaleMode, frameInterpolationMultiplier, motionMode
         case volume, subtitleLanguage
     }
 
@@ -425,7 +436,9 @@ final class PlayerViewModel: ObservableObject {
         } else if preferences.has(.upscaleFactor) {
             upscaleFactor = preferences.double(.upscaleFactor)
         }
-        if preferences.has(.frameInterpolationMultiplier) {
+        if let saved = preferences.string(.motionMode), let mode = MotionMode(rawValue: saved) {
+            motionMode = mode
+        } else if preferences.has(.frameInterpolationMultiplier) {
             let saved = preferences.integer(.frameInterpolationMultiplier)
             if (1...3).contains(saved) { frameInterpolationMultiplier = saved }
         }
@@ -821,6 +834,7 @@ final class PlayerViewModel: ObservableObject {
         mpv.stop()
         pipelineStatus = nil
         currentPicture = nil
+        currentMotion = nil
         embeddedSubtitleText = ""
         metrics = PlaybackMetrics()
         guard source.isStream, shouldRetry, let delay = settings.retryDelay(after: retryAttempt) else {
@@ -886,6 +900,7 @@ final class PlayerViewModel: ObservableObject {
         embeddedSubtitleText = ""
         pipelineStatus = nil
         currentPicture = nil
+        currentMotion = nil
         currentTime = 0
         duration = 0
         playbackErrorMessage = nil
@@ -1169,7 +1184,8 @@ final class PlayerViewModel: ObservableObject {
             durationLimitSeconds: durationLimit,
             // Export the audio track the user selected in the Audio picker.
             audioTrackIndex: selectedAudioStreamIndex,
-            automaticScale: resolutionMode == .auto
+            automaticScale: resolutionMode == .auto,
+            motionMode: motionMode
         )
         let exporter = VideoExporter()
         videoExporter = exporter

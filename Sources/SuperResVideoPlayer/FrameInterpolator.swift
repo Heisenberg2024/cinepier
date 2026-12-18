@@ -38,12 +38,15 @@ final class FrameInterpolator {
 
     private var configuredWidth = 0
     private var configuredHeight = 0
+    private var requestedGrid = SIMD2<Int>.zero
+    var motionWidth: Int? { interpolator?.inputWidth }
 
     // The first two outputs of a new instance and three after a reset
     // were input copies on M3 Max. Both callers warp during that interval.
     private weak var lastInput: MTLTexture?
     private var lastSerial: UInt64?
     private var hasEncoded = false
+    private(set) var encodedPasses: UInt64 = 0
     private var warmupRemaining = 0
 
     func resetHistory() {
@@ -70,32 +73,50 @@ final class FrameInterpolator {
         serials: (previous: UInt64, current: UInt64)? = nil,
         deltaTime: Double,
         clearDepthPipeline: MTLComputePipelineState,
+        captionPipeline: MTLComputePipelineState? = nil,
+        compactMotion: Bool = false,
         commandBuffer: MTLCommandBuffer
     ) -> MTLTexture? {
         guard isSupported else { return nil }
 
-        guard previous.width == current.width, previous.height == current.height else { return nil }
-        if interpolator == nil || configuredWidth != current.width || configuredHeight != current.height {
+        guard previous.width == current.width, previous.height == current.height,
+              previous.pixelFormat == pixelFormat, current.pixelFormat == pixelFormat,
+              motionTexture.pixelFormat == .rg32Float else { return nil }
+        let color = SIMD2(current.width, current.height)
+        let grid = compactMotion ? SIMD2(motionTexture.width, motionTexture.height) : color
+        if interpolator == nil || configuredWidth != current.width || configuredHeight != current.height ||
+            grid != requestedGrid {
             resetHistory()
-            guard configure(width: current.width, height: current.height,
-                            clearDepthPipeline: clearDepthPipeline, commandBuffer: commandBuffer) else {
+            let compact = grid != color && configure(width: current.width, height: current.height,
+                                                      grid: grid, clearDepthPipeline: clearDepthPipeline,
+                                                      commandBuffer: commandBuffer)
+            guard compact || configure(width: current.width, height: current.height, grid: color,
+                                        clearDepthPipeline: clearDepthPipeline, commandBuffer: commandBuffer) else {
                 isSupported = false
                 return nil
             }
+            // Cache a rejected grid too, to avoid retrying an unsupported
+            // descriptor for every pair of the same dimensions.
+            requestedGrid = grid
         }
 
-        guard let interpolator, let depthTexture, let outputTexture else { return nil }
+        guard let interpolator, let depthTexture, let outputTexture,
+              current.usage.isEmpty || current.usage.isSuperset(of: interpolator.colorTextureUsage),
+              previous.usage.isEmpty || previous.usage.isSuperset(of: interpolator.colorTextureUsage)
+        else { resetHistory(); return nil }
 
         interpolator.colorTexture = current
         interpolator.prevColorTexture = previous
-        if motionTexture.width == current.width && motionTexture.height == current.height {
+        if motionTexture.width == interpolator.inputWidth && motionTexture.height == interpolator.inputHeight,
+           motionTexture.usage.isEmpty || motionTexture.usage.isSuperset(of: interpolator.motionTextureUsage) {
             interpolator.motionTexture = motionTexture
         } else {
-            // Small motion/depth descriptors blurred moving edges on M3 Max.
-            // Expand vectors on the same GPU queue and scale their units below.
+            // Full input grid or different required texture usage. Resample
+            // on the same GPU queue, and scale the displacement units below.
             if expandedMotion == nil {
                 let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .rg32Float, width: current.width, height: current.height, mipmapped: false)
+                    pixelFormat: .rg32Float, width: interpolator.inputWidth, height: interpolator.inputHeight,
+                    mipmapped: false)
                 descriptor.storageMode = .private
                 descriptor.usage = interpolator.motionTextureUsage.union([.shaderRead, .shaderWrite])
                 expandedMotion = device.makeTexture(descriptor: descriptor)
@@ -108,9 +129,10 @@ final class FrameInterpolator {
         interpolator.outputTexture = outputTexture
 
         // Vision gives forward displacement in motion-field pixels.
-        // MetalFX consumes backward displacement in color-texture pixels.
-        interpolator.motionVectorScaleX = -Float(current.width) / Float(motionTexture.width)
-        interpolator.motionVectorScaleY = -Float(current.height) / Float(motionTexture.height)
+        // Scale to the *configured input grid*. Multiplying by the color
+        // size for a smaller grid blurs narrow moving features on M3 Max.
+        interpolator.motionVectorScaleX = -Float(interpolator.inputWidth) / Float(motionTexture.width)
+        interpolator.motionVectorScaleY = -Float(interpolator.inputHeight) / Float(motionTexture.height)
 
         // If Vision missed a deadline, the last submitted color texture
         // may no longer be the previous member of this pair.
@@ -137,6 +159,7 @@ final class FrameInterpolator {
         interpolator.isDepthReversed = false
 
         interpolator.encode(commandBuffer: commandBuffer)
+        encodedPasses &+= 1
         if !continuous { warmupRemaining = hasEncoded ? 3 : 2 }
         lastInput = current
         lastSerial = serials?.current
@@ -145,10 +168,20 @@ final class FrameInterpolator {
             warmupRemaining -= 1
             return nil
         }
+        if let captionPipeline, let encoder = commandBuffer.makeComputeCommandEncoder() {
+            encoder.setComputePipelineState(captionPipeline)
+            encoder.setTexture(previous, index: 0)
+            encoder.setTexture(current, index: 1)
+            encoder.setTexture(outputTexture, index: 2)
+            let rows = current.height - current.height * 60 / 100
+            let groups = MTLSize(width: (current.width + 15) / 16, height: (rows + 15) / 16, depth: 1)
+            encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: .init(width: 16, height: 16, depth: 1))
+            encoder.endEncoding()
+        }
         return outputTexture
     }
 
-    private func configure(width: Int, height: Int,
+    private func configure(width: Int, height: Int, grid: SIMD2<Int>,
                            clearDepthPipeline: MTLComputePipelineState, commandBuffer: MTLCommandBuffer) -> Bool {
         guard MTLFXFrameInterpolatorDescriptor.supportsDevice(device) else {
             print("SuperResVideoPlayer: MetalFX Frame Interpolator is not supported on this GPU/OS. Frame interpolation will be limited to the custom warp fallback.")
@@ -156,8 +189,8 @@ final class FrameInterpolator {
         }
 
         let descriptor = MTLFXFrameInterpolatorDescriptor()
-        descriptor.inputWidth = width
-        descriptor.inputHeight = height
+        descriptor.inputWidth = grid.x
+        descriptor.inputHeight = grid.y
         descriptor.outputWidth = width
         descriptor.outputHeight = height
         descriptor.colorTextureFormat = pixelFormat
@@ -165,13 +198,15 @@ final class FrameInterpolator {
         descriptor.motionTextureFormat = .rg32Float
         descriptor.outputTextureFormat = pixelFormat
 
-        guard let newInterpolator = descriptor.makeFrameInterpolator(device: device) else {
+        guard let newInterpolator = descriptor.makeFrameInterpolator(device: device),
+              newInterpolator.inputWidth == grid.x, newInterpolator.inputHeight == grid.y,
+              newInterpolator.outputWidth == width, newInterpolator.outputHeight == height else {
             print("SuperResVideoPlayer: failed to create MTLFXFrameInterpolator.")
             return false
         }
 
         let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .r32Float, width: width, height: height, mipmapped: false
+            pixelFormat: .r32Float, width: grid.x, height: grid.y, mipmapped: false
         )
         depthDescriptor.usage = newInterpolator.depthTextureUsage.union(.shaderWrite)
         depthDescriptor.storageMode = .private
@@ -180,7 +215,7 @@ final class FrameInterpolator {
         let outputDescriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: pixelFormat, width: width, height: height, mipmapped: false
         )
-        outputDescriptor.usage = newInterpolator.outputTextureUsage.union(.shaderRead)
+        outputDescriptor.usage = newInterpolator.outputTextureUsage.union([.shaderRead, .shaderWrite])
         outputDescriptor.storageMode = .private
         guard let newOutputTexture = device.makeTexture(descriptor: outputDescriptor) else { return false }
 
@@ -192,8 +227,8 @@ final class FrameInterpolator {
             encoder.setTexture(newDepthTexture, index: 0)
             let threadsPerGroup = MTLSize(width: 16, height: 16, depth: 1)
             let groups = MTLSize(
-                width: (width + threadsPerGroup.width - 1) / threadsPerGroup.width,
-                height: (height + threadsPerGroup.height - 1) / threadsPerGroup.height,
+                width: (grid.x + threadsPerGroup.width - 1) / threadsPerGroup.width,
+                height: (grid.y + threadsPerGroup.height - 1) / threadsPerGroup.height,
                 depth: 1
             )
             encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threadsPerGroup)

@@ -50,6 +50,33 @@ final class PictureSettingsTests: XCTestCase {
         XCTAssertEqual(model.resolutionMode, .off)
     }
 
+    func testMotionMigrationTargetPersistenceAndDisabledChoices() async throws {
+        let store = try defaults()
+        store.set(3, forKey: "frameInterpolationMultiplier")
+        do {
+            let model = PlayerViewModel(store: store)
+            defer { model.mpv.shutdown() }
+            XCTAssertEqual(model.motionMode, .x3)
+            model.motionMode = .fps90
+            XCTAssertTrue(model.hasEffects)
+        }
+        let restored = PlayerViewModel(store: store)
+        defer { restored.mpv.shutdown() }
+        XCTAssertEqual(restored.motionMode, .fps90)
+        restored.disableAllEffects()
+        XCTAssertEqual(restored.motionMode, .off)
+        XCTAssertFalse(restored.hasEffects)
+        let options = PictureOptions.motion(restored, sourceFPS: 24, displayHz: 60)
+        XCTAssertEqual(options.choices.filter { $0.enabled }.map(\.value), [.off, .auto, .x2, .fps48, .fps60])
+        options.select(.fps120)
+        XCTAssertEqual(restored.motionMode, .off)
+        options.select(.fps60)
+        XCTAssertEqual(restored.motionMode, .fps60)
+        let capped = PictureOptions.motion(restored, sourceFPS: 60, displayHz: 60)
+        XCTAssertFalse(capped.choices.contains { $0.enabled && $0.value != .off })
+        XCTAssertTrue(capped.choices.filter { !$0.enabled }.allSatisfy { $0.help != nil })
+    }
+
     func testSegmentsRejectUnavailableMaxAndFollowExternalChanges() async throws {
         let model = PlayerViewModel(store: try defaults())
         defer { model.mpv.shutdown() }

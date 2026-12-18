@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Adaptive motion and frame timing
+
+- Added Auto and 48/60/90/120 fps motion targets alongside Off, 2× and 3×.
+  The player adapts to the active screen, speed, GPU deadlines, optical
+  flow, source gaps and system pressure. Existing motion settings migrate.
+- Added a three-frame timed input window, early Vision preparation,
+  bounded queueing and one-frame audio compensation while drawing.
+  Stale results are retired at seeks and source changes. At matching
+  rates, timed Metal presentation protects source frames against jitter.
+  Paused seeks and rapid file switches keep the correct first picture.
+- Added hard-cut protection to playback and export, motion-confidence
+  checks and static caption protection. High-rate UHD can use a compact
+  MetalFX motion grid. Repeated native overruns switch to Warp.
+- Added a frame timing popover and tests distinguishing real, generated,
+  presented and repeated pictures, plus loopback stress and display checks.
+
 ### Adaptive picture and comparison
 
 - Added independent Auto choices for image enhancement and MetalFX scaling.
