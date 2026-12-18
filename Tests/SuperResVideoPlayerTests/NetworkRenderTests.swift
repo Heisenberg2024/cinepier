@@ -1,4 +1,6 @@
 import Darwin
+import SwiftUI
+import Combine
 import MetalKit
 import MetalFX
 import XCTest
@@ -1022,20 +1024,21 @@ final class DisplayTransitions: NSObject, NSWindowDelegate {
 }
 
 extension NetworkPlaybackTests {
-    /// The window test uses a non-activating panel. The separate fullscreen
-    /// command opts into a temporary native fullscreen Space per display.
+    /// By default use a non-activating panel. The fullscreen and player
+    /// variants temporarily activate a native window on each display.
     func testWindowAcrossDisplays() async throws {
         let env = ProcessInfo.processInfo.environment
-        guard let modeName = env["SRV_WINDOW_TEST"], ["window", "fullscreen"].contains(modeName) else {
+        guard let modeName = env["SRV_WINDOW_TEST"], ["window", "fullscreen", "player"].contains(modeName) else {
             throw XCTSkip("Opt in with python3 script/test-network.py --displays")
         }
         let base = try server()
         let fullscreen = modeName == "fullscreen"
+        let interactive = fullscreen || modeName == "player"
         let autoHeight = env["SRV_AUTO_HEIGHT"].flatMap(Int.init)
         let automatic = autoHeight != nil
         let app = NSApplication.shared
         let originalPolicy = app.activationPolicy()
-        if fullscreen {
+        if interactive {
             guard app.setActivationPolicy(.regular) else { throw XCTSkip("No interactive login session") }
         }
         // SwiftPM runs XCTest without an AppKit event loop. Both panels
@@ -1043,7 +1046,7 @@ extension NetworkPlaybackTests {
         let transitions = DisplayTransitions()
         var events: Task<Void, Never>?
         if !app.isRunning {
-            if fullscreen { app.finishLaunching() }
+            if interactive { app.finishLaunching() }
             events = Task { @MainActor in
                 while !Task.isCancelled {
                     while let event = app.nextEvent(matching: .any, until: .distantPast, inMode: .default, dequeue: true) {
@@ -1056,12 +1059,15 @@ extension NetworkPlaybackTests {
         }
         defer {
             events?.cancel()
-            if fullscreen { _ = app.setActivationPolicy(originalPolicy) }
+            if interactive { _ = app.setActivationPolicy(originalPolicy) }
         }
         let screens = NSScreen.screens
         guard let first = screens.first else { throw XCTSkip("No active window server") }
         let model = try makeModel()
         defer { model.closeMedia(); model.mpv.shutdown() }
+        if modeName == "player" {
+            return try await verifyPlayerWindow(model, base: base, screens: screens)
+        }
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let frames = GPUFrames()
         let renderer = Renderer(device: device, playerViewModel: model,
@@ -1345,5 +1351,86 @@ extension NetworkPlaybackTests {
         XCTAssertFalse(model.previewOriginal)
         try send(.keyUp)
         print("KEY V down, release, menu cancellation and repeat suppression verified")
+    }
+
+    /// An MTKView-only window cannot detect redraw storms caused by
+    /// publishing unchanged mpv state to the entire SwiftUI control tree.
+    private func verifyPlayerWindow(_ model: PlayerViewModel, base: String, screens: [NSScreen]) async throws {
+        let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 900),
+                             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.title = "SuperResVideoPlayer — Controls test"
+        // The test owns a fixed content rect. A bare NSHostingView otherwise
+        // asks for window size extrema on every slider tick, unlike the
+        // window managed by SwiftUI's WindowGroup. Keep all controls live.
+        let host = NSHostingView(rootView: ContentView(playerViewModel: model))
+        host.sizingOptions = []
+        panel.contentView = host
+        defer {
+            panel.orderOut(nil)
+            panel.contentView = nil
+            panel.close()
+        }
+        model.imageMode = .auto
+        model.resolutionMode = .auto
+        model.motionMode = .auto
+        let path = try XCTUnwrap(ProcessInfo.processInfo.environment["SRV_TEST_PLAYBACK_FILE"])
+        let file = URL(fileURLWithPath: path).deletingLastPathComponent().appendingPathComponent("continuous.mp4")
+        for source in [try MediaSource(file: file), try MediaSource(network: base + "/continuous.mp4")] {
+            model.load(source, remember: false)
+            for screen in screens {
+                let number = try XCTUnwrap(screen.deviceDescription[.init("NSScreenNumber")] as? NSNumber)
+                let role = CGDisplayIsBuiltin(number.uint32Value) != 0 ? "internal" : "external"
+                let bounds = screen.visibleFrame
+                panel.setFrameOrigin(NSPoint(x: bounds.midX - panel.frame.width / 2,
+                                             y: bounds.midY - panel.frame.height / 2))
+                NSApplication.shared.activate(ignoringOtherApps: true)
+                panel.makeKeyAndOrderFront(nil)
+                let id = "\(source.kind.rawValue) \(role)"
+                let warm = CACurrentMediaTime() + 3
+                try await waitFor("visible controls on \(id)", timeout: 12) {
+                    model.isPlaying && panel.screen == screen && panel.occlusionState.contains(.visible)
+                        && (model.currentMotion?.sampledAt ?? 0) > warm
+                }
+                var last = try XCTUnwrap(model.currentMotion).sampledAt
+                var samples: [MotionReadout] = []
+                var subtitleChanges = 0
+                let subtitles = model.$embeddedSubtitleText.dropFirst().sink { _ in subtitleChanges += 1 }
+                defer { subtitles.cancel() }
+                try await waitFor("eight full control windows on \(id)", timeout: 12) {
+                    if let sample = model.currentMotion, sample.sampledAt > last, sample.interval >= 1 {
+                        samples.append(sample)
+                        last = sample.sampledAt
+                    }
+                    return samples.count == 8
+                }
+                let duration = samples.reduce(0) { $0 + $1.interval }
+                func sum(_ count: (MotionReadout) -> Int) -> Int {
+                    samples.reduce(0) { $0 + count($1) }
+                }
+                func rate(_ count: Int) -> String { String(format: "%.2f", Double(count) / duration) }
+                let real = sum { $0.frames.presentedReal }
+                let generated = sum { $0.frames.presentedSynth }
+                let repeats = sum { $0.frames.presented - $0.frames.presentedReal - $0.frames.presentedSynth }
+                let lastSample = try XCTUnwrap(samples.last)
+                let hz = lastSample.screenHz
+                print("PLAYER \(id) hz=\(hz) seconds=\(duration) subtitleChanges=\(subtitleChanges) " +
+                      "shownInputs=\(rate(real)) shownGenerated=\(rate(generated)) shownRepeats=\(rate(repeats)) " +
+                      "metalFXFrames=\(sum { $0.frames.metalFX }) warpFrames=\(sum { $0.frames.warp }) " +
+                      "missed=\(sum { $0.missed }) mpvDrops=\(sum { $0.mpvDrops }) " +
+                      "expired=\(sum { $0.flow.expired }) zeroCount=\(sum { $0.frames.notPresented }) " +
+                      "uploadBytes=\(sum { $0.timing.uploadBytes }) poolDrops=\(lastSample.timing.surfaceDrops.map(String.init) ?? "N/A")")
+                XCTAssertEqual(model.currentPicture?.input, PixelSize(3840, 2160), id)
+                XCTAssertTrue(panel.screen == screen && panel.occlusionState.contains(.visible), id)
+                XCTAssertEqual(lastSample.mode, .auto, id)
+                XCTAssertTrue(model.subtitleTracks.isEmpty)
+                XCTAssertEqual(subtitleChanges, 0, id)
+                XCTAssertEqual(sum { $0.frames.failures }, 0, id)
+                XCTAssertEqual(sum { $0.timing.uploadBytes }, 0, id)
+                XCTAssertEqual(lastSample.timing.surfaceDrops, 0, id)
+                if hz >= 60 { XCTAssertGreaterThan(Double(real) / duration, 54, id) }
+                if hz >= 120 { XCTAssertGreaterThan(Double(generated) / duration, 50, id) }
+            }
+        }
     }
 }

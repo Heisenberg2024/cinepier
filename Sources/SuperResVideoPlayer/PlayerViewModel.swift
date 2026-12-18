@@ -544,7 +544,9 @@ final class PlayerViewModel: ObservableObject {
         mpv.onSeekableChanged = { [weak self] in self?.seekable = $0 }
         mpv.onTimeChanged = { [weak self] seconds in
             guard let self, !self.isScrubbing else { return }
-            self.currentTime = seconds
+            let followsClock = self.subtitlesEnabled && self.currentSubtitleTrackID == 0
+                && !self.displayedSubtitleCues.isEmpty
+            self.playbackClock.receive(seconds, immediate: !self.isPlaying || followsClock)
             if abs(seconds - self.lastSavedTime) >= 5 { self.saveProgress() }
         }
         mpv.onDurationChanged = { [weak self] seconds in
@@ -580,7 +582,10 @@ final class PlayerViewModel: ObservableObject {
             self.colorInfo = info
         }
         mpv.onSubtitleTextChanged = { [weak self] text in
-            self?.embeddedSubtitleText = text
+            // mpv can invalidate sub-text on every frame, even without a
+            // subtitle track. @Published invalidates the entire controls tree.
+            guard let self, self.embeddedSubtitleText != text else { return }
+            self.embeddedSubtitleText = text
         }
         mpv.onTracksChanged = { [weak self] tracks in
             guard let self else { return }
@@ -983,9 +988,7 @@ final class PlayerViewModel: ObservableObject {
                 return
             }
             if canSeek, playbackState == .finished || currentTime >= duration - 0.05 {
-                playback.setSeeking(true)
-                mpv.seek(to: 0)
-                currentTime = 0
+                seek(toSeconds: 0)
             }
             mpv.setPaused(false)
             playback.setPaused(false)
@@ -996,6 +999,7 @@ final class PlayerViewModel: ObservableObject {
         guard canSeek, seconds.isFinite else { return }
         let target = min(max(seconds, 0), duration)
         playback.setSeeking(true)
+        if !embeddedSubtitleText.isEmpty { embeddedSubtitleText = "" }
         mpv.seek(to: target)
         currentTime = target
     }

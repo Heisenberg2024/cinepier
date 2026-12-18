@@ -80,6 +80,7 @@ Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原�
 - Neural 将准确的 2×2 块均值合入锐化，省去一张纹理。MotionTimings 核算已绑定的 RGB 缓冲字节、上传回退、池满和自有中间纹理，不估算解码器、MetalFX 内部分配。
 - VideoSurface 在屏幕至少 180 Hz 且源图像至少 3840×2160 像素时用两张 drawable，其余用三张。DisplayTiming 只为有真实呈现时间及媒体目标的稳定样本提供至多 6 ms 提前量。原帧按目标时刻定时提交，插帧按显示节拍提交。DisplayTiming.pairElapsed 限制提前量，只有真实时间到期才能结束一对输入。内屏双缓冲和逐个定时提交生成帧的原型都出现实测呈现缺失。
 - 完全遮挡时停止请求 drawable 和余量轮询，音频继续。恢复后 visibilityID 重启插帧与画质采样，常规色彩修订不影响采样。隐藏换片可无后续绘制，Renderer.sync 在工作队列内获取 drawGate 后核对最新媒体与加载代次，合并并释放旧资源。禁止主线程持 settingsLock 等待 drawGate。
+- SwiftUI 完整窗口需单独验证。原先用 NONE 观察 sub-text 会让整套控件反复响应空字幕，4K60 插帧严重下降。现在 mpv 事件线程立即复制 STRING，主线程只发布变化值。MPVPlayer 在事件接收和交付时核对跳转代次，完成后重读一次字幕，避免菜单积压时闪回旧文字或丢失仍有效的同一句字幕。PlaybackClock 保存最新时间，播放中进度条通常每秒刷新约 12 次，暂停、跳转、跨整秒、拖动、生成及翻译字幕使用即时通知。用 `python3 script/test-network.py --release --player-window` 验证完整窗口，测试时保持可见。
 
 ## 第四阶段色彩
 

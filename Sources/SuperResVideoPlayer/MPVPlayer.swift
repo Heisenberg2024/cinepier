@@ -425,7 +425,9 @@ final class MPVPlayer {
         // Format NONE = "notify me it changed" without marshalling a value;
         // we re-read the whole list when it fires (see readTracks()).
         mpv_observe_property(handle, 0, "track-list", MPV_FORMAT_NONE)
-        mpv_observe_property(handle, 0, "sub-text", MPV_FORMAT_NONE)
+        // A NONE observation reports possible changes on every video
+        // tick. Let mpv compare values and send text changes directly.
+        mpv_observe_property(handle, 0, "sub-text", MPV_FORMAT_STRING)
         mpv_observe_property(handle, 0, "video-params", MPV_FORMAT_NODE)
         mpv_observe_property(handle, 0, "video-out-params", MPV_FORMAT_NODE)
 
@@ -753,8 +755,19 @@ final class MPVPlayer {
                     }
                 }
             case "sub-text":
-                let text = getPropertyString("sub-text") ?? ""
-                deliver(epoch) { $0.onSubtitleTextChanged?(text) }
+                guard let timeline = settledSeek else { return }
+                // Event storage expires at the next mpv_wait_event. Copy
+                // the observed string here. NONE means no current text.
+                let text: String
+                if property.format == MPV_FORMAT_STRING, let data = property.data,
+                   let value = data.assumingMemoryBound(to: UnsafeMutablePointer<CChar>?.self).pointee {
+                    text = String(cString: value)
+                } else {
+                    text = ""
+                }
+                deliver(epoch) { player in
+                    if player.settledSeek == timeline { player.onSubtitleTextChanged?(text) }
+                }
             case "track-list":
                 publishTracks(epoch)
             case "video-params", "video-out-params":
@@ -840,17 +853,18 @@ final class MPVPlayer {
         }
     }
 
-    private func deliverPlaybackEnd(_ epoch: UInt64) {
+    /// Events already queued for the UI can predate a newer seek in the
+    /// same file. A pending seek has no stable subtitle or EOF position.
+    private var settledSeek: UInt64? {
         stateLock.lock()
-        let generation = lastSeekGeneration
-        let busy = seeking
-        stateLock.unlock()
-        guard !busy else { return }
+        defer { stateLock.unlock() }
+        return seeking ? nil : lastSeekGeneration
+    }
+
+    private func deliverPlaybackEnd(_ epoch: UInt64) {
+        guard let timeline = settledSeek else { return }
         deliver(epoch) { player in
-            player.stateLock.lock()
-            let current = generation == player.lastSeekGeneration && !player.seeking
-            player.stateLock.unlock()
-            if current { player.onPlaybackEnded?() }
+            if player.settledSeek == timeline { player.onPlaybackEnded?() }
         }
     }
 
@@ -1044,12 +1058,13 @@ final class MPVPlayer {
         }
         if let position, position.isFinite { observedPlaybackTime = position }
         stateLock.unlock()
+        // A seek within the same cue may produce no sub-text change.
+        // Restore a snapshot even if all intermediate notifications were discarded.
+        let text = getPropertyString("sub-text") ?? ""
         let redraw = !failed && getPropertyString("pause") == "yes" ? seek.generation : nil
         deliver(seek.epoch) { player in
-            player.stateLock.lock()
-            let current = player.lastSeekGeneration == seek.generation
-            player.stateLock.unlock()
-            guard current else { return }
+            guard player.settledSeek == seek.generation else { return }
+            player.onSubtitleTextChanged?(text)
             if failed { player.onSeekableChanged?(false) }
             if let position, position.isFinite { player.onTimeChanged?(position) }
             player.onSeekingChanged?(false)
@@ -1219,11 +1234,12 @@ final class MPVPlayer {
     /// Reads mpv's current `track-list` and delivers it on the main queue.
     /// Safe to call from the event thread — the mpv client API is thread-safe.
     private func publishTracks(_ epoch: UInt64) {
+        let timeline = settledSeek
         let tracks = readTracks()
         guard let text = configureOverlay(tracks, epoch: epoch) else { return }
         deliver(epoch) {
             $0.onTracksChanged?(tracks)
-            $0.onSubtitleTextChanged?(text)
+            if let timeline, $0.settledSeek == timeline { $0.onSubtitleTextChanged?(text) }
         }
     }
 

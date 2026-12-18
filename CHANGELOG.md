@@ -12,6 +12,10 @@
   A late drawable can still use an available midpoint until its real
   playback deadline. Matching 60 fps source and draw rates keep timed
   prefetch when HDR bypasses a saved interpolation setting.
+- Stopped unchanged subtitles from redrawing the whole player on every
+  video frame. The transport updates its slider less often during playback
+  while preserving exact seek positions and subtitle timing. Added a
+  4K60 presentation test with the SwiftUI controls on screen.
 - Suspended presentation and headroom polling in fully covered windows.
   Resuming starts fresh timing samples. Replacing a video releases its
   textures even while the player stays hidden.

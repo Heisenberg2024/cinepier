@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 import CoreVideo
 import MetalKit
 import SuperResCore
@@ -29,6 +30,101 @@ final class NetworkPlaybackTests: XCTestCase {
             }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
+    }
+
+    func testPlaybackClockCoalescesProgressButKeepsExactMediaTime() {
+        let clock = PlaybackClock()
+        var changes = 0
+        let token = clock.objectWillChange.sink { changes += 1 }
+        defer { token.cancel() }
+        for frame in 1...60 {
+            let seconds = Double(frame) / 60
+            clock.receive(seconds, immediate: false, now: seconds)
+            XCTAssertEqual(clock.currentTime, seconds)
+        }
+        XCTAssertTrue((10...14).contains(changes))
+        let count = changes
+        clock.receive(1.01, immediate: false, now: 1.01)
+        XCTAssertEqual(changes, count)
+        XCTAssertEqual(clock.currentTime, 1.01)
+        // Generated/translated cues and paused positions must update now.
+        clock.receive(1.02, immediate: true, now: 1.02)
+        clock.receive(1.01, immediate: false, now: 1.03)
+        clock.receive(1.94, immediate: false, now: 1.04)
+        clock.receive(2.01, immediate: false, now: 1.05)
+        XCTAssertEqual(changes, count + 4)
+        clock.receive(2.02, immediate: false, now: 1.06)
+        XCTAssertEqual(changes, count + 4)
+        // A paused or scrubbed position may equal the last unannounced tick.
+        clock.currentTime = 2.02
+        clock.currentTime = 2.02
+        clock.currentTime = .nan
+        XCTAssertEqual(clock.currentTime, 2.02)
+        XCTAssertEqual(changes, count + 5)
+    }
+
+    func testSubtitleAfterSupersededPausedSeekWithQueuedCallbacks() async throws {
+        let base = try server()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        model.load(try MediaSource(network: base + "/clip.mp4"), remember: false)
+        try await waitFor("active text cue") {
+            model.canSeek && model.isPlaying && model.embeddedSubtitleText.contains("Overlay test")
+        }
+        let track = try XCTUnwrap(model.subtitleTracks.first?.id)
+        model.togglePlayPause()
+        try await waitFor("paused before subtitle seeks") { model.playbackState == .paused }
+        func inGap() -> Bool {
+            model.playbackState == .paused && abs(model.mpv.playbackTime - 6) < 0.2
+                && model.mpv.latestFrame != nil && model.embeddedSubtitleText.isEmpty
+        }
+        model.seek(toSeconds: 6)
+        try await waitFor("initial gap", inGap)
+        var text: [String] = []
+        let token = model.$embeddedSubtitleText.dropFirst().sink { if !$0.isEmpty { text.append($0) } }
+        defer { token.cancel() }
+        // Hold the UI delivery queue for one seek, as during menu tracking.
+        // Let mpv reach the cue, then supersede it before draining the queue.
+        func scrubWhileTracking() {
+            model.seek(toSeconds: 1)
+            let limit = ProcessInfo.processInfo.systemUptime + 2
+            while abs(model.mpv.playbackTime - 1) > 0.2 && ProcessInfo.processInfo.systemUptime < limit {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            XCTAssertEqual(model.mpv.playbackTime, 1, accuracy: 0.2)
+            Thread.sleep(forTimeInterval: 0.08)
+            model.seek(toSeconds: 6)
+        }
+        scrubWhileTracking()
+        try await waitFor("last seek wins", inGap)
+        XCTAssertEqual(text, [])
+        model.selectSubtitleTrack(0)
+        model.seek(toSeconds: 2)
+        model.selectSubtitleTrack(track)
+        try await waitFor("paused cue after reselect") {
+            model.playbackState == .paused && model.currentSubtitleTrackID == track
+                && model.subtitleText(at: model.currentTime)?.contains("Overlay test") == true
+        }
+        model.seek(toSeconds: 3)
+        try await waitFor("same cue after a seek in its interval") {
+            model.playbackState == .paused && abs(model.mpv.playbackTime - 3) < 0.2
+                && model.subtitleText(at: model.currentTime)?.contains("Overlay test") == true
+        }
+    }
+
+    func testRepeatedSubtitleRefreshPublishesOnlyChangedText() throws {
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        var updates: [String] = []
+        let token = model.$embeddedSubtitleText.dropFirst().sink { updates.append($0) }
+        defer { token.cancel() }
+        let deliver = try XCTUnwrap(model.mpv.onSubtitleTextChanged)
+        for text in ["", "第一行", "第二行", "", "第一行"] {
+            for _ in 0..<60 { deliver(text) }
+            XCTAssertEqual(model.embeddedSubtitleText, text)
+        }
+        XCTAssertEqual(updates.count, 4)
+        XCTAssertEqual(Array(updates.prefix(4)), ["第一行", "第二行", "", "第一行"])
     }
 
     func testDirectFormatsReachPixelBufferAndAudio() async throws {
@@ -109,6 +205,9 @@ final class NetworkPlaybackTests: XCTestCase {
         try await waitFor("pause") { !model.isPlaying }
         model.seek(toSeconds: 6)
         try await waitFor("seek while paused") { abs(model.mpv.playbackTime - 6) < 0.2 && model.mpv.latestFrame != nil }
+        try await waitFor("text cleared in the gap after a paused seek") {
+            model.embeddedSubtitleText.isEmpty && model.subtitleText(at: model.currentTime) == nil
+        }
         model.setPlaybackRate(1.5)
         model.togglePlayPause()
         try await waitFor("resumed clock at selected rate") {
