@@ -139,6 +139,7 @@ final class MPVPlayer {
         let entry: Int64
         let epoch: UInt64
         let source: MediaSource
+        let requiresAudio: Bool
     }
     private var session: Session? // handleLock, paired with loadfile's command result
     private var startedEntry: Int64? // event thread only
@@ -533,6 +534,13 @@ final class MPVPlayer {
             }
 
         case MPV_EVENT_FILE_LOADED:
+            if active.requiresAudio && !readTracks().contains(where: { $0.kind == .audio && $0.isSelected }) {
+                deliver(epoch) {
+                    $0.stop()
+                    $0.onError?("The separate audio stream did not load. Refresh the website link or choose another quality.")
+                }
+                return
+            }
             let fps = getDouble("container-fps") ?? 0
             stateLock.lock()
             guard epoch == loadEpoch else { stateLock.unlock(); return }
@@ -609,15 +617,15 @@ final class MPVPlayer {
         transportQueue.async { [weak self] in self?.command(["stop"]) }
     }
 
-    func load(_ source: MediaSource, headers: HTTPHeaders = HTTPHeaders()) {
+    func load(_ source: MediaSource, headers: HTTPHeaders = HTTPHeaders(), audio: MediaSource? = nil) {
         let epoch = invalidate()
         transportQueue.async { [weak self] in
             guard let self, self.isCurrent(epoch) else { return }
-            self.open(source, headers: headers, epoch: epoch)
+            self.open(source, headers: headers, audio: audio, epoch: epoch)
         }
     }
 
-    private func open(_ source: MediaSource, headers: HTTPHeaders, epoch: UInt64) {
+    private func open(_ source: MediaSource, headers: HTTPHeaders, audio: MediaSource?, epoch: UInt64) {
         handleLock.lock(); defer { handleLock.unlock() }
         stateLock.lock()
         let available = renderContext != nil && !shuttingDown
@@ -639,6 +647,17 @@ final class MPVPlayer {
                        "cache-on-disk": "no", "demuxer-max-bytes": "96MiB",
                        "demuxer-max-back-bytes": "32MiB"]
             options.merge(headers.playbackOptions) { _, value in value }
+            if let audio {
+                guard let scheme = audio.originalURL.scheme, ["http", "https"].contains(scheme) else {
+                    deliver(epoch) { $0.onError?("Unsupported external audio protocol.") }
+                    return
+                }
+                // With autoload-files=no, mpv 0.42 opens an explicit
+                // sidecar but leaves aid=no. Video-only variants have one
+                // external track. Require and verify its selection.
+                options["audio-files-append"] = audio.playbackArgument
+                options["aid"] = "1"
+            }
         }
         let values = options.flatMap { [$0.key, $0.value] }
         let strings = values.map { strdup($0) }
@@ -651,7 +670,7 @@ final class MPVPlayer {
             deliver(epoch) { $0.onError?("mpv rejected the playback request. Check the installed libmpv version.") }
             return
         }
-        session = Session(entry: entry, epoch: epoch, source: source)
+        session = Session(entry: entry, epoch: epoch, source: source, requiresAudio: audio != nil)
         setPaused(false)
     }
 

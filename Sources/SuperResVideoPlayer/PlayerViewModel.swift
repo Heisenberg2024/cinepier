@@ -276,6 +276,18 @@ final class PlayerViewModel: ObservableObject {
     private var rememberSession = false
     private var lastSavedTime = 0.0
     private var sessionHeaders = HTTPHeaders()
+    private var extractor: URL?
+    private var resolutionTask: Task<Void, Never>?
+    private var requestID = UUID()
+    private var restorePosition: Double?
+    private var restorePaused = false
+    @Published private(set) var isResolving = false
+    @Published private(set) var qualities: [WebsiteMedia.Quality] = []
+    @Published private(set) var quality = WebsiteMedia.Quality.auto
+    @Published private(set) var thumbnail: URL?
+    @Published private(set) var resolvedLive = false
+    var pendingWebsite: MediaSource?
+    deinit { resolutionTask?.cancel() }
     @Published private(set) var mediaSource: MediaSource? {
         didSet { menuState.changed() }
     }
@@ -395,10 +407,16 @@ final class PlayerViewModel: ObservableObject {
             if self.rememberSession && !self.privatePlayback {
                 self.history.opened(source, headers: self.sessionHeaders)
                 self.recent = self.history.entries
-                if self.canSeek, let seconds = self.history.resume(source, duration: self.duration) {
-                    self.seek(toSeconds: seconds)
+                if self.restorePosition == nil {
+                    self.restorePosition = self.history.resume(source, duration: self.duration)
                 }
             }
+            if self.canSeek, !self.resolvedLive, let seconds = self.restorePosition, seconds > 0 {
+                self.seek(toSeconds: seconds)
+            }
+            self.restorePosition = nil
+            if self.restorePaused { self.mpv.setPaused(true) }
+            self.restorePaused = false
         }
         mpv.onSeekableChanged = { [weak self] in self?.seekable = $0 }
         mpv.onTimeChanged = { [weak self] seconds in
@@ -583,8 +601,14 @@ final class PlayerViewModel: ObservableObject {
         history.save(mediaSource, position: finished ? 0 : currentTime, duration: duration)
     }
 
-    func load(_ source: MediaSource, headers: HTTPHeaders = HTTPHeaders(), remember: Bool = true) {
+    func load(_ source: MediaSource, headers: HTTPHeaders = HTTPHeaders(), remember: Bool = true,
+              extractor: URL? = nil, quality: WebsiteMedia.Quality = .auto) {
         guard !isExportingVideo else { return }
+        if source.kind == .websiteURL && extractor == nil {
+            pendingWebsite = source
+            showingOpenURL = true
+            return
+        }
         if source.originalURL.isFileURL && !FileManager.default.isReadableFile(atPath: source.playbackArgument) {
             playbackErrorMessage = "This file is unavailable. Check that the volume is mounted and the app can read the folder."
             return
@@ -594,7 +618,52 @@ final class PlayerViewModel: ObservableObject {
         mediaSource = source
         sessionHeaders = headers
         rememberSession = remember && !privatePlayback && headers.fields.isEmpty && PlaybackHistory.canRemember(source)
-        mpv.load(source, headers: headers)
+        if source.kind == .websiteURL, let extractor {
+            self.extractor = extractor
+            self.quality = quality
+            resolveWebsite(source, extractor: extractor, headers: headers)
+        } else {
+            mpv.load(source, headers: headers)
+        }
+    }
+
+    private func resolveWebsite(_ source: MediaSource, extractor: URL, headers: HTTPHeaders) {
+        mpv.stop()
+        isResolving = true
+        let token = requestID
+        resolutionTask = Task { @MainActor [weak self] in
+            defer {
+                if self?.requestID == token {
+                    self?.isResolving = false
+                    self?.resolutionTask = nil
+                }
+            }
+            do {
+                let media = try await YTDLPService(executable: extractor).resolve(source, headers: headers)
+                guard let self, self.requestID == token, !Task.isCancelled else { return }
+                self.qualities = media.qualities
+                self.thumbnail = media.thumbnail
+                self.resolvedLive = media.isLive
+                if media.isLive { self.rememberSession = false }
+                self.videoTitle = media.title ?? source.displayName
+                let selection = try media.select(self.quality)
+                let merged = try selection.headers.combined(with: headers, overriding: true)
+                self.mpv.load(selection.video, headers: merged, audio: selection.audio)
+            } catch {
+                guard let self, self.requestID == token, !Task.isCancelled else { return }
+                self.playbackErrorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not resolve the website."
+            }
+        }
+    }
+
+    func retryPlayback(quality newQuality: WebsiteMedia.Quality? = nil) {
+        guard let source = mediaSource, !isExportingVideo else { return }
+        let position = restorePosition ?? currentTime
+        let paused = restorePaused || (isLoaded && !isPlaying)
+        load(source, headers: sessionHeaders, remember: rememberSession, extractor: extractor,
+             quality: newQuality ?? quality)
+        restorePosition = position
+        restorePaused = paused
     }
 
     func closeMedia() {
@@ -604,6 +673,17 @@ final class PlayerViewModel: ObservableObject {
 
     private func resetMedia() {
         saveProgress()
+        requestID = UUID()
+        resolutionTask?.cancel()
+        resolutionTask = nil
+        isResolving = false
+        extractor = nil
+        qualities = []
+        thumbnail = nil
+        quality = .auto
+        resolvedLive = false
+        restorePosition = nil
+        restorePaused = false
         rememberSession = false
         lastSavedTime = 0
         sessionHeaders = HTTPHeaders()

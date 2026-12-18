@@ -12,6 +12,11 @@ struct OpenURLView: View {
     @State private var referer = ""
     @State private var custom = ""
     @State private var remember = true
+    @AppStorage("ytDlpPath") private var customPath = ""
+    @State private var executable: URL?
+    @State private var version: String?
+    @State private var checkTask: Task<Void, Never>?
+    @State private var checking = false
     @State private var mode: MediaSource.Mode = .automatic
 
     private struct Request {
@@ -73,8 +78,7 @@ struct OpenURLView: View {
             }
             .pickerStyle(.segmented)
             if valid?.source.kind == .websiteURL {
-                Text("Website playback requires yt-dlp. Choose Direct for a media stream.")
-                    .foregroundStyle(.secondary).font(.callout)
+                websiteOptions
             }
             DisclosureGroup("Advanced network options", isExpanded: $advanced) {
                 VStack(alignment: .leading, spacing: 10) {
@@ -113,19 +117,87 @@ struct OpenURLView: View {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button("Play") {
+                Button(valid?.source.kind == .websiteURL ? "Resolve & Play with yt-dlp" : "Play") {
                     guard let valid else { return }
                     dismiss()
-                    model.load(valid.source, headers: valid.headers, remember: remember)
+                    model.load(valid.source, headers: valid.headers, remember: remember,
+                               extractor: valid.source.kind == .websiteURL ? executable : nil)
                 }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
-                .disabled(valid == nil || valid?.source.kind == .websiteURL || model.isExportingVideo)
+                .disabled(valid == nil || (valid?.source.kind == .websiteURL && executable == nil) || model.isExportingVideo)
             }
         }
         .padding(24)
         .frame(width: 560)
         .fixedSize(horizontal: false, vertical: true)
-        .onAppear { focused = true }
+        .onAppear {
+            if let page = model.pendingWebsite {
+                address = page.playbackArgument
+                mode = .website
+                model.pendingWebsite = nil
+            }
+            focused = true
+        }
+        .task(id: customPath) {
+            let path = customPath
+            let url = await Task.detached { YTDLPService.locate(customPath: path) }.value
+            guard !Task.isCancelled else { return }
+            executable = url
+        }
+        .onDisappear { checkTask?.cancel() }
+    }
+
+    private var websiteOptions: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("yt-dlp").fontWeight(.semibold)
+                Text(executable?.path ?? "Not found")
+                    .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                Spacer()
+                Button("Choose…") {
+                    let panel = NSOpenPanel()
+                    panel.title = "Choose a trusted yt-dlp executable"
+                    panel.canChooseDirectories = false
+                    panel.allowsMultipleSelection = false
+                    panel.begin { result in
+                        if result == .OK, let url = panel.url { setPath(url.path) }
+                    }
+                }
+                if !customPath.isEmpty { Button("Auto Detect") { setPath("") } }
+            }
+            HStack {
+                Button(checking ? "Checking…" : "Check Version") {
+                    guard let executable else { return }
+                    checking = true
+                    checkTask = Task { @MainActor in
+                        do {
+                            let value = try await YTDLPService(executable: executable).version()
+                            if !Task.isCancelled { version = value }
+                        } catch {
+                            if !Task.isCancelled { version = "Check failed" }
+                        }
+                        if !Task.isCancelled { checking = false }
+                    }
+                }
+                .disabled(executable == nil || checking)
+                if let version { Text(version).monospacedDigit() }
+                Spacer()
+                Link("Install or Update…", destination: URL(string: "https://github.com/yt-dlp/yt-dlp/wiki/Installation")!)
+            }
+            Text("Homebrew users can run brew install yt-dlp or brew upgrade yt-dlp. Website playback runs the selected tool and its local helpers without browser cookies.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func setPath(_ path: String) {
+        guard path != customPath else { return }
+        checkTask?.cancel()
+        version = nil
+        checking = false
+        executable = nil
+        customPath = path
     }
 }

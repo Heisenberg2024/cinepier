@@ -175,4 +175,49 @@ final class NetworkPlaybackTests: XCTestCase {
         try await waitFor("clean headers") { error != nil || player.latestFrame != nil }
         XCTAssertNil(error)
     }
+
+    func testSeparateAudioURLAndWebsiteResolutionPipeline() async throws {
+        let base = try server()
+        let model = try testModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        guard let path = YTDLPService.locate(customPath: "") else { throw XCTSkip("Requires optional yt-dlp") }
+        let website = try MediaSource(network: base + "/page.html", mode: .website)
+        model.load(website)
+        XCTAssertTrue(model.showingOpenURL, "An external tool must not run silently")
+        model.showingOpenURL = false
+        model.load(website, extractor: path)
+        XCTAssertTrue(model.isResolving)
+        try await waitFor("resolved website", timeout: 15) { model.mpv.latestFrame != nil || model.playbackErrorMessage != nil }
+        XCTAssertNil(model.playbackErrorMessage)
+        XCTAssertEqual(model.mediaSource?.originalURL, website.originalURL)
+        XCTAssertEqual(model.recent.first?.source.kind, .websiteURL)
+        XCTAssertTrue(model.audioTracks.contains { $0.isSelected })
+        XCTAssertTrue(model.videoTitle.contains("Loopback"))
+        model.load(try MediaSource(network: base + "/stall", mode: .website), extractor: path)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        model.load(try MediaSource(network: base + "/clip.webm"))
+        try await waitFor("source after cancelling resolver") { model.mpv.playbackTime > 0.3 }
+        XCTAssertNil(model.playbackErrorMessage)
+        XCTAssertFalse(model.isResolving)
+        XCTAssertEqual(CVPixelBufferGetWidth(try XCTUnwrap(model.mpv.latestFrame).pixelBuffer), 320)
+    }
+
+    func testMPVAttachesSeparateAudioAndDropsItOnReplacement() async throws {
+        let base = try server()
+        let player = MPVPlayer()
+        defer { player.shutdown() }
+        let video = try MediaSource(network: base + "/video.mp4")
+        let audio = try MediaSource(network: base + "/audio.m4a?name=a,b%2Fc")
+        var hasAudio = false
+        var error: String?
+        player.onError = { error = $0 }
+        player.onTracksChanged = { hasAudio = $0.contains { $0.kind == .audio && $0.isSelected } }
+        player.load(video, audio: audio)
+        try await waitFor("audio and video") { (hasAudio && player.latestFrame != nil) || error != nil }
+        XCTAssertNil(error)
+        XCTAssertTrue(hasAudio)
+        player.load(video)
+        try await waitFor("video without old audio") { player.latestFrame != nil && !hasAudio }
+        XCTAssertNil(error)
+    }
 }

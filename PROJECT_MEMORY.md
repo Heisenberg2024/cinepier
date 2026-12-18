@@ -23,3 +23,4 @@ Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原�
 - MediaSource 区分本地、已挂载的网络文件、直链、直播、网站。仅 localFile 可进入抽音轨、转写和导出。MPVPlayer 用后台队列、mpv_command_node 与单项选项加载，按条目 ID 和加载序号过滤旧事件；渲染独立按帧代次作废。播放端 Vision 使用实测可赶上时限的 revision 1，音频延迟优先按 container-fps 补偿，离线导出不变。
 - `python3 script/test-network.py` 在临时目录生成静音样片、本地 HTTP Range 与不受信任的 TLS 服务，运行完整 SwiftPM 测试。当前构建 MP4/MKV/WebM/HLS、切换、拒绝无效证书及 360p Neural+1.5x+2x 通过。FFmpeg 9.1 此构建无 dash 解复用器，真实 MPD 打开失败并明确提示。
 - OpenURLView 使用 SwiftUI sheet，⌘L / ⌘⇧O，File 菜单提供最近播放、无痕和关闭。PlaybackHistory 最多 20 条，按原始地址保存，默认排除请求头、直播和不安全地址；HTTPHeaders 只通过单个 mpv 条目的选项传递。实测快捷键、非法地址、查询隐私提示和请求头跨源隔离。
+- 网站经用户在 Open URL 明确选择后调用 YTDLPService。独立进程组、stdin 传地址、限制时间与输出，禁用配置、插件、远程组件和 Cookie。WebsiteMedia 仅接受 HTTP(S) 直链和原生 HLS，按真实格式选择，Auto 优先 ≤1080p。分离音频用条目级 audio-files-append 和 aid=1，并检查选中状态。重试和切换清晰度用原始网页重新解析。真实 yt-dlp 已在回环 HTML 页验证，第三方站点可用性取决于提取器、站点和地区。

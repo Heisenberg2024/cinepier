@@ -52,6 +52,19 @@ public struct HTTPHeaders: Equatable, Sendable {
             "forwarded", "proxy", "password", "signature"].contains(where: key.contains)
     }
 
+    public func combined(with other: HTTPHeaders, overriding: Bool = false) throws -> HTTPHeaders {
+        var result = self
+        for (name, value) in other.fields {
+            if let match = result.fields.keys.first(where: { $0.lowercased() == name.lowercased() }) {
+                if result.fields[match] == value { continue }
+                guard overriding else { throw Invalid.duplicate }
+                result.fields.removeValue(forKey: match)
+            }
+            try result.add(name, value)
+        }
+        return result
+    }
+
     public var playbackOptions: [String: String] {
         var options = [String: String]()
         var others = [String]()

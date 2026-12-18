@@ -20,6 +20,9 @@ def fixtures(directory):
         subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", *args],
                        check=True, cwd=directory)
 
+    (directory / "page.html").write_text(
+        '<html><head><title>Loopback</title></head><body>'
+        '<video src="/clip.mp4" controls></video></body></html>')
     (directory / "overlay.srt").write_text("1\n00:00:00,100 --> 00:00:04,000\nOverlay test\n")
     ffmpeg("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=12",
            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=12", "-i", "overlay.srt",
@@ -74,7 +77,7 @@ class Handler(BaseHTTPRequestHandler):
         file = self.server.directory / name
         if not file.is_file():
             return self.send_error(404)
-        mime = {".mp4": "video/mp4", ".m4a": "audio/mp4", ".webm": "video/webm",
+        mime = {".html": "text/html", ".mp4": "video/mp4", ".m4a": "audio/mp4", ".webm": "video/webm",
                 ".mkv": "video/x-matroska", ".m3u8": "application/vnd.apple.mpegurl",
                 ".ts": "video/mp2t", ".mpd": "application/dash+xml"}
         size = file.stat().st_size

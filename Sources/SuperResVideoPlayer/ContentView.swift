@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import SuperResCore
 
 struct ContentView: View {
     /// Owned by the App scene so the menu-bar commands can drive playback
@@ -204,15 +205,40 @@ struct ContentView: View {
             }
 
             if playerViewModel.mediaSource != nil && !playerViewModel.localOnlyReason.isEmpty {
-                Text(playerViewModel.localOnlyReason)
-                    .font(.caption).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack {
+                    if playerViewModel.isResolving {
+                        ProgressView().controlSize(.small)
+                        Text("Resolving website…")
+                        Button("Cancel") { playerViewModel.closeMedia() }
+                    } else if !playerViewModel.qualities.isEmpty {
+                        Picker("Quality", selection: Binding(
+                            get: { playerViewModel.quality },
+                            set: { playerViewModel.retryPlayback(quality: $0) }
+                        )) {
+                            ForEach(playerViewModel.qualities, id: \.self) { quality in
+                                Text(quality.label).tag(quality)
+                            }
+                        }
+                        .fixedSize()
+                        if let cover = playerViewModel.thumbnail {
+                            Link("View Cover…", destination: cover)
+                        }
+                    }
+                    Spacer()
+                    Text(playerViewModel.localOnlyReason)
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             if let error = playerViewModel.playbackErrorMessage {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if playerViewModel.mediaSource?.isStream == true && !playerViewModel.isLoaded {
+                        Button("Retry") { playerViewModel.retryPlayback() }
+                    }
+                }
             }
 
             PlaybackTransportView(viewModel: playerViewModel)
