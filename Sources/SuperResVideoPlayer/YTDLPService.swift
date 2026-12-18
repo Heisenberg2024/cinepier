@@ -11,7 +11,7 @@ struct YTDLPService: Sendable {
             switch self {
             case .missing: return "Install yt-dlp or select its executable in Open URL."
             case .timeout: return "Website resolution timed out. Check your connection and retry."
-            case .failed: return "yt-dlp could not resolve this public video. Check the site, link and yt-dlp version."
+            case .failed: return "yt-dlp could not resolve this video. Check the link and yt-dlp version. Sites requiring a login are unsupported."
             case .oversized: return "The website returned too much metadata."
             case .invalid: return "Invalid website or yt-dlp version response."
             }
@@ -50,7 +50,10 @@ struct YTDLPService: Sendable {
     func resolve(_ source: MediaSource, headers: HTTPHeaders = HTTPHeaders(),
                  timeout: TimeInterval = 30) async throws -> WebsiteMedia {
         guard source.kind == .websiteURL else { throw Failure.invalid }
-        var args = baseArguments + ["--no-playlist", "--playlist-end", "1", "--simulate", "--skip-download", "--dump-single-json",
+        // Resolve metadata and manifests only. Let mpv attempt the chosen
+        // stream instead of probing downloads of candidate media formats.
+        var args = baseArguments + ["--no-playlist", "--playlist-end", "1", "--simulate", "--skip-download",
+                                    "--dump-single-json", "--no-check-formats",
                                     "--socket-timeout", "10", "--retries", "1", "--extractor-retries", "1"]
         let input: String
         if headers.fields.isEmpty {
