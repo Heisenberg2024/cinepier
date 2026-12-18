@@ -155,6 +155,26 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.first_failure = time.monotonic()
                 return self.send_error(503)
             name = "clip.mp4"
+        if name == "live.m3u8":
+            # A real sliding window. The fourth segment is unavailable in
+            # the first manifest, so advancing past it requires a reload.
+            now = time.monotonic()
+            if self.server.hls_start is None:
+                self.server.hls_start = now
+            sequence = min(9, int(now - self.server.hls_start))
+            lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:1",
+                     f"#EXT-X-MEDIA-SEQUENCE:{sequence}"]
+            for index in range(sequence, sequence + 3):
+                lines.extend(["#EXTINF:1.000000,", f"master{index}.ts"])
+            playlist = ("\n".join(lines) + "\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(playlist)))
+            self.end_headers()
+            if send_body:
+                self.wfile.write(playlist)
+            return
         if name == "live.ts":
             self.send_response(200)
             self.send_header("Content-Type", "video/mp2t")
@@ -243,9 +263,9 @@ def main():
     if displays:
         args = ["--filter", "NetworkPlaybackTests.testWindowAcrossDisplays"]
     elif args[:1] == ["--matrix"]:
-        if args not in (["--matrix"], ["--matrix", "full"]):
-            raise SystemExit("Usage: python3 script/test-network.py --matrix [full]")
-        matrix = "full" if len(args) > 1 else "smoke"
+        if args not in (["--matrix"], ["--matrix", "full"], ["--matrix", "motion"]):
+            raise SystemExit("Usage: python3 script/test-network.py --matrix [full|motion]")
+        matrix = args[1] if len(args) > 1 else "smoke"
         args = ["--filter", "NetworkPlaybackTests.testPlaybackMatrix"]
     elif args[:1] == ["--soak"]:
         if len(args) != 2 or not args[1].isdigit() or not 10 <= int(args[1]) <= 7200:
@@ -275,6 +295,7 @@ def main():
                 context.load_cert_chain(cert, key)
                 host.socket = context.wrap_socket(host.socket, server_side=True)
             server.first_failure = server.interrupt_start = 0
+            server.hls_start = tls.hls_start = mismatch.hls_start = None
             rtsp.directory = tls.directory = mismatch.directory = server.directory = directory
             threading.Thread(target=rtsp.serve_forever, daemon=True).start()
             with socket.socket() as probe:

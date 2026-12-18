@@ -11,6 +11,7 @@ private final class GPUFrames: @unchecked Sendable {
         var serial: UInt64 = 0
         var inputs = 0, metalFX = 0, warp = 0, completed = 0, errors = 0
         var timed = 0, seconds = 0.0
+        var reused = 0
         var width = 0, height = 0
     }
     private let lock = NSLock()
@@ -21,6 +22,10 @@ private final class GPUFrames: @unchecked Sendable {
         defer { lock.unlock() }
         guard frame.succeeded else { total.errors += 1; return }
         total.completed += 1
+        if frame.reusedProcessing {
+            total.reused += 1
+            if frame.generated != nil { total.errors += 1 }
+        }
         if frame.inputSerial > total.serial {
             total.serial = frame.inputSerial
             total.inputs += 1
@@ -73,6 +78,49 @@ extension NetworkPlaybackTests {
         }
         XCTAssertEqual(frames.snapshot.errors, 0)
         XCTAssertEqual(model.mpv.interpolationDelay, 0, accuracy: 0.002)
+    }
+
+    func testReleaseWorkingSetOnCloseAndReopen() async throws {
+        let base = try server()
+        guard let device = MTLCreateSystemDefaultDevice(),
+              MTLFXSpatialScalerDescriptor.supportsDevice(device) else { throw XCTSkip("Needs MetalFX") }
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        let frames = GPUFrames()
+        let renderer = Renderer(device: device, playerViewModel: model) { frames.record($0) }
+        let view = makeView(device, width: 1280, height: 720)
+        view.delegate = renderer
+        model.imageEnhancementEnabled = true
+        model.enhancementEngine = .neural
+        model.enhancementStrength = 0.6
+        model.superResolutionEnabled = true
+        model.upscaleFactor = 1.5
+        model.frameInterpolationMultiplier = 2
+        let source = try MediaSource(network: base + "/high.mp4")
+        for _ in 0..<2 {
+            let initial = frames.snapshot
+            model.load(source, remember: false)
+            try await waitFor("720p to 1080p with interpolation", timeout: 8) {
+                renderer.sync(with: model)
+                view.draw()
+                view.draw() // redrawing the same phase should reuse the processed picture
+                let now = frames.snapshot
+                return now.height == 1080 && now.metalFX + now.warp > initial.metalFX + initial.warp + 4
+            }
+            XCTAssertGreaterThan(frames.snapshot.reused, initial.reused)
+            let active = device.currentAllocatedSize
+            model.closeMedia()
+            renderer.sync(with: model)
+            view.draw()
+            // The 2x RGBA16 neural target and 1.5x SR target alone
+            // consume over 40 MiB. Keep the same renderer and drawable.
+            try await Task.sleep(for: .milliseconds(500))
+            let released = active - device.currentAllocatedSize
+            print("RELEASE after closing 720p \(released / 1_048_576) MiB")
+            XCTAssertGreaterThan(released, 40 * 1_048_576)
+            XCTAssertNil(model.mpv.latestFrame)
+            XCTAssertEqual(frames.snapshot.errors, 0)
+        }
     }
 
     func testContinuousNetworkPlayback() async throws {
@@ -185,8 +233,13 @@ extension NetworkPlaybackTests {
         let view = makeView(device, width: 5120, height: 2880)
         let renderer = Renderer(device: device, playerViewModel: model) { frames.record($0) }
         view.delegate = renderer
-        let modes = mode == "full" ? ["off", "neural", "sr", "fi", "neural+sr", "neural+sr+fi"]
-                                   : ["off", "neural+sr+fi"]
+        let cadence = mode == "motion" ? 120.0 : 60.0
+        let modes: [String]
+        switch mode {
+        case "motion": modes = ["fi", "neural+sr+fi"]
+        case "full": modes = ["off", "neural", "sr", "fi", "neural+sr", "neural+sr+fi"]
+        default: modes = ["off", "neural+sr+fi"]
+        }
         for spec in profiles.split(separator: ",") {
             let descriptor = spec.split(separator: "_").compactMap { Int($0) }
             guard descriptor.count == 2 else { return XCTFail("Malformed fixture profile") }
@@ -226,7 +279,7 @@ extension NetworkPlaybackTests {
                             renderer.sync(with: model)
                             view.draw()
                         }
-                        next = max(next + 1.0 / 60, CACurrentMediaTime() + 0.0005)
+                        next = max(next + 1.0 / cadence, CACurrentMediaTime() + 0.0005)
                         try await Task.sleep(for: .seconds(max(0.0005, next - CACurrentMediaTime())))
                     }
                     let elapsed = CACurrentMediaTime() - start
@@ -260,6 +313,8 @@ extension NetworkPlaybackTests {
                         XCTAssertGreaterThan(generated, 0, id)
                     }
                     model.closeMedia()
+                    renderer.sync(with: model)
+                    view.draw()
                     XCTAssertNil(model.mpv.latestFrame)
                 }
             }

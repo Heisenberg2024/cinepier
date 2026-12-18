@@ -5,23 +5,19 @@ import Metal          // MTLPixelFormat, for the renderer's format handshake
 import Cmpv
 import SuperResCore
 
-/// Playback engine backed by libmpv — the same engine IINA embeds — so the
-/// app plays every container/codec mpv's bundled ffmpeg supports (MKV, WebM,
-/// AVI, FLAC audio, ...) natively, with no conversion step.
+/// Playback engine backed by libmpv. Protocol, container and codec
+/// support depend on the actual mpv and FFmpeg builds.
 ///
 /// Division of labor:
 ///  - libmpv: demuxing, decoding (VideoToolbox hardware where possible),
 ///    audio output, and A/V sync — all internal.
 ///  - This class: pulls decoded video frames out via mpv's *software* render
-///    API into BGRA `CVPixelBuffer`s, which flow into the existing Metal
-///    pipeline (zero-copy texture wrap → MetalFX Super Resolution → frame
-///    interpolation) exactly like AVPlayerItemVideoOutput frames used to.
+///    API into RGBA16 or fallback BGRA8 pixel buffers. All sources use
+///    the same Metal texture wrap, interpolation, enhancement and scaling.
 ///
-/// Why the software render API (not OpenGL like IINA): IINA lets mpv render
-/// straight into a view. This app instead needs each frame *as a texture* to
-/// feed MetalFX, so mpv renders into CPU-visible pixel buffers we wrap for
-/// Metal. That costs one extra copy per frame vs. IINA, in exchange for the
-/// SR/interpolation pipeline working untouched.
+/// The software render API gives the Metal pipeline CPU-visible pixel
+/// buffers. Wrapping a buffer avoids an extra upload, but decoding with
+/// auto-copy and converting to RGB can still cost memory bandwidth.
 ///
 /// Threading model:
 ///  - mpv's update callback fires when a frame is ready; the actual
@@ -42,14 +38,14 @@ final class MPVPlayer {
         /// Scheduled host time (not the asynchronously observed time-pos).
         let timeSeconds: Double
         let arrivalHostTime: Double
+        let nominalInterval: Double?
         let serial: UInt64
         let redraw: Bool
         let generation: UInt64
     }
 
     /// Color characteristics of the decoded video, read from mpv's
-    /// `video-params`. Used to tell the user when an HDR source is being
-    /// passed through to an HDR display or tone-mapped down to SDR.
+    /// `video-params`. Describes the source, independently of output mapping.
     struct ColorInfo: Equatable {
         /// Transfer function, from `video-params/gamma`. mpv's current names
         /// are "pq" (HDR10/Dolby Vision) and "hlg" (broadcast HDR); SDR is
@@ -1066,6 +1062,11 @@ final class MPVPlayer {
         (getPropertyString("options/tls-verify") == "yes", getPropertyString("options/tls-ca-file"))
     }
 
+    /// Point-in-time diagnostic readback. Never poll from a draw callback.
+    var effectiveControls: (rate: Double?, volume: Double?, muted: Bool?) {
+        (getDouble("speed"), getDouble("volume"), getPropertyString("mute").map { $0 == "yes" })
+    }
+
     /// Cached observed playback position for timeline clients. Rendering
     /// uses frame-target/arrival clocks, not this asynchronous property.
     var playbackTime: Double {
@@ -1078,7 +1079,7 @@ final class MPVPlayer {
 
     /// Runs exclusively on `renderQueue` (triggered by mpv's update
     /// callback). If mpv has a new video frame ready, software-renders it
-    /// into a fresh BGRA CVPixelBuffer and publishes it via `latestFrame`,
+    /// into a pooled CVPixelBuffer and publishes it via `latestFrame`,
     /// which the Metal draw loop consumes without doing any mpv work itself.
     private func renderNewFrame(redrawAfterSeek: UInt64? = nil) {
         stateLock.lock()
@@ -1124,7 +1125,7 @@ final class MPVPlayer {
             return
         }
 
-        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, []) == kCVReturnSuccess else { return }
         guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else {
             CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
             return
@@ -1200,6 +1201,7 @@ final class MPVPlayer {
         _latestFrame = Frame(pixelBuffer: pixelBuffer,
                              timeSeconds: timeSeconds,
                              arrivalHostTime: arrivalHostTime,
+                             nominalInterval: nominal,
                              serial: frameSerial,
                              redraw: repeated && oldFrame != nil,
                              generation: generation)

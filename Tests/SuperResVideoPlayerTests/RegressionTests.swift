@@ -360,8 +360,10 @@ final class RegressionTests: XCTestCase {
         defer { watchdog.cancel() }
         try await exporter.export(source: source, to: destination, configuration: exportConfiguration) { _ in }
         let result = AVURLAsset(url: destination)
-        let track = try XCTUnwrap(result.tracks(withMediaType: .video).first)
-        XCTAssertEqual(track.preferredTransform, rotation)
+        let tracks = try await result.loadTracks(withMediaType: .video)
+        let track = try XCTUnwrap(tracks.first)
+        let transform = try await track.load(.preferredTransform)
+        XCTAssertEqual(transform, rotation)
         let formats = try await track.load(.formatDescriptions)
         let format = try XCTUnwrap(formats.first)
         let extensions = try XCTUnwrap(CMFormatDescriptionGetExtensions(format)) as NSDictionary
@@ -378,6 +380,49 @@ final class RegressionTests: XCTestCase {
         XCTAssertEqual(frames, 4)
         XCTAssertEqual(reader.status, .completed)
     }
+
+    func testLocalInterpolationExportKeepsAudioAndFrameTimes() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["SRV_TEST_HTTP"]?.hasPrefix("http://127.0.0.1:") == true,
+              let file = env["SRV_TEST_PLAYBACK_FILE"], MTLCreateSystemDefaultDevice() != nil else {
+            throw XCTSkip("Needs Metal and the synthetic 24 fps fixture from script/test-network.py")
+        }
+        let folder = try temporaryDirectory()
+        let source = URL(fileURLWithPath: file)
+        for multiplier in [2, 3] {
+            let destination = folder.appendingPathComponent("test-\(multiplier).mp4")
+            var config = exportConfiguration
+            config.frameInterpolationMultiplier = multiplier
+            config.durationLimitSeconds = 0.5
+            config.audioTrackIndex = 1
+            let exporter = VideoExporter()
+            let watchdog = DispatchWorkItem { exporter.cancel() }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 30, execute: watchdog)
+            defer { watchdog.cancel() }
+            try await exporter.export(source: source, to: destination, configuration: config) { _ in }
+            let result = AVURLAsset(url: destination)
+            let audio = try await result.loadTracks(withMediaType: .audio)
+            XCTAssertEqual(audio.count, 1)
+            let video = try await result.loadTracks(withMediaType: .video)
+            let track = try XCTUnwrap(video.first)
+            let reader = try AVAssetReader(asset: result)
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            ])
+            reader.add(output)
+            XCTAssertTrue(reader.startReading())
+            var count = 0
+            while let sample = output.copyNextSampleBuffer() {
+                XCTAssertEqual(sample.presentationTimeStamp.seconds, Double(count) / Double(24 * multiplier),
+                               accuracy: 0.002)
+                count += 1
+            }
+            XCTAssertEqual(reader.status, .completed)
+            // Source PTS 0 through 0.5 inclusive → 13 inputs, 12 intervals.
+            XCTAssertEqual(count, 12 * multiplier + 1)
+        }
+    }
+
     func testCancelledSubtitleRunDoesNotStartRecognition() async throws {
         let generator = SubtitleGenerator()
         generator.cancel()

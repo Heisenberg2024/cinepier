@@ -7,7 +7,7 @@ import SuperResCore
 /// Which implementation the AI Image Enhancer uses.
 enum EnhancerEngine: String, CaseIterable, Identifiable {
     case classic   // adaptive denoise + sharpen kernel (cheapest)
-    case neural    // MetalFX ML supersample (2x reconstruct → Lanczos back)
+    case neural    // MetalFX supersampling (2x → area average)
     case max       // Real-ESRGAN via Core ML — export only; playback previews with .neural
     var id: String { rawValue }
 }

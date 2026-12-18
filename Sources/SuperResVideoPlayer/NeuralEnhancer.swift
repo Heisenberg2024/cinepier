@@ -9,7 +9,7 @@ import CoreVideo
 ///
 /// The model is a fixed 512x512 → 2048x2048 (4x) network, so frames are
 /// processed as overlapping 512px tiles: each tile is enhanced at 4x,
-/// Lanczos-resampled straight back to tile size (so the *frame* resolution
+/// area-averaged back to tile size (so the *frame* resolution
 /// never changes — the 4x pass exists purely to reconstruct detail), and
 /// the tile interiors are stitched into the output, discarding the overlap
 /// margins to hide seams.

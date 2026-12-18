@@ -6,12 +6,9 @@ import MetalFX
 ///
 ///  - **Classic** — one compute pass: edge-aware denoise + contrast-adaptive
 ///    sharpening (`enhanceKernel` in Shaders.metal). Cheapest, predictable.
-///  - **Neural** — MetalFX's ML-based spatial scaler reconstructs the image
-///    at 2x, a Lanczos filter resamples it back to native size
-///    (supersampling: reconstructed detail, cleaner edges, less aliasing),
-///    then a lighter adaptive sharpen finishes. Costs a MetalFX pass per
-///    frame; automatically falls back to Classic where MetalFX is
-///    unsupported.
+///  - **Neural** uses MetalFX spatial scaling at 2x and area averaging
+///    back to native size before lighter adaptive sharpening. Falls back
+///    to Classic when MetalFX is unavailable.
 ///
 /// Shared by the realtime `Renderer` and the offline `VideoExporter`.
 final class EnhancementProcessor {
@@ -56,6 +53,15 @@ final class EnhancementProcessor {
         self.enhancePipeline = enhance
         self.blendPipeline = blend
         self.downsamplePipeline = downsample
+    }
+
+    /// Drop per-video resources on the encoding thread, keeping pipelines.
+    func releaseTextures() {
+        lastSize = (0, 0)
+        neuralScaler = nil
+        neuralUpscaled = nil
+        neuralDownscaled = nil
+        casOutput = nil
     }
 
     /// Enhances `input` at its own resolution. Not thread-safe — call from

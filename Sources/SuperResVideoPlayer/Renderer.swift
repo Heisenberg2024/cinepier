@@ -8,7 +8,7 @@ import SuperResCore
 /// MTKView delegate that:
 ///  1. Pulls the current video frame from the libmpv engine (`MPVPlayer`)
 ///     as a CVPixelBuffer.
-///  2. Wraps it as a zero-copy Metal texture via CVMetalTextureCache.
+///  2. Binds the shared IOSurface as a Metal texture.
 ///  3. Optionally synthesizes an in-between frame ("AI Frame Interpolation")
 ///     from the previous/current real frames using MetalFX (2x) or a custom
 ///     motion-compensated warp (3x) — see FrameInterpolator.swift and the
@@ -24,7 +24,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var pipelineState: MTLRenderPipelineState!
     private var clearDepthPipelineState: MTLComputePipelineState!
     private var warpBlendPipelineState: MTLComputePipelineState!
-    private var textureCache: CVMetalTextureCache!
+    private let colorTextures: PlaybackTextures
 
     // MARK: AI Image Enhancer (shared implementation with VideoExporter)
     private var enhancementProcessor: EnhancementProcessor?
@@ -49,6 +49,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         var enhancementUsesNeural = false
         var enhancementStrength: Double = 0.5
         var frameSource: MPVPlayer?
+        var mediaID: UUID?
         /// True while mpv is emitting PQ rather than SDR — MetalFX needs to
         /// know, because its perceptual model assumes SDR-encoded input.
         var hdrOutputActive = false
@@ -76,6 +77,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             enhancementUsesNeural: viewModel.enhancementEngine != .classic,
             enhancementStrength: viewModel.enhancementStrength,
             frameSource: viewModel.mpv,
+            mediaID: viewModel.playbackState == .failed ? nil : viewModel.mediaSource?.id,
             hdrOutputActive: viewModel.hdrOutputActive,
             sourcePixelFormat: viewModel.mpv.activeMetalFormat
         )
@@ -123,7 +125,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private struct FrameSample {
         let pixelBuffer: CVPixelBuffer
         let texture: MTLTexture
-        let cvTexture: CVMetalTexture
+        let serial: UInt64
         let itemTimeSeconds: Double
         let arrivalHostTime: Double
     }
@@ -132,10 +134,12 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var lastFrameSerial: UInt64 = 0
     private var lastInputSerial: UInt64 = 0
     private var lastMediaGeneration: UInt64?
+    private var residentMediaID: UUID?
     private var loggedFirstFrame = false
 
     private struct ProcessingKey: Equatable {
         let serial: UInt64
+        let phase: Double?
         let superResolution: Bool
         let scale: Double
         let enhancement: Bool
@@ -159,6 +163,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     struct CompletedFrame: Sendable {
         let inputSerial: UInt64
         let generated: FrameKind?
+        let reusedProcessing: Bool
         let width: Int
         let height: Int
         let gpuSeconds: Double?
@@ -211,6 +216,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             print("SuperResVideoPlayer: WARNING — renderer #\(registration.id) created while \(registration.active - 1) other renderer(s) remain alive.")
         }
         self.device = device
+        self.colorTextures = PlaybackTextures(device: device)
         self.playerViewModel = playerViewModel
         guard let queue = device.makeCommandQueue() else {
             fatalError("SuperResVideoPlayer: could not create a Metal command queue.")
@@ -221,10 +227,6 @@ final class Renderer: NSObject, MTKViewDelegate {
         self.frameInterpolator = FrameInterpolator(device: device, pixelFormat: PipelineFormat.metal)
         super.init()
 
-        let cacheStatus = CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &textureCache)
-        guard cacheStatus == kCVReturnSuccess, textureCache != nil else {
-            fatalError("SuperResVideoPlayer: could not create a CVMetalTextureCache (status \(cacheStatus)).")
-        }
         buildPipelines()
         sync(with: playerViewModel) // initial snapshot (init runs on main)
     }
@@ -313,6 +315,19 @@ final class Renderer: NSObject, MTKViewDelegate {
     func draw(in view: MTKView) {
         let settings = self.settings
         guard let source = settings.frameSource else { return }
+        if settings.mediaID != residentMediaID {
+            if residentMediaID != nil { releaseMediaResources() }
+            residentMediaID = settings.mediaID
+            // A failed allocation at one size must not disable effects
+            // for the next movie. Keep the hardware checks authoritative.
+            let canScale = MTLFXSpatialScalerDescriptor.supportsDevice(device)
+            let canInterpolate = MTLFXFrameInterpolatorDescriptor.supportsDevice(device)
+            if canScale != metalFXUpscaleSupported || canInterpolate != metalFXInterpolationUsable {
+                metalFXUpscaleSupported = canScale
+                metalFXInterpolationUsable = canInterpolate
+                reportSupportState()
+            }
+        }
 
         // MetalFX colour-processing mode is baked into its descriptors.
         if settings.hdrOutputActive != scalerConfiguredForHDR {
@@ -370,11 +385,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let drawable = view.currentDrawable,
               let passDescriptor = view.currentRenderPassDescriptor,
               let commandBuffer = commandQueue.makeCommandBuffer() else { return }
-        let retainedPrevious = previousSample
-        let retainedCurrent = currentSample
-        commandBuffer.addCompletedHandler { _ in
-            withExtendedLifetime((retainedPrevious, retainedCurrent)) { }
-        }
+        PlaybackTextures.retainUntilCompleted((previousSample, currentSample), by: commandBuffer)
         commandBuffer.label = "SuperResVideoPlayer.frame"
 
         let generatedBefore = statMetalFX + statWarp
@@ -394,14 +405,19 @@ final class Renderer: NSObject, MTKViewDelegate {
             return
         }
 
-        let processingKey = ProcessingKey(serial: lastFrameSerial,
+        // One source pair spans several display ticks. Cache only the
+        // exact image we processed. In 3x mode the two generated phases
+        // share the same warp texture, so object identity is insufficient.
+        let generated = statMetalFX + statWarp > generatedBefore ? lastResolvedKind : nil
+        let serial = frameTexture === previousSample?.texture ? previousSample?.serial : nil
+        let processingKey = ProcessingKey(serial: serial ?? lastFrameSerial,
+                                          phase: lastResolvedKind == .real ? nil : cachedInterpolation?.t,
                                           superResolution: settings.superResolutionEnabled,
                                           scale: settings.upscaleFactor,
                                           enhancement: settings.imageEnhancementEnabled,
                                           neural: settings.enhancementUsesNeural,
                                           strength: settings.enhancementStrength)
-        let canCache = !settings.isPlaying || settings.frameInterpolationMultiplier == 1
-        let cached = canCache && processedFrame?.key == processingKey ? processedFrame?.texture : nil
+        let cached = generated == nil && processedFrame?.key == processingKey ? processedFrame?.texture : nil
         var textureToDisplay: MTLTexture = cached ?? frameTexture
 
         // AI Image Enhancer: same-resolution denoise + adaptive sharpen,
@@ -424,7 +440,6 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
         }
 
-        let generated = statMetalFX + statWarp > generatedBefore ? lastResolvedKind : nil
         updateStats(input: frameTexture, output: textureToDisplay, settings: settings)
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) else {
@@ -450,13 +465,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
 
-        processedFrame = canCache ? (processingKey, textureToDisplay) : nil
+        processedFrame = (processingKey, textureToDisplay)
         if let observeFrame {
+            let reused = cached != nil
             let serial = lastInputSerial
             let width = textureToDisplay.width, height = textureToDisplay.height
             commandBuffer.addCompletedHandler { buffer in
                 let elapsed = buffer.gpuEndTime - buffer.gpuStartTime
-                observeFrame(CompletedFrame(inputSerial: serial, generated: generated, width: width,
+                observeFrame(CompletedFrame(inputSerial: serial, generated: generated,
+                                            reusedProcessing: reused, width: width,
                                             height: height, gpuSeconds: elapsed > 0 ? elapsed : nil,
                                             succeeded: buffer.status == .completed))
             }
@@ -467,6 +484,27 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     // MARK: Frame history / pull from mpv
 
+    // This renderer outlives individual media. Release on its drawing
+    // thread. In-flight command buffers retain their own Metal resources
+    // and the pixel buffers captured above. A seek keeps allocated targets.
+    private func releaseMediaResources() {
+        previousSample = nil
+        currentSample = nil
+        cachedInterpolation = nil
+        processedFrame = nil
+        lastFrameSerial = 0
+        lastMediaGeneration = nil
+        opticalFlow.reset(releaseBuffers: true)
+        frameInterpolator = FrameInterpolator(device: device, pixelFormat: pipelinePixelFormat)
+        warpOutputTexture = nil
+        lastWarpSize = (0, 0)
+        spatialScaler = nil
+        scaledOutputTexture = nil
+        lastScalerInputSize = (0, 0)
+        enhancementProcessor?.releaseTextures()
+        colorTextures.removeAll()
+    }
+
     private func updateFrameHistory(source: MPVPlayer, interpolationEnabled: Bool) {
         // mpv renders frames on its own dedicated queue; here we only pick
         // up the latest finished frame (never triggering mpv work from the
@@ -474,6 +512,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let frame = source.latestFrame else {
             // Engine has no frame (a new file was just loaded) — drop our
             // history so the previous video's frames can't linger on screen.
+            guard currentSample != nil || previousSample != nil else { return }
             previousSample = nil
             currentSample = nil
             cachedInterpolation = nil
@@ -497,13 +536,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             lastMediaGeneration = frame.generation
         }
         guard frame.serial != lastFrameSerial,
-              let wrapped = makeColorTexture(from: frame.pixelBuffer) else {
+              let texture = colorTextures.texture(for: frame.pixelBuffer, format: pipelinePixelFormat) else {
             return
         }
-        // Evict unused cache entries; current/history wrappers and command
-        // buffers retain everything still required by Vision or the GPU.
-        CVMetalTextureCacheFlush(textureCache, 0)
-        let texture = wrapped.texture
         cachedInterpolation = nil
         lastFrameSerial = frame.serial
         if !frame.redraw {
@@ -516,7 +551,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             print("SuperResVideoPlayer: first video frame received (\(texture.width)x\(texture.height)) [renderer #\(instanceID)]")
         }
 
-        let newSample = FrameSample(pixelBuffer: frame.pixelBuffer, texture: texture, cvTexture: wrapped.backing, itemTimeSeconds: frame.timeSeconds, arrivalHostTime: frame.arrivalHostTime)
+        let newSample = FrameSample(pixelBuffer: frame.pixelBuffer, texture: texture, serial: frame.serial, itemTimeSeconds: frame.timeSeconds, arrivalHostTime: frame.arrivalHostTime)
 
         // Ignore duplicate/backwards timestamps (can happen right after a seek).
         if let current = currentSample,
@@ -541,7 +576,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                 previous: previous.pixelBuffer,
                 current: current.pixelBuffer,
                 previousTime: previous.itemTimeSeconds,
-                currentTime: current.itemTimeSeconds
+                currentTime: current.itemTimeSeconds,
+                highRate: frame.nominalInterval.map { $0 <= 1.0 / 48 } ?? false
             )
         }
     }
@@ -576,9 +612,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             return previous.texture
         }
 
-        commandBuffer.addCompletedHandler { _ in
-            withExtendedLifetime(flow) { }
-        }
+        PlaybackTextures.retainUntilCompleted(flow, by: commandBuffer)
 
         // Already synthesized this exact (pair, t) on an earlier display
         // refresh? Reuse it instead of re-encoding identical GPU work.
@@ -598,6 +632,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 previous: previous.texture,
                 current: current.texture,
                 motionTexture: flow.motionTexture,
+                serials: (previous.serial, current.serial),
                 deltaTime: current.itemTimeSeconds - previous.itemTimeSeconds,
                 clearDepthPipeline: clearDepthPipelineState,
                 commandBuffer: commandBuffer
@@ -666,31 +701,6 @@ final class Renderer: NSObject, MTKViewDelegate {
         encoder.endEncoding()
 
         return output
-    }
-
-    // MARK: Frame -> Metal texture
-
-    private func makeColorTexture(from pixelBuffer: CVPixelBuffer) -> (texture: MTLTexture, backing: CVMetalTexture)? {
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-
-        var cvTexture: CVMetalTexture?
-        let status = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault,
-            textureCache,
-            pixelBuffer,
-            nil,
-            pipelinePixelFormat,
-            width,
-            height,
-            0,
-            &cvTexture
-        )
-
-        guard status == kCVReturnSuccess, let cvTexture, let texture = CVMetalTextureGetTexture(cvTexture) else {
-            return nil
-        }
-        return (texture, cvTexture)
     }
 
     // MARK: MetalFX Super Resolution (unchanged from the initial version)
@@ -847,7 +857,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     private func reportSupportState() {
         let upscaleSupported = metalFXUpscaleSupported
         let interpolationSupported = metalFXInterpolationUsable
+        let mediaID = residentMediaID
         DispatchQueue.main.async { [weak playerViewModel] in
+            guard playerViewModel?.mediaSource?.id == mediaID else { return }
             playerViewModel?.superResolutionUnsupported = !upscaleSupported
             playerViewModel?.nativeFrameInterpolationUnsupported = !interpolationSupported
         }

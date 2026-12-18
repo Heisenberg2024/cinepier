@@ -77,6 +77,7 @@ final class InterpolationPixelTests: XCTestCase {
                 let current = try stripe(device, index: index)
                 let commands = try XCTUnwrap(queue.makeCommandBuffer())
                 let mid = interpolator.interpolate(previous: previous, current: current, motionTexture: flow,
+                                                   serials: (UInt64(index - 1), UInt64(index)),
                                                    deltaTime: 1.0 / 24, clearDepthPipeline: clear, commandBuffer: commands)
                 if index <= warmup {
                     XCTAssertNil(mid, "Warm-up outputs must go through the warp fallback")
@@ -88,10 +89,10 @@ final class InterpolationPixelTests: XCTestCase {
                 }
                 previous = current
             }
-            // Same dimensions and same stream, but an unrelated pair.
+            // Same texture object, now recycled for an unrelated pair.
             let afterGap = try XCTUnwrap(queue.makeCommandBuffer())
-            let stale = interpolator.interpolate(previous: try stripe(device, index: 0),
-                current: try stripe(device, index: 1), motionTexture: flow, deltaTime: 1.0 / 24,
+            let stale = interpolator.interpolate(previous: previous,
+                current: try stripe(device, index: 1), motionTexture: flow, serials: (40, 41), deltaTime: 1.0 / 24,
                 clearDepthPipeline: clear, commandBuffer: afterGap)
             XCTAssertNil(stale)
             afterGap.commit()
@@ -102,7 +103,8 @@ final class InterpolationPixelTests: XCTestCase {
 
     func testVisionMotionUnitsAndResetOnSameTimestamps() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Requires Metal") }
-        let estimator = OpticalFlowEstimator(device: device)
+        let target = DispatchQueue(label: "test.motion")
+        let estimator = OpticalFlowEstimator(device: device, targetQueue: target)
         let width = 1920, height = 1080
         func frame(at x: Int) throws -> CVPixelBuffer {
             var pixelBuffer: CVPixelBuffer?
@@ -136,15 +138,19 @@ final class InterpolationPixelTests: XCTestCase {
         }
         let a = try frame(at: 0), b = try frame(at: 12), c = try frame(at: 24)
         func checkPair(_ previous: CVPixelBuffer, _ current: CVPixelBuffer,
-                       time: Double, direction: Double) async throws {
-            estimator.requestFlow(previous: previous, current: current, previousTime: time, currentTime: time + 1)
+                       time: Double, direction: Double, highRate: Bool = false) async throws {
+            estimator.requestFlow(previous: previous, current: current, previousTime: time, currentTime: time + 1,
+                                  highRate: highRate)
             let deadline = ProcessInfo.processInfo.systemUptime + 3
             while estimator.latestResult?.currentTime != time + 1 && ProcessInfo.processInfo.systemUptime < deadline {
                 try await Task.sleep(for: .milliseconds(10))
             }
-            let flow = try XCTUnwrap(estimator.latestResult?.flowBuffer)
+            let result = try XCTUnwrap(estimator.latestResult)
+            XCTAssertEqual(result.previousTime, time)
+            XCTAssertEqual(result.currentTime, time + 1)
+            let flow = result.flowBuffer
             let w = CVPixelBufferGetWidth(flow), h = CVPixelBufferGetHeight(flow)
-            XCTAssertLessThanOrEqual(w, 960)
+            XCTAssertEqual(w, highRate ? 640 : 960)
             XCTAssertEqual(w * height, h * width)
             CVPixelBufferLockBaseAddress(flow, .readOnly)
             defer { CVPixelBufferUnlockBaseAddress(flow, .readOnly) }
@@ -166,6 +172,17 @@ final class InterpolationPixelTests: XCTestCase {
         estimator.reset()
         XCTAssertNil(estimator.latestResult)
         try await checkPair(b, a, time: 2, direction: -1)
+
+        // Hold the serial work immediately after submission. Reset while
+        // busy, then drain the old generation before reusing its timestamps.
+        target.suspend()
+        estimator.requestFlow(previous: a, current: b, previousTime: 3, currentTime: 4)
+        estimator.reset(releaseBuffers: true)
+        target.resume()
+        await withCheckedContinuation { done in target.async { done.resume() } }
+        XCTAssertNil(estimator.latestResult)
+        try await checkPair(b, a, time: 3, direction: -1)
+        try await checkPair(a, b, time: 4, direction: 1, highRate: true)
     }
 
     func testWarpConvertsReducedFlowBackToSourcePixels() throws {

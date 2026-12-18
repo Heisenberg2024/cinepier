@@ -81,19 +81,46 @@ final class NetworkPlaybackTests: XCTestCase {
         XCTAssertTrue(model.canPlayPause)
         XCTAssertFalse(model.canProcessLocalFile)
         XCTAssertFalse(model.subtitleTracks.isEmpty)
+        model.generateSubtitles()
+        XCTAssertFalse(model.isGeneratingSubtitles)
+        XCTAssertFalse(model.localOnlyReason.isEmpty)
+        model.volume = 33
+        model.toggleMute()
+        try await waitFor("mpv gain and mute") {
+            let options = model.mpv.effectiveControls
+            return options.volume == 33 && options.muted == true
+        }
+        model.adjustVolume(by: 7)
+        try await waitFor("mpv gain and unmute") {
+            let options = model.mpv.effectiveControls
+            return options.volume == 40 && options.muted == false
+        }
+        let subtitle = try XCTUnwrap(model.subtitleTracks.first?.id)
         model.selectAudioTrack(2)
         model.selectSubtitleTrack(0)
-        try await waitFor("audio switch") { model.audioTracks.last?.isSelected == true }
+        try await waitFor("audio switch and subtitle off") {
+            model.audioTracks.last?.isSelected == true && model.subtitleTracks.first?.isSelected == false
+        }
+        model.selectSubtitleTrack(subtitle)
+        try await waitFor("network subtitles visible") {
+            model.subtitleTracks.first?.isSelected == true && model.embeddedSubtitleText.contains("Overlay test")
+        }
         model.togglePlayPause()
         try await waitFor("pause") { !model.isPlaying }
         model.seek(toSeconds: 6)
         try await waitFor("seek while paused") { abs(model.mpv.playbackTime - 6) < 0.2 && model.mpv.latestFrame != nil }
         model.setPlaybackRate(1.5)
         model.togglePlayPause()
-        try await waitFor("resumed clock") { model.currentTime > 6.4 && model.isPlaying }
+        try await waitFor("resumed clock at selected rate") {
+            model.currentTime > 6.4 && model.isPlaying && model.mpv.effectiveControls.rate == 1.5
+        }
         let local = try XCTUnwrap(ProcessInfo.processInfo.environment["SRV_TEST_PLAYBACK_FILE"])
         model.load(url: URL(fileURLWithPath: local))
         try await waitFor("local frame") { model.canProcessLocalFile && model.mpv.latestFrame != nil }
+        let localControls = model.mpv.effectiveControls
+        XCTAssertEqual(localControls.volume, model.volume)
+        XCTAssertEqual(localControls.muted, model.isMuted)
+        XCTAssertEqual(localControls.rate, model.playbackRate)
         XCTAssertNil(model.playbackErrorMessage)
         model.closeMedia()
         XCTAssertFalse(model.canPlayPause)
@@ -255,6 +282,38 @@ final class NetworkPlaybackTests: XCTestCase {
         try await Task.sleep(nanoseconds: 1_400_000_000)
         XCTAssertEqual(model.playbackState, .idle)
         XCTAssertNil(model.mpv.latestFrame)
+    }
+
+    func testLiveHLSRefreshesTheManifestAndReturnsToSeekableVOD() async throws {
+        let base = try server()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        model.load(try MediaSource(network: base + "/live.m3u8", mode: .live), remember: false)
+        try await waitFor("live HLS with audio", timeout: 10) {
+            model.isPlaying && model.mpv.latestFrame != nil && model.audioTracks.contains { $0.isSelected }
+        }
+        let first = model.mpv.playbackTime
+        let generation = try XCTUnwrap(model.mpv.latestFrame?.generation)
+        try await waitFor("beyond the initial three HLS segments", timeout: 10) {
+            model.mpv.playbackTime - first > 3.25 && model.isPlaying
+        }
+        XCTAssertTrue(model.isLive)
+        var latency = NetworkConfiguration()
+        latency.mode = .lowLatency
+        XCTAssertEqual(model.activeCache, latency.effective(live: true))
+        XCTAssertEqual(model.duration, 0)
+        XCTAssertFalse(model.canSeek)
+        XCTAssertEqual(model.retryAttempt, 0)
+        XCTAssertEqual(model.mpv.latestFrame?.generation, generation)
+        model.load(try MediaSource(network: base + "/master.m3u8"), remember: false)
+        try await waitFor("switch to seekable HLS VOD", timeout: 8) {
+            model.canSeek && model.duration > 10 && model.mpv.latestFrame != nil
+        }
+        XCTAssertFalse(model.isLive)
+        var vod = NetworkConfiguration()
+        vod.mode = .balanced
+        XCTAssertEqual(model.activeCache, vod.effective(live: false))
+        XCTAssertNotEqual(model.mpv.latestFrame?.generation, generation)
     }
 
     func testLiveWithoutDurationPausesWithoutSeekingAndSwitchesCleanly() async throws {

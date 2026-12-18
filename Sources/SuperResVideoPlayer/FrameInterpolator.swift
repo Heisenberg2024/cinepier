@@ -42,10 +42,14 @@ final class FrameInterpolator {
     // The first two outputs of a new instance and three after a reset
     // were input copies on M3 Max. Both callers warp during that interval.
     private weak var lastInput: MTLTexture?
+    private var lastSerial: UInt64?
     private var hasEncoded = false
     private var warmupRemaining = 0
 
-    func resetHistory() { lastInput = nil }
+    func resetHistory() {
+        lastInput = nil
+        lastSerial = nil
+    }
 
     /// Set to false the first time `MTLFXFrameInterpolatorDescriptor.supportsDevice`
     /// reports no support, so `Renderer` can stop calling into this class.
@@ -63,6 +67,7 @@ final class FrameInterpolator {
         previous: MTLTexture,
         current: MTLTexture,
         motionTexture: MTLTexture,
+        serials: (previous: UInt64, current: UInt64)? = nil,
         deltaTime: Double,
         clearDepthPipeline: MTLComputePipelineState,
         commandBuffer: MTLCommandBuffer
@@ -109,7 +114,9 @@ final class FrameInterpolator {
 
         // If Vision missed a deadline, the last submitted color texture
         // may no longer be the previous member of this pair.
-        let continuous = lastInput === previous
+        // A pooled IOSurface can represent different pictures over time.
+        // Offline export passes explicit textures without playback serials.
+        let continuous = lastInput === previous && lastSerial == serials?.previous
         interpolator.shouldResetHistory = !continuous
 
         interpolator.deltaTime = Float(deltaTime)
@@ -132,6 +139,7 @@ final class FrameInterpolator {
         interpolator.encode(commandBuffer: commandBuffer)
         if !continuous { warmupRemaining = hasEncoded ? 3 : 2 }
         lastInput = current
+        lastSerial = serials?.current
         hasEncoded = true
         if warmupRemaining > 0 {
             warmupRemaining -= 1

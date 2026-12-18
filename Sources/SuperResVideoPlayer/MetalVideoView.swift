@@ -15,8 +15,8 @@ struct MetalVideoView: NSViewRepresentable {
         // SwiftUI rebuilds this representable whenever the surrounding view
         // tree changes shape — and the controls bar gains and loses rows as
         // status lines appear. Each rebuild was constructing another
-        // Renderer, and every one of those owns Metal pipeline states, a
-        // CVMetalTextureCache, a MetalFX scaler and a Vision optical-flow
+        // Renderer, and every one of those owns Metal pipeline states,
+        // IOSurface bindings, a MetalFX scaler and a Vision optical-flow
         // estimator. The app has exactly one video view, so one renderer for
         // its lifetime is both correct and makes the rebuilds harmless.
         RendererStore.shared.renderer(for: playerViewModel)
@@ -55,12 +55,8 @@ struct MetalVideoView: NSViewRepresentable {
 
     /// Tells the window server how to interpret the pixels we hand it.
     ///
-    /// This is the step that actually produces HDR on screen. mpv writes
-    /// PQ-encoded values into our 16-bit buffers (see
-    /// `MPVPlayer.setHDRPassthrough`); those numbers only *mean* HDR once the
-    /// layer is tagged with a PQ colour space and opted in to extended
-    /// dynamic range. Without both, macOS treats them as ordinary sRGB and
-    /// the picture looks washed out and flat.
+    /// Playback presently supplies SDR. Only select PQ for a future
+    /// verified PQ signal. Changing the tag cannot convert SDR to HDR.
     private func configureDynamicRange(on view: MTKView, hdr: Bool) {
         // Compare by colour-space *name*, read back from this specific view.
         //

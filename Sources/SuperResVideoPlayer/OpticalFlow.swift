@@ -16,16 +16,13 @@ import Foundation
 /// targeted image (our *current* frame), i.e. `currentPosition ≈ p + flow(p)`.
 /// MetalFX's temporal effects and the custom warp kernel both want the
 /// *backward* convention (`previousPosition = p + flow(p)`), so consumers
-/// negate: `FrameInterpolator` sets `motionVectorScaleX/Y = -1.0`, and
-/// `warpBlendKernel` in Shaders.metal negates the sampled vector. The texture
+/// negate and rescale to the color texture's pixel dimensions. The texture
 /// stored here is the raw (forward) Vision output — negation happens at the
 /// point of use, since this is a zero-copy wrap of Vision's own buffer.
 final class OpticalFlowEstimator {
 
-    private let device: MTLDevice
-    private var textureCache: CVMetalTextureCache!
-    private let queue = DispatchQueue(label: "SuperResVideoPlayer.OpticalFlow", qos: .userInitiated,
-                                      autoreleaseFrequency: .workItem)
+    private let textures: PlaybackTextures
+    private let queue: DispatchQueue
     private let inputs = MotionInputs()
 
     /// `requestFlow` runs on `queue` (a background thread) but `latestResult`
@@ -35,14 +32,23 @@ final class OpticalFlowEstimator {
     /// here would be a real (if intermittent) ARC-related race, not just a
     /// style nit. `stateLock` guards both `_latestResult` and `_isComputing`.
     private let stateLock = NSLock()
-    private var _latestResult: (motionTexture: MTLTexture, cvTexture: CVMetalTexture, flowBuffer: CVPixelBuffer, previousTime: Double, currentTime: Double)?
+    typealias Flow = (motionTexture: MTLTexture, flowBuffer: CVPixelBuffer, previousTime: Double, currentTime: Double)
+    private var _latestResult: Flow?
     private var _isComputing = false
     private var generation: UInt64 = 0
 
-    func reset() {
+    func reset(releaseBuffers: Bool = false) {
         stateLock.lock()
         generation &+= 1
         _latestResult = nil
+        if releaseBuffers {
+            // Drain only on close/replacement. A seek keeps the small images.
+            queue.async { [weak self] in
+                guard let self else { return }
+                self.inputs.clear()
+                self.textures.removeAll()
+            }
+        }
         stateLock.unlock()
     }
 
@@ -54,15 +60,16 @@ final class OpticalFlowEstimator {
     /// wrap of Vision's own CVPixelBuffer — retaining the buffer for as long
     /// as the texture is in use keeps the underlying memory alive while the
     /// GPU samples it. Safe to read from any thread.
-    var latestResult: (motionTexture: MTLTexture, cvTexture: CVMetalTexture, flowBuffer: CVPixelBuffer, previousTime: Double, currentTime: Double)? {
+    var latestResult: Flow? {
         stateLock.lock()
         defer { stateLock.unlock() }
         return _latestResult
     }
 
-    init(device: MTLDevice) {
-        self.device = device
-        CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &textureCache)
+    init(device: MTLDevice, targetQueue: DispatchQueue? = nil) {
+        textures = PlaybackTextures(device: device)
+        queue = DispatchQueue(label: "SuperResVideoPlayer.OpticalFlow", qos: .userInitiated,
+                              autoreleaseFrequency: .workItem, target: targetQueue)
     }
 
     /// Kicks off an async optical flow computation for the given pair, if
@@ -72,7 +79,8 @@ final class OpticalFlowEstimator {
     /// enabled — Vision's optical flow is genuinely expensive (CPU/ANE), so
     /// running it unconditionally on every decoded frame would waste real
     /// work whenever interpolation is switched off.
-    func requestFlow(previous: CVPixelBuffer, current: CVPixelBuffer, previousTime: Double, currentTime: Double) {
+    func requestFlow(previous: CVPixelBuffer, current: CVPixelBuffer, previousTime: Double, currentTime: Double,
+                     highRate: Bool = false) {
         stateLock.lock()
         if _isComputing {
             stateLock.unlock()
@@ -84,14 +92,19 @@ final class OpticalFlowEstimator {
 
         queue.async { [weak self] in
             guard let self else { return }
+            var result: Flow?
             defer {
+                // Observing a new result must also mean the next pair
+                // can be submitted. Never publish across a reset.
                 self.stateLock.lock()
+                if self.generation == requestGeneration { self._latestResult = result }
                 self._isComputing = false
                 self.stateLock.unlock()
             }
 
             let (from, to) = self.inputs.pair(previous: previous, current: current, previousTime: previousTime,
-                                              currentTime: currentTime, epoch: requestGeneration)
+                                              currentTime: currentTime, epoch: requestGeneration,
+                                              maximumEdge: highRate ? 640 : 960)
             let request = VNGenerateOpticalFlowRequest(targetedCVPixelBuffer: to, options: [:])
             // The newer ML revision can finish after the next source frame
             // even at 360p. Keep offline export independent of this deadline.
@@ -106,12 +119,8 @@ final class OpticalFlowEstimator {
                 try handler.perform([request])
                 guard let observation = request.results?.first else { return }
                 let flowBuffer = observation.pixelBuffer
-                if let texture = self.makeTexture(from: flowBuffer) {
-                    self.stateLock.lock()
-                    if self.generation == requestGeneration {
-                        self._latestResult = (texture.texture, texture.backing, flowBuffer, previousTime, currentTime)
-                    }
-                    self.stateLock.unlock()
+                if let texture = self.textures.texture(for: flowBuffer, format: .rg32Float) {
+                    result = (texture, flowBuffer, previousTime, currentTime)
                 }
             } catch {
                 // Optical flow failed for this pair (e.g. Vision couldn't
@@ -121,34 +130,6 @@ final class OpticalFlowEstimator {
                 print("SuperResVideoPlayer: optical flow failed: \(error)")
             }
         }
-    }
-
-    private func makeTexture(from pixelBuffer: CVPixelBuffer) -> (texture: MTLTexture, backing: CVMetalTexture)? {
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-
-        var cvTexture: CVMetalTexture?
-        let status = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault,
-            textureCache,
-            pixelBuffer,
-            nil,
-            .rg32Float,
-            width,
-            height,
-            0,
-            &cvTexture
-        )
-
-        guard status == kCVReturnSuccess, let cvTexture, let texture = CVMetalTextureGetTexture(cvTexture) else {
-            return nil
-        }
-        // Apple's texture-cache contract asks callers to keep the source
-        // buffer alive until the GPU is done with the wrapped texture; the
-        // caller stores the CVPixelBuffer alongside this texture in
-        // `_latestResult` to satisfy that (same reason Renderer's
-        // FrameSample retains its pixelBuffer for color frames).
-        return (texture, cvTexture)
     }
 }
 
@@ -167,14 +148,24 @@ private final class MotionInputs {
         transfer = session
     }
 
+    func clear() {
+        stamp = nil
+        first = nil
+        second = nil
+    }
+
     func pair(previous: CVPixelBuffer, current: CVPixelBuffer, previousTime: Double,
-              currentTime: Double, epoch: UInt64) -> (CVPixelBuffer, CVPixelBuffer) {
+              currentTime: Double, epoch: UInt64, maximumEdge: Int) -> (CVPixelBuffer, CVPixelBuffer) {
         let width = CVPixelBufferGetWidth(current), height = CVPixelBufferGetHeight(current)
         guard let transfer, width == CVPixelBufferGetWidth(previous), height == CVPixelBufferGetHeight(previous),
               width > 0, height > 0 else { stamp = nil; return (previous, current) }
         // On M3 Max a 1080p RGBA16 pair took ~23 ms. Converting to
         // 960x540 BGRA and computing flow took ~9 ms in the same probe.
-        let scale = min(1, 960 / Double(max(width, height)))
+        // At 60 fps the midpoint arrives after ~8 ms. The 640x360
+        // probe preserved a 12-pixel displacement more accurately than
+        // 512x288 at similar latency. Use the nominal rate to avoid
+        // reallocating on irregular network arrivals.
+        let scale = min(1, Double(maximumEdge) / Double(max(width, height)))
         let w = max(1, Int((Double(width) * scale).rounded()))
         let h = max(1, Int((Double(height) * scale).rounded()))
         if scale == 1 && CVPixelBufferGetPixelFormatType(current) == kCVPixelFormatType_32BGRA {
