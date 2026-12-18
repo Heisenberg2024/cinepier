@@ -545,9 +545,12 @@ pattern as the manual runs. The visible `--auto-displays` and
 rate from the same nine profiles. Defaults are 720p24 or 30 fps at other
 heights, with 1080p30 if neither argument is provided. They add fine
 texture, automatic motion and split comparison. For 60 fps sources on
-capable displays they also disable interpolation and measure source-only
-presentations at a requested draw rate of 60 without changing the display
-mode. The fullscreen test checks V press, release and cancellation in
+displays running at 60 Hz or higher, each test checks Auto and then
+disables interpolation to measure source-only presentation at a requested
+draw rate of 60. Both samples must pick up over 55 inputs and present
+over 54 original pictures per second. If Auto supports interpolation at
+this refresh rate, generated pictures must also reach the screen. The
+fullscreen test checks V press, release and cancellation in
 its own window. `--auto-soak 1800` uses
 1080p30, Auto enhancement and SR, 2× motion and a 5K offscreen drawable
 at 60 scheduled draws per second. It checks both media and wall time.

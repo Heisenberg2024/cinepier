@@ -1240,6 +1240,18 @@ extension NetworkPlaybackTests {
                 XCTAssertGreaterThan(shown, 0, "Window visible: \(panel.occlusionState.contains(.visible)), zero timestamps: \(skipped)")
                 XCTAssertGreaterThan(model.mpv.playbackTime - position, 2)
                 if automatic, sourceFPS == 60, motion.screenHz >= 60 {
+                    // Apply the same source-rate floor with Auto running.
+                    // GPU completion alone can pass while most drawables
+                    // have no presentation timestamp during a Space change.
+                    let state = "Auto \(role) \(surfaceState()) zero=\(skipped) " +
+                        "real=\(rate(real)) generated=\(rate(generated))"
+                    XCTAssertTrue(panel.screen == screen && panel.occlusionState.contains(.visible), state)
+                    XCTAssertGreaterThan(Double(inputs) / elapsed, 55, state)
+                    XCTAssertGreaterThan(Double(real) / elapsed, 54, state)
+                    if MotionPlan(mode: .auto, nominalFPS: sourceFPS, displayHz: motion.screenHz).enabled {
+                        XCTAssertGreaterThan(generated, 0, state)
+                    }
+
                     // The same video, screen and comparison at a 60 Hz draw
                     // cadence. Verify real 1:1 presentations after detaching
                     // the receiver. Do not change the physical display mode.
