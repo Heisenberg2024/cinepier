@@ -40,6 +40,9 @@ final class FrameInterpolator {
     private var configuredHeight = 0
     private var requestedGrid = SIMD2<Int>.zero
     var motionWidth: Int? { interpolator?.inputWidth }
+    var textureBytes: Int {
+        (depthTexture?.allocatedSize ?? 0) + (expandedMotion?.allocatedSize ?? 0) + (outputTexture?.allocatedSize ?? 0)
+    }
 
     // The first two outputs of a new instance and three after a reset
     // were input copies on M3 Max. Both callers warp during that interval.

@@ -50,6 +50,13 @@ struct PlaybackFrames {
         frames.removeAll(keepingCapacity: true)
     }
 
+    /// Under pressure give up scheduling history before dropping a new
+    /// source frame. Never discard the user's frozen picture.
+    mutating func trim() {
+        let newest = latest?.serial
+        frames.removeAll { $0.serial != newest && $0.inputSerial != heldInput }
+    }
+
     mutating func append(_ frame: MPVPlayer.Frame) {
         if let last = latest {
             if last.generation != frame.generation || frame.timeSeconds < last.timeSeconds {
@@ -80,7 +87,8 @@ struct PlaybackFrames {
     }
 
     mutating func due(at now: Double, after input: UInt64, rate: Double, interpolating: Bool = false,
-                      displayHz: Int = 120, scheduledSource: Bool = false) -> MPVPlayer.Frame? {
+                      displayHz: Int = 120, scheduledSource: Bool = false,
+                      lead: Double = 0) -> MPVPlayer.Frame? {
         heldInput = nil
         guard let last = frames.last(where: { $0.timeSeconds <= now }) else { return nil }
         // During interpolation the first slot of (last, upcoming) displays
@@ -90,11 +98,15 @@ struct PlaybackFrames {
         // schedule the next picture for its exact future presentation time.
         let tolerance = scheduledSource ? MotionClock.scheduledLead : MotionClock.phaseTolerance
         if input != 0, let upcoming = frames.first(where: { $0.timeSeconds > now }),
-           upcoming.timeSeconds - now <= tolerance,
-           input == upcoming.inputSerial ||
-               (input == last.inputSerial && (interpolating || (scheduledSource && upcoming.hasTarget))),
            upcoming.follows(last, rate: rate) {
-            return upcoming
+            let trusted = upcoming.hasTarget && last.hasTarget
+            let advance = trusted && lead.isFinite ? min(DisplayTiming.maximumLead, max(0, lead)) : 0
+            let remaining = upcoming.timeSeconds - now
+            // Losing the estimate must not rewind an already scheduled input.
+            if input == upcoming.inputSerial,
+               remaining <= tolerance + (trusted ? DisplayTiming.maximumLead : 0) { return upcoming }
+            if input == last.inputSerial, remaining <= tolerance + advance,
+               interpolating || (scheduledSource && upcoming.hasTarget) { return upcoming }
         }
         // Catch one missed pickup at most. After a stall, immediately
         // resynchronize to mpv instead of replaying the queue late.
@@ -111,7 +123,7 @@ struct PlaybackFrames {
 extension MPVPlayer.Frame {
     func follows(_ earlier: MPVPlayer.Frame, rate: Double) -> Bool {
         let span = timeSeconds - earlier.timeSeconds
-        guard generation == earlier.generation, !redraw,
+        guard generation == earlier.generation, color == earlier.color, !redraw,
               inputSerial == earlier.inputSerial &+ 1, span > 0, span < 0.5,
               CVPixelBufferGetWidth(pixelBuffer) == CVPixelBufferGetWidth(earlier.pixelBuffer),
               CVPixelBufferGetHeight(pixelBuffer) == CVPixelBufferGetHeight(earlier.pixelBuffer),

@@ -55,15 +55,6 @@ final class Renderer: NSObject, MTKViewDelegate {
         var frameSource: MPVPlayer?
         var sourceEpoch: UInt64 = 0
         var mediaID: UUID?
-        /// True while mpv is emitting PQ rather than SDR — MetalFX needs to
-        /// know, because its perceptual model assumes SDR-encoded input.
-        var hdrOutputActive = false
-        /// Pixel format of the frames mpv is producing. Carried in the
-        /// snapshot rather than read from the engine per draw: that read
-        /// takes the engine's state lock, which the render queue also holds
-        /// while publishing frames, so it put avoidable contention on the
-        /// hot path.
-        var sourcePixelFormat: MTLPixelFormat = PipelineFormat.metal
     }
     // SwiftUI can briefly overlap old and new surfaces in a transition.
     // Never let two delegates encode into the same owned targets in parallel.
@@ -89,9 +80,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             avSync: viewModel.metrics.avSync,
             frameSource: viewModel.mpv,
             sourceEpoch: source.epoch,
-            mediaID: viewModel.playbackState == .failed ? nil : viewModel.mediaSource?.id,
-            hdrOutputActive: viewModel.hdrOutputActive,
-            sourcePixelFormat: source.format
+            mediaID: viewModel.playbackState == .failed ? nil : viewModel.mediaSource?.id
         )
         settingsLock.lock()
         if snapshot.motionMode == .off || !snapshot.isPlaying || snapshot.hdrSource || snapshot.mediaID == nil {
@@ -138,17 +127,13 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var bypassUntil = -Double.infinity
     private var adaptive: AdaptivePicture!
     private var metalFXUpscaleSupported: Bool = true
-    /// Whether the live scaler was built for HDR input.
-    private var scalerConfiguredForHDR = false
     /// Drawable format the current render pipeline state was built for. A
     /// pipeline state whose colour attachment doesn't match the drawable
     /// fails to encode.
     private var drawablePixelFormat: MTLPixelFormat = PipelineFormat.drawable
 
-    /// Pixel format of the frames arriving from mpv (16-bit when this build
-    /// of libmpv accepts it, else 8-bit). Every texture the renderer creates
-    /// must match, or MetalFX and the compute kernels reject the mismatch.
-    /// Sampled per draw from the settings snapshot's frame source.
+    /// Use the actual pixel buffer, never a lagging SwiftUI format snapshot.
+    /// MetalFX descriptors must agree with both input and output textures.
     private var pipelinePixelFormat: MTLPixelFormat = PipelineFormat.metal
 
     // MARK: Frame Interpolation state
@@ -265,8 +250,6 @@ final class Renderer: NSObject, MTKViewDelegate {
             fatalError("SuperResVideoPlayer: could not create a Metal command queue.")
         }
         self.commandQueue = queue
-        // Starts at the 16-bit format; draw(in:) rebuilds this and its
-        // dependents if mpv reports it fell back to 8-bit.
         self.frameInterpolator = FrameInterpolator(device: device, pixelFormat: PipelineFormat.metal)
         super.init()
 
@@ -330,9 +313,6 @@ final class Renderer: NSObject, MTKViewDelegate {
         } catch {
             fatalError("SuperResVideoPlayer: failed to build compute pipeline states: \(error)")
         }
-
-        enhancementProcessor = EnhancementProcessor(device: device, library: library,
-                                                   pixelFormat: pipelinePixelFormat)
     }
 
     /// Builds the render pipeline for `drawablePixelFormat`. Kept separate
@@ -373,7 +353,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 
         // The layer can block during acquisition. Only now sample player
         // state and source clocks, which may have changed under us.
-        let settings = self.settings
+        var settings = self.settings
         guard let source = settings.frameSource else { return }
         if settings.mediaID != residentMediaID {
             if residentMediaID != nil { releaseMediaResources() }
@@ -387,49 +367,6 @@ final class Renderer: NSObject, MTKViewDelegate {
             reportSupportState()
         }
 
-        // MetalFX colour-processing mode is baked into its descriptors.
-        if settings.hdrOutputActive != scalerConfiguredForHDR {
-            processedFrame = nil
-            cachedInterpolation = nil
-            scalerConfiguredForHDR = settings.hdrOutputActive
-            spatialScaler = nil          // colour processing mode is baked in
-            failedScale = nil
-            adaptive.reset()
-            // The Neural enhancer also owns a MetalFX scaler whose colour
-            // processing mode is baked into its descriptor.
-            if let library = shaderLibrary {
-                enhancementProcessor = EnhancementProcessor(
-                    device: device, library: library,
-                    pixelFormat: pipelinePixelFormat,
-                    hdrInput: settings.hdrOutputActive)
-            }
-        }
-
-        // Rebuild textures if mpv falls back from 16-bit to 8-bit output.
-        let sourceFormat = settings.sourcePixelFormat
-        if sourceFormat != pipelinePixelFormat {
-            processedFrame = nil
-            cachedInterpolation = nil
-            previousSample = nil
-            currentSample = nil
-            lastFrameSerial = 0
-            motion.reset()
-            frameInterpolator.resetHistory()
-            pipelinePixelFormat = sourceFormat
-            spatialScaler = nil
-            failedScale = nil
-            warpOutputTexture = nil
-            adaptive.reset()
-            lastWarpSize = (0, 0)
-            // These bake the format into their MetalFX descriptors.
-            frameInterpolator = FrameInterpolator(device: device, pixelFormat: sourceFormat)
-            if let library = shaderLibrary {
-                enhancementProcessor = EnhancementProcessor(device: device, library: library,
-                                                           pixelFormat: sourceFormat,
-                                                           hdrInput: settings.hdrOutputActive)
-            }
-        }
-
         // Use one post-acquisition clock for input and phase selection.
         let tick = CACurrentMediaTime()
         let capacity = submissions.decision(at: tick, period: 1 / Double(max(1, motion.plan.displayHz)))
@@ -440,11 +377,24 @@ final class Renderer: NSObject, MTKViewDelegate {
         let limit = settings.display.maximumFPS > 0 ? min(settings.display.maximumFPS, MotionPlan.renderLimit)
             : MotionPlan.renderLimit
         let hz = settings.motionMode == .off && motion.plan.sourceFPS <= 60 ? min(60, limit) : limit
+        let lead = settings.isPlaying && currentSample?.frame.hasTarget == true
+            && motion.readout?.screenHz == settings.display.maximumFPS ? motion.displayTiming.lead : 0
         let frame = settings.mediaID == nil ? nil : source.frameForDisplay(
             forLoad: settings.sourceEpoch, at: tick, after: lastInputSerial,
             rate: settings.rate, playing: settings.isPlaying,
-            acceptEarlyPair: cursor.canAdvanceEarly, displayHz: hz)
+            acceptEarlyPair: cursor.canAdvanceEarly, displayHz: hz, lead: lead)
         if let frame {
+            if frame.metalFormat != pipelinePixelFormat {
+                // Retire any format-dependent targets before the next sample.
+                // In-flight commands retain their own textures and buffers.
+                releaseMediaResources()
+                pipelinePixelFormat = frame.metalFormat
+                frameInterpolator = FrameInterpolator(device: device, pixelFormat: pipelinePixelFormat)
+                enhancementProcessor = nil
+            }
+            // A color change may arrive before SwiftUI publishes the new
+            // settings. Do not use an SDR plan on an unknown or HDR sample.
+            settings.hdrSource = settings.hdrSource || frame.color?.isHDR != false
             if motion.configure(frame, settings: settings, now: tick) {
                 previousSample = nil
                 cursor = MotionCursor()
@@ -465,7 +415,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             if motionEnabled {
                 guard previousSample != nil else { return }
             } else {
-                guard current.frame.hasTarget, current.itemTimeSeconds - tick <= MotionClock.scheduledLead else { return }
+                guard current.frame.hasTarget, current.itemTimeSeconds - tick <= MotionClock.scheduledLead + DisplayTiming.maximumLead else { return }
                 futureTarget = current.itemTimeSeconds
             }
         }
@@ -485,7 +435,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         generatedKind = nil
         let nativePasses = frameInterpolator.encodedPasses
         let inSync = abs(settings.avSync ?? 0) < 0.075
-        guard let frameTexture = resolveDisplayTexture(at: tick, canGenerate: capacity.synthesize && inSync,
+        // Advance only the phase of an already delayed, clocked pair.
+        // Mixing scheduled and immediate presents for synthesized frames can
+        // discard a drawable at the compositor. Keep them on display ticks.
+        let phaseLead = frame?.hasTarget == true && previousSample?.frame.hasTarget == true
+            ? min(lead, motion.displayTiming.lead) : 0
+        guard let frameTexture = resolveDisplayTexture(at: tick, lead: phaseLead, canGenerate: capacity.synthesize && inSync,
                                                        commandBuffer: commandBuffer) else {
             // No frame to show (startup, or a new file just loaded):
             // present a clear (black) frame so stale content doesn't linger.
@@ -524,6 +479,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         if let cached {
             plan = cached.plan
         } else {
+            if plan.engine != .off, enhancementProcessor == nil, let library = shaderLibrary {
+                enhancementProcessor = EnhancementProcessor(device: device, library: library, pixelFormat: pipelinePixelFormat)
+            }
             if plan.engine != .off,
                let enhanced = enhancementProcessor?.process(frameTexture, neural: plan.engine == .neural,
                                                             strength: plan.strength, upscaling: plan.scale > 1,
@@ -554,6 +512,11 @@ final class Renderer: NSObject, MTKViewDelegate {
                     plan.scale = 1
                 }
             }
+        }
+        if cached == nil || motion.timing.intermediateBytes == nil {
+            motion.timing.intermediateBytes = frameInterpolator.textureBytes +
+                (warpOutputTexture?.allocatedSize ?? 0) + (spatialScaler?.output.allocatedSize ?? 0) +
+                (enhancementProcessor?.textureBytes ?? 0)
         }
         adaptive.measure(commandBuffer, raw: currentSample?.texture ?? frameTexture, now: now,
                          processed: cached == nil, health: commandHealth)
@@ -651,6 +614,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         motion.reset()
         currentSample = nil
         lastFrameSerial = 0
+        lastInputSerial = 0
         lastMediaGeneration = nil
         spatialScaler = nil
         failedScale = nil
@@ -691,10 +655,20 @@ final class Renderer: NSObject, MTKViewDelegate {
             lastMediaGeneration = frame.generation
             lastReadout = nil
         }
-        guard frame.serial != lastFrameSerial,
-              let texture = colorTextures.texture(for: frame.pixelBuffer, format: pipelinePixelFormat) else {
+        guard frame.serial != lastFrameSerial else { return }
+        guard let texture = colorTextures.texture(for: frame.pixelBuffer, format: pipelinePixelFormat) else {
+            // Do not label a retained picture with a newer frame's timing.
+            currentSample = nil
+            previousSample = nil
+            processedFrame = nil
+            cachedInterpolation = nil
+            frameInterpolator.resetHistory()
             return
         }
+        let bytes = CVPixelBufferGetBytesPerRow(frame.pixelBuffer) * CVPixelBufferGetHeight(frame.pixelBuffer)
+        motion.timing.surfaceBytes += bytes
+        if texture.iosurface == nil { motion.timing.uploadBytes += bytes }
+        motion.timing.surfaceDrops = frame.surfaceDrops
         cachedInterpolation = nil
         lastFrameSerial = frame.serial
         // A redraw may have replaced a video frame before this draw.
@@ -720,7 +694,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     /// Display one real interval behind mpv. The same delay applies when
     /// there is no synthetic slot, a cut was found, or Vision ran late.
-    private func resolveDisplayTexture(at tick: Double, canGenerate: Bool,
+    private func resolveDisplayTexture(at tick: Double, lead: Double, canGenerate: Bool,
                                        commandBuffer: MTLCommandBuffer) -> MTLTexture? {
         lastResolvedKind = .real
         guard let current = currentSample else { return nil }
@@ -728,7 +702,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let span = current.itemTimeSeconds - previous.itemTimeSeconds
         let outcome = motion.opticalFlow.outcome(serial: current.serial)
         if outcome?.status == .cut { frameInterpolator.resetHistory() }
-        let t = cursor.phase(elapsed: tick - current.itemTimeSeconds, span: span, plan: motion.plan,
+        let t = cursor.phase(elapsed: tick + lead - current.itemTimeSeconds, span: span, plan: motion.plan,
                              ordinal: previous.frame.inputSerial, ready: outcome?.flow != nil && tick >= bypassUntil)
         guard t < 1 else { return current.texture }
         guard t > 0, tick >= bypassUntil, let flow = outcome?.flow,
@@ -862,7 +836,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             return false
         }
         guard let scaler = SpatialPass(device: device, input: input, factor: factor,
-                                       format: pipelinePixelFormat, hdr: scalerConfiguredForHDR) else {
+                                       format: pipelinePixelFormat, hdr: false) else {
             // A failed size or temporary allocation failure is not a
             // permanent device capability. Avoid retrying on every draw.
             failedScale = (input, factor, now + 5)

@@ -145,11 +145,43 @@ struct MotionReadout: Sendable {
 /// All durations are in host seconds. CPU encode costs are not GPU times.
 struct MotionTimings: Sendable {
     var deferredDraws = 0, skippedPhases = 0
+    // Pitched RGB surfaces bound this window, and the subset copied by the
+    // non-IOSurface fallback. Neither counter estimates decoder bandwidth.
+    var surfaceBytes = 0, uploadBytes = 0
+    var surfaceDrops: UInt64?
+    var intermediateBytes: Int?
+    var displayLead = 0.0
     var notificationToFrame = MotionFeedback.Average()
     var softwareRender = MotionFeedback.Average()
     var submissionAge = MotionFeedback.Average()
     var interpolationEncode = MotionFeedback.Average()
     var scaleEncode = MotionFeedback.Average()
+}
+
+/// Estimate a small part of compositor latency from the previous real
+/// presentation window. This never changes mpv's clock or audio offset.
+/// Offline destinations and displays without presentation feedback get zero.
+struct DisplayTiming {
+    static let maximumLead = 0.006
+    private(set) var lead = 0.0
+
+    static func drawableCount(screenHz: Int) -> Int {
+        // A 180 Hz mode has a spare scan every two 120 Hz draws. At 120 Hz,
+        // two drawables starved native UHD interpolation on the built-in panel.
+        screenHz >= MotionPlan.renderLimit * 3 / 2 ? 2 : 3
+    }
+
+    mutating func observe(_ sample: MotionFeedback.Window, plan: MotionPlan) {
+        guard plan.displayHz >= 120, plan.uniformMidpoints || !plan.enabled,
+              plan.sourceFPS > 0, plan.sourceFPS <= 60.1, sample.presented >= 12,
+              sample.notPresented * 50 <= sample.presented, sample.failures == 0,
+              sample.clockError.mean != nil, let latency = sample.submitToPresent.mean,
+              latency >= (lead > 0 ? 0.008 : 0.010), latency < 0.075 else {
+            lead = 0
+            return
+        }
+        lead = min(Self.maximumLead, 0.75 / plan.targetFPS)
+    }
 }
 
 /// Count work until the GPU signals completion, independently of how many

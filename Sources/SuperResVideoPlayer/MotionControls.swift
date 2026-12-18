@@ -120,6 +120,10 @@ struct MotionDetails: View {
                     row("Flow requests · Late · Expired", "\(flow.requests) · \(flow.late) · \(flow.expired)")
                     row("Replaced · Failed · GPU errors", "\(flow.replaced) · \(flow.failed) · \(frames.failures)")
                     Divider()
+                    row("RGB surfaces · CPU upload (MiB)",
+                        "\(number(Double(timing.surfaceBytes) / 1_048_576)) · \(number(Double(timing.uploadBytes) / 1_048_576))")
+                    row("Intermediates (MiB) · Pool drops since load",
+                        "\(number(timing.intermediateBytes.map { Double($0) / 1_048_576 })) · \(timing.surfaceDrops.map(String.init) ?? "N/A")")
                     Text("Average time (ms)").fontWeight(.medium)
                     row("Decoder completion", "N/A")
                     row("mpv notification to RGB ready", ms(timing.notificationToFrame.mean))

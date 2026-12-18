@@ -28,6 +28,24 @@ final class MotionPipelineTests: XCTestCase {
                                redraw: redraw, generation: generation)
     }
 
+    func testMeasuredLeadNeverAdvancesUnclockedOrRewindsAlreadyScheduledInput() throws {
+        var queue = PlaybackFrames()
+        var first = try frame(1)
+        first.hasTarget = true
+        queue.append(first)
+        var second = try frame(2)
+        queue.append(second)
+        let now = second.timeSeconds - 0.004
+        XCTAssertEqual(queue.due(at: now, after: 1, rate: 1, scheduledSource: true, lead: 0.006)?.serial, 1)
+        second.hasTarget = true
+        queue.append(second)
+        XCTAssertEqual(queue.due(at: now, after: 1, rate: 1, scheduledSource: true, lead: 0.006)?.serial, 2)
+        XCTAssertEqual(queue.due(at: now + 0.001, after: 2, rate: 1, scheduledSource: true)?.serial, 2)
+        XCTAssertEqual(queue.due(at: now, after: 1, rate: 1, scheduledSource: true, lead: .nan)?.serial, 1)
+        XCTAssertEqual(queue.due(at: now, after: 1, rate: 1, lead: 0.006)?.serial, 1)
+        XCTAssertEqual(queue.paused(at: now)?.serial, 1)
+    }
+
     func testRateEstimatorRequiresStableDecoderSamplesAndIgnoresDropWindows() throws {
         var timing = SourceCadence(container: nil)
         for rate in [0, .nan, 999, 25, 60, 24] {

@@ -186,6 +186,10 @@ final class VideoSurface: MTKView {
                 maximumFPS = maximumFPS > 0 ? min(maximumFPS, active) : active
             }
         }
+        let count = DisplayTiming.drawableCount(screenHz: maximumFPS)
+        if let layer = layer as? CAMetalLayer, layer.maximumDrawableCount != count {
+            layer.maximumDrawableCount = count
+        }
         renderer?.setDisplay(DisplayGeometry(screen: pixels, points: bounds.size,
                                               backing: window.backingScaleFactor,
                                               fullScreen: window.styleMask.contains(.fullScreen),

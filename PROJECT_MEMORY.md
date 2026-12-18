@@ -73,3 +73,9 @@ Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原�
 - 5K 外屏 4K60 全屏 HTTP 三秒样本每秒上屏 60.00 个原帧和 60.00 个生成帧。原帧专项中位数 59.99 帧/秒。首次 1440p60 内屏全屏缺失时间戳且退出失败，切回 60 Hz 后也检查可见性和独立回调，再测 24 组通过。V 键和分屏仍共享插值相位。
 - 离线 `offline/markers.mp4` 只交给导出与读回测试，切勿作为静音播放样片。RIFE 仅有独立的 Metal 网格采样验证，未接入模型。解压、ad-hoc 签名、依赖闭包与回环 GUI 播放通过。
 - `SRV_MOTION_SAMPLES=1 python3 script/test-network.py --release --motion-soak 1800` 在 5K 离屏画布连续播放 4K60 回环流，108,000 个输入、107,832 帧生成。记录 107,942 次光流请求、43 次过期。约第 25 分钟转 Warp 并按冷却重试。mpv 解码/输出丢帧 0/2，A/V 峰值 0.87 ms。末段物理占用中位数比第 3–5 分钟高 9 MiB。长测未验证实体声画同步。
+
+## 第四阶段渲染
+
+- 在第三阶段的同一条 libmpv 软件渲染链路上，确认是普通 8 位 SDR 的输入使用 BGRA8，其余优先 RGBA16。MPVPlayer 在事件线程读 video-params 的原生节点，尺寸、色彩和格式跟随帧发布。PlaybackSurfacePool 用 64 字节行对齐和 5–8 张硬上限，满时先清理过期调度历史，再让 VO 跳过一次更新。保持 IOSurface 直接绑定和 GPU 完成前保活。
+- Neural 将准确的 2×2 块均值合入锐化，省去一张纹理。MotionTimings 核算已绑定的 RGB 缓冲字节、上传回退、池满和自有中间纹理，不估算解码器、MetalFX 内部分配。
+- VideoSurface 在 180 Hz 及以上使用两张 drawable，120 Hz 留三张。DisplayTiming 只为有真实呈现时间及媒体目标的稳定样本提供至多 6 ms 提前量。原帧按目标时刻定时提交，插帧按显示节拍提交。内屏双缓冲和逐个定时提交生成帧的原型都出现实测呈现缺失。

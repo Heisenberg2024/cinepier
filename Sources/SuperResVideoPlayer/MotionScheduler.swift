@@ -31,6 +31,7 @@ final class MotionScheduler {
     private var previousInput: UInt64?
     private var decoderDrops: Int64?, outputDrops: Int64?
     var timing = MotionTimings()
+    private(set) var displayTiming = DisplayTiming()
     var level: Int { budget.level }
 
     func preferNative(source: PixelSize) -> Bool {
@@ -47,6 +48,7 @@ final class MotionScheduler {
         epoch = nil
         feedback = MotionFeedback()
         readout = nil
+        displayTiming = DisplayTiming()
         feed = nil
         opticalFlow.reset(releaseBuffers: true)
     }
@@ -103,6 +105,7 @@ final class MotionScheduler {
         }
         let reset = changed || before != budget.level || nativeWasPaused != budget.nativePaused
         if reset {
+            displayTiming = DisplayTiming()
             if !changed { feedback = MotionFeedback() }
             plan = MotionPlan(mode: next.hdr ? .off : next.mode, nominalFPS: next.nominal,
                               playbackRate: next.rate, displayHz: next.displayHz, load: budget.level)
@@ -111,6 +114,7 @@ final class MotionScheduler {
                 ? opticalFlow.makeFeed(generation: frame.generation, plan: plan, rate: next.rate, load: budget.level)
                 : nil
         }
+        if !reset, sample { displayTiming.observe(window, plan: plan) }
         if changed || sample {
             readout = MotionReadout(sampledAt: now, mode: next.mode, nominalFPS: next.nominal, screenHz: next.displayHz,
                                     plan: plan, level: level, playing: next.playing,
@@ -134,6 +138,7 @@ final class MotionScheduler {
 
     private func startWindow(_ settings: Renderer.RenderSettings, now: Double) {
         timing = MotionTimings()
+        timing.displayLead = displayTiming.lead
         start = now
         inputs = 0
         missed = 0

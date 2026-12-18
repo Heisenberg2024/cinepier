@@ -20,47 +20,37 @@ final class EnhancementProcessor {
     }
 
     private let device: MTLDevice
-    /// Pixel format of the textures flowing through this processor. Defaults
-    /// to 8-bit for the export path; playback passes its 16-bit format.
     private let pixelFormat: MTLPixelFormat
-    /// MetalFX must interpret PQ/HLG input as HDR; perceptual mode assumes
-    /// SDR-encoded values and visibly compresses highlights.
-    private let hdrInput: Bool
     private let enhancePipeline: MTLComputePipelineState
     private let blendPipeline: MTLComputePipelineState
-    private let downsamplePipeline: MTLComputePipelineState
 
     private var casOutput: MTLTexture?
-    private var neuralDownscaled: MTLTexture?
     private var neuralScaler: SpatialPass?
     private var lastSize: (width: Int, height: Int) = (0, 0)
     private(set) var neuralSupported = true
     private(set) var usedNeural = false
 
     init?(device: MTLDevice, library: MTLLibrary,
-          pixelFormat: MTLPixelFormat = .bgra8Unorm,
-          hdrInput: Bool = false) {
+          pixelFormat: MTLPixelFormat = .bgra8Unorm) {
         guard let enhanceFn = library.makeFunction(name: "enhanceKernel"),
-              let downsampleFn = library.makeFunction(name: "downsampleKernel"),
               let enhance = try? device.makeComputePipelineState(function: enhanceFn),
               let blendFn = library.makeFunction(name: "blendEnhancementKernel"),
-              let blend = try? device.makeComputePipelineState(function: blendFn),
-              let downsample = try? device.makeComputePipelineState(function: downsampleFn) else {
+              let blend = try? device.makeComputePipelineState(function: blendFn) else {
             return nil
         }
         self.device = device
         self.pixelFormat = pixelFormat
-        self.hdrInput = hdrInput
         self.enhancePipeline = enhance
         self.blendPipeline = blend
-        self.downsamplePipeline = downsample
     }
+
+    /// Private intermediate textures owned here, excluding MetalFX internals.
+    var textureBytes: Int { (neuralScaler?.output.allocatedSize ?? 0) + (casOutput?.allocatedSize ?? 0) }
 
     /// Drop per-video resources on the encoding thread, keeping pipelines.
     func releaseTextures() {
         lastSize = (0, 0)
         neuralScaler = nil
-        neuralDownscaled = nil
         casOutput = nil
     }
 
@@ -79,12 +69,11 @@ final class EnhancementProcessor {
         let sharpness: Float = (upscaling ? 0.48 : 1) * (lineArt ? 0.50 : 1)
         var reconstructed = input
         if neural, neuralSupported,
-           let downscaled = neuralDownscaled,
            let upscaled = neuralScaler?.encode(input, on: commandBuffer) {
-            if downsample(from: upscaled, to: downscaled, commandBuffer: commandBuffer) {
-                reconstructed = downscaled
-                usedNeural = true
-            }
+            // The scaler produces exactly 2x. A linear sample at each block
+            // center performs the 2×2 average in the CAS pass.
+            reconstructed = upscaled
+            usedNeural = true
         }
 
         // Blend the complete result against the pre-reconstruction input,
@@ -129,18 +118,16 @@ final class EnhancementProcessor {
         }
         guard wantNeural else {
             neuralScaler = nil
-            neuralDownscaled = nil
             return
         }
         if neuralSupported, neuralScaler == nil {
             guard let pass = SpatialPass(device: device, input: PixelSize(width, height),
-                                         factor: 2, format: pixelFormat, hdr: hdrInput),
-                  let downscaled = makeTexture(width: width, height: height) else {
+                                         factor: 2, format: pixelFormat, hdr: false),
+                  pass.output.width == 2 * width, pass.output.height == 2 * height else {
                 neuralSupported = false
                 return
             }
             neuralScaler = pass
-            neuralDownscaled = downscaled
         }
     }
 
@@ -151,19 +138,6 @@ final class EnhancementProcessor {
         descriptor.usage = [.shaderRead, .shaderWrite]
         descriptor.storageMode = .private
         return device.makeTexture(descriptor: descriptor)
-    }
-
-    private func downsample(from src: MTLTexture, to dst: MTLTexture,
-                            commandBuffer: MTLCommandBuffer) -> Bool {
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return false }
-        encoder.setComputePipelineState(downsamplePipeline)
-        encoder.setTexture(src, index: 0)
-        encoder.setTexture(dst, index: 1)
-        let group = MTLSize(width: 16, height: 16, depth: 1)
-        let grid = MTLSize(width: (dst.width + 15) / 16, height: (dst.height + 15) / 16, depth: 1)
-        encoder.dispatchThreadgroups(grid, threadsPerThreadgroup: group)
-        encoder.endEncoding()
-        return true
     }
 
     private func applyCAS(to input: MTLTexture, original: MTLTexture,
@@ -177,8 +151,8 @@ final class EnhancementProcessor {
         var params = params
         encoder.setBytes(&params, length: MemoryLayout<EnhanceParams>.size, index: 0)
         let group = MTLSize(width: 16, height: 16, depth: 1)
-        let grid = MTLSize(width: (input.width + 15) / 16,
-                           height: (input.height + 15) / 16,
+        let grid = MTLSize(width: (output.width + 15) / 16,
+                           height: (output.height + 15) / 16,
                            depth: 1)
         encoder.dispatchThreadgroups(grid, threadsPerThreadgroup: group)
         encoder.endEncoding()

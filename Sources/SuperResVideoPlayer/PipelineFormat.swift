@@ -1,39 +1,81 @@
 import CoreVideo
 import Metal
+import SuperResCore
 
-/// The pixel format the **playback** pipeline runs at, in one place so the
-/// three representations can never drift apart: what mpv is asked to write,
-/// what CoreVideo allocates, and what Metal sees.
-///
-/// Playback attempts the higher precision software format first. Pixel
-/// precision alone does not tell us how HDR was mapped. Export stays SDR.
+/// Playback still uses mpv's CPU-visible software target. The Core Video
+/// and Metal formats in a row describe the same bytes, without a swizzle.
 enum PipelineFormat {
-
-    /// What `MPV_RENDER_PARAM_SW_FORMAT` is set to. Undocumented but probed
-    /// as working. Check the result of mpv_render_context_render at runtime.
-    static let mpvSoftwareFormat = "rgba64le"
-
-    /// R,G,B,A × 16-bit little-endian — the CoreVideo layout matching
-    /// `mpvSoftwareFormat` byte for byte.
-    static let coreVideo: OSType = kCVPixelFormatType_64RGBALE
-
-    /// The Metal view of the same memory. Used for every *texture* in the
-    /// pipeline — the frame wrap, MetalFX in/out, warp and enhance targets.
+    static let coreVideo = kCVPixelFormatType_64RGBALE
     static let metal: MTLPixelFormat = .rgba16Unorm
-
-    /// CAMetalLayer accepts this 10-bit format, unlike rgba16Unorm.
-    /// Keeping the layer format fixed avoids view and texture-cache churn.
-    /// The active colorspace is sRGB. No PQ passthrough is inferred.
     static let drawable: MTLPixelFormat = .rgb10a2Unorm
 
-    // MARK: 8-bit fallback
-
-    /// If a machine's libmpv rejects the 16-bit format (it is undocumented,
-    /// so a future build could drop it), the player falls back to these and
-    /// behaves exactly as it did before.
     enum Fallback {
-        static let mpvSoftwareFormat = "bgr0"
-        static let coreVideo: OSType = kCVPixelFormatType_32BGRA
+        static let coreVideo = kCVPixelFormatType_32BGRA
         static let metal: MTLPixelFormat = .bgra8Unorm
+    }
+
+    enum Storage: String {
+        case rgba16 = "rgba64le"
+        case bgra8 = "bgra"
+        // libmpv guarantees bgr0. Its unused fourth byte is not alpha.
+        case bgr0
+
+        var pixelType: OSType { self == .rgba16 ? PipelineFormat.coreVideo : Fallback.coreVideo }
+        var metal: MTLPixelFormat { self == .rgba16 ? PipelineFormat.metal : Fallback.metal }
+        var bytesPerPixel: Int { self == .rgba16 ? 8 : 4 }
+    }
+
+    /// Never infer 8 bits from a missing or novel format. The high precision
+    /// path is retained for wide gamut, HDR and all higher depth inputs.
+    static func storage(for source: MPVPlayer.ColorInfo?) -> Storage {
+        guard let source, !source.isHDR, source.bitDepth == 8,
+              let gamma = source.gamma, let primaries = source.primaries,
+              let format = source.pixelFormat,
+              ["bt.1886", "srgb", "gamma2.2", "gamma2.4"].contains(gamma),
+              ["bt.709", "bt.601-525", "bt.601-625"].contains(primaries),
+              ["nv12", "nv21", "yuv420p", "yuv422p", "yuv444p", "yuvj420p", "yuvj422p",
+               "yuvj444p", "rgb24", "bgr24", "bgra", "rgba", "gbrp"].contains(format) else {
+            return .rgba16
+        }
+        return .bgra8
+    }
+}
+
+/// Only the serial mpv render queue allocates here. Three queued pictures,
+/// an in-flight pair and a Vision request can overlap. The upper bound also
+/// covers stalled clients that retain frames. Core Video only recycles a
+/// buffer after the last consumer (including GPU callbacks) lets go.
+final class PlaybackSurfacePool {
+    let size: PixelSize
+    let storage: PipelineFormat.Storage
+    private let pool: CVPixelBufferPool
+    private let limits: CFDictionary
+
+    init?(size: PixelSize, storage: PipelineFormat.Storage) {
+        guard VideoMath.canAllocatePlaybackFrame(width: size.width, height: size.height) else { return nil }
+        let attributes: [String: Any] = [
+            kCVPixelBufferWidthKey as String: size.width,
+            kCVPixelBufferHeightKey as String: size.height,
+            kCVPixelBufferPixelFormatTypeKey as String: storage.pixelType,
+            kCVPixelBufferBytesPerRowAlignmentKey as String: 64,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]
+        ]
+        var result: CVPixelBufferPool?
+        guard CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &result) == kCVReturnSuccess,
+              let result else { return nil }
+        self.pool = result
+        self.size = size
+        self.storage = storage
+        let frameBytes = ((size.width * storage.bytesPerPixel + 63) & ~63) * size.height
+        let capacity = max(5, min(8, (512 * 1024 * 1024) / frameBytes))
+        limits = [kCVPixelBufferPoolAllocationThresholdKey as String: capacity] as CFDictionary
+    }
+
+    func acquire() -> CVPixelBuffer? {
+        var pixel: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, limits, &pixel) == kCVReturnSuccess
+        else { return nil }
+        return pixel
     }
 }

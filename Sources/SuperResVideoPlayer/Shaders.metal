@@ -38,8 +38,10 @@ fragment float4 videoFragmentShader(VertexOut in [[stage_in]],
     bool showSource = comparison.x == 1.0
         || (comparison.x == 2.0 && in.uv.x < comparison.y)
         || (comparison.x == 3.0 && in.uv.y < comparison.y);
-    if (showSource) return original.sample(s, in.uv, level(0));
-    return enhanced.sample(s, in.uv, level(0));
+    // mpv bgr0 does not define alpha. Keep the video plane opaque.
+    float3 rgb = showSource ? original.sample(s, in.uv, level(0)).rgb
+                            : enhanced.sample(s, in.uv, level(0)).rgb;
+    return float4(rgb, 1.0);
 }
 
 // MARK: - AI Image Enhancer
@@ -82,21 +84,24 @@ kernel void enhanceKernel(texture2d<float, access::sample> inputTexture [[textur
         return;
     }
 
-    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    float2 texSize = float2(width, height);
-    float2 uv = (float2(gid) + 0.5) / texSize;
-    float2 px = 1.0 / texSize;
+    // Pixel coordinates put the Classic read on a texel center (n + .5)
+    // and a 2× Neural read between four texels (2n + 1). Clamp the source
+    // neighborhood before scaling so borders average whole blocks as well.
+    constexpr sampler s(coord::pixel, filter::linear, address::clamp_to_edge);
+    float step = inputTexture.get_width() == width ? 1.0f : 2.0f;
+    float2 center = (float2(gid) + 0.5f) * step;
+    float2 loUV = max(center - step, float2(0.5f * step));
+    float2 hiUV = min(center + step, (float2(width, height) - 0.5f) * step);
 
-    // 3x3 neighborhood.
-    float3 a = inputTexture.sample(s, uv + float2(-px.x, -px.y)).rgb;
-    float3 b = inputTexture.sample(s, uv + float2( 0.0,  -px.y)).rgb;
-    float3 c = inputTexture.sample(s, uv + float2( px.x, -px.y)).rgb;
-    float3 d = inputTexture.sample(s, uv + float2(-px.x,  0.0)).rgb;
-    float3 e = inputTexture.sample(s, uv).rgb;
-    float3 f = inputTexture.sample(s, uv + float2( px.x,  0.0)).rgb;
-    float3 g = inputTexture.sample(s, uv + float2(-px.x,  px.y)).rgb;
-    float3 h = inputTexture.sample(s, uv + float2( 0.0,   px.y)).rgb;
-    float3 i = inputTexture.sample(s, uv + float2( px.x,  px.y)).rgb;
+    float3 a = inputTexture.sample(s, loUV).rgb;
+    float3 b = inputTexture.sample(s, float2(center.x, loUV.y)).rgb;
+    float3 c = inputTexture.sample(s, float2(hiUV.x, loUV.y)).rgb;
+    float3 d = inputTexture.sample(s, float2(loUV.x, center.y)).rgb;
+    float3 e = inputTexture.sample(s, center).rgb;
+    float3 f = inputTexture.sample(s, float2(hiUV.x, center.y)).rgb;
+    float3 g = inputTexture.sample(s, float2(loUV.x, hiUV.y)).rgb;
+    float3 h = inputTexture.sample(s, float2(center.x, hiUV.y)).rgb;
+    float3 i = inputTexture.sample(s, hiUV).rgb;
 
     // Light edge-aware denoise: blend toward the cross average only in
     // flat regions (high local range = edge = leave untouched). Cleans up
@@ -125,7 +130,7 @@ kernel void enhanceKernel(texture2d<float, access::sample> inputTexture [[textur
 }
 
 /// Area-averaging downsample from a larger source to a smaller destination.
-/// Used by the Neural/Max image enhancers to bring a 2x/4x reconstructed
+/// Used by offline Max to bring a reconstructed
 /// image back to the frame's native size. Replaces MPSImageLanczosScale
 /// (whose internal temp-texture allocation could abort). Averages an NxN
 /// grid across each destination pixel's source footprint (N clamped to 4).

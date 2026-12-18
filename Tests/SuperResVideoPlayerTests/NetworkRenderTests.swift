@@ -75,6 +75,8 @@ private extension MotionReadout {
             "missed=\(missed) deferred=\(timing.deferredDraws) skippedSlots=\(timing.skippedPhases) " +
             "flowMs=\(value(mean)) queueMs=\(value(queue)) requests=\(flow.requests) " +
             "late=\(flow.late) expired=\(flow.expired) replaced=\(flow.replaced) failed=\(flow.failed) cuts=\(flow.cuts) " +
+            "leadMs=\(value(timing.displayLead)) intermediateBytes=\(timing.intermediateBytes.map(String.init) ?? "N/A") " +
+            "boundBytes=\(timing.surfaceBytes) uploadBytes=\(timing.uploadBytes) poolDrops=\(timing.surfaceDrops.map(String.init) ?? "N/A") " +
             "sourceMs=\(value(timing.notificationToFrame.mean)) swMs=\(value(timing.softwareRender.mean)) " +
             "fiGpuMs=\(value(frames.interpolationGPU.mean)) srGpuMs=\(value(frames.scalingGPU.mean)) " +
             "fiEncodeMs=\(value(timing.interpolationEncode.mean)) srEncodeMs=\(value(timing.scaleEncode.mean)) " +
