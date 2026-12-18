@@ -86,7 +86,7 @@ struct PlaybackCommands: Commands {
         }
 
         CommandMenu("Playback") {
-            Button(viewModel.isPlaying ? "Pause" : "Play") {
+            Button(viewModel.wantsPlayback ? "Pause" : "Play") {
                 viewModel.togglePlayPause()
             }
             .keyboardShortcut(.space, modifiers: [])

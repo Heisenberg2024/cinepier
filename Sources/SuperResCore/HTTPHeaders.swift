@@ -10,7 +10,7 @@ public struct HTTPHeaders: Equatable, Sendable {
         public var errorDescription: String? {
             switch self {
             case .header: return "Use one public header per line, such as X-Player: Example. Credentials and transport headers are not supported."
-            case .referer: return "Referer must be an HTTP or HTTPS URL."
+            case .referer: return "Use a public HTTP(S) Referer without private parameters and an Origin without a path."
             case .duplicate: return "Remove the duplicate request header."
             }
         }
@@ -28,7 +28,7 @@ public struct HTTPHeaders: Equatable, Sendable {
 
     public mutating func add(_ name: String, _ value: String) throws {
         let key = name.lowercased()
-        guard fields.count < 24, name.range(of: #"^[A-Za-z][A-Za-z0-9-]{0,63}$"#, options: .regularExpression) != nil,
+        guard fields.count < 24, name.range(of: #"^[A-Za-z][A-Za-z0-9-]{0,63}\z"#, options: .regularExpression) != nil,
               Self.isPublicField(key), value.rangeOfCharacter(from: .controlCharacters) == nil,
               !value.trimmingCharacters(in: .whitespaces).isEmpty, value.utf8.count <= 4096 else {
             throw Invalid.header
@@ -37,8 +37,15 @@ public struct HTTPHeaders: Equatable, Sendable {
         let trimmed = value.trimmingCharacters(in: .whitespaces)
         if ["referer", "origin"].contains(key) {
             guard trimmed.lowercased().hasPrefix("https://") || trimmed.lowercased().hasPrefix("http://"),
-                  let address = try? MediaSource(network: trimmed, mode: .direct) else { throw Invalid.referer }
-            fields[name] = address.playbackArgument
+                  let address = try? MediaSource(network: trimmed),
+                  PlaybackHistory.canRemember(address) else { throw Invalid.referer }
+            let url = address.originalURL
+            if key == "origin" {
+                guard url.query == nil, url.path.isEmpty || url.path == "/" else { throw Invalid.referer }
+                fields[name] = url.path == "/" ? String(address.playbackArgument.dropLast()) : address.playbackArgument
+            } else {
+                fields[name] = address.playbackArgument
+            }
         } else {
             fields[name] = trimmed
         }
@@ -48,7 +55,7 @@ public struct HTTPHeaders: Equatable, Sendable {
         if ["user-agent", "referer", "origin", "accept", "accept-language", "dnt",
             "sec-fetch-mode", "sec-fetch-site", "sec-fetch-dest"].contains(key) { return true }
         // mpv may send these on redirects and media segments too.
-        return key.hasPrefix("x-") && !["cookie", "token", "auth", "api-key", "secret", "session",
+        return key.hasPrefix("x-") && !["cookie", "token", "auth", "key", "secret", "session",
             "forwarded", "proxy", "password", "signature"].contains(where: key.contains)
     }
 

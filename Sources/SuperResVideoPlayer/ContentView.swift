@@ -120,10 +120,11 @@ struct ContentView: View {
         // Drag a video file straight onto the picture to open it.
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             guard let provider = providers.first else { return false }
+            let token = playerViewModel.beginFileDrop()
             _ = provider.loadObject(ofClass: URL.self) { url, _ in
                 guard let url, url.isFileURL else { return }
                 Task { @MainActor in
-                    playerViewModel.load(url: url)
+                    playerViewModel.finishFileDrop(url, token: token)
                 }
             }
             return true
@@ -206,11 +207,10 @@ struct ContentView: View {
 
             if playerViewModel.mediaSource != nil && !playerViewModel.localOnlyReason.isEmpty {
                 HStack {
-                    if playerViewModel.isResolving {
-                        ProgressView().controlSize(.small)
-                        Text("Resolving website…")
-                        Button("Cancel") { playerViewModel.closeMedia() }
-                    } else if !playerViewModel.qualities.isEmpty {
+                    if playerViewModel.mediaSource?.isStream == true {
+                        NetworkStatus(model: playerViewModel)
+                    }
+                    if !playerViewModel.qualities.isEmpty {
                         Picker("Quality", selection: Binding(
                             get: { playerViewModel.quality },
                             set: { playerViewModel.retryPlayback(quality: $0) }
@@ -220,6 +220,7 @@ struct ContentView: View {
                             }
                         }
                         .fixedSize()
+                        .disabled(!playerViewModel.isLoaded && playerViewModel.playbackState != .failed)
                         if let cover = playerViewModel.thumbnail {
                             Link("View Cover…", destination: cover)
                         }
@@ -409,7 +410,7 @@ struct ContentView: View {
                     }
                 }
                 .frame(width: 200)
-                .disabled(playerViewModel.isGeneratingSubtitles || playerViewModel.mediaSource?.isStream == true)
+                .disabled(playerViewModel.isGeneratingSubtitles || (playerViewModel.mediaSource != nil && !playerViewModel.canProcessLocalFile))
 
                 if playerViewModel.isGeneratingSubtitles {
                     ProgressView(value: playerViewModel.subtitleGenerationProgress)

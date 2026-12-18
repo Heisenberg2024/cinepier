@@ -50,12 +50,26 @@ struct YTDLPService: Sendable {
     func resolve(_ source: MediaSource, headers: HTTPHeaders = HTTPHeaders(),
                  timeout: TimeInterval = 30) async throws -> WebsiteMedia {
         guard source.kind == .websiteURL else { throw Failure.invalid }
-        var args = baseArguments + ["--no-playlist", "--simulate", "--skip-download", "--dump-single-json",
+        var args = baseArguments + ["--no-playlist", "--playlist-end", "1", "--simulate", "--skip-download", "--dump-single-json",
                                     "--socket-timeout", "10", "--retries", "1", "--extractor-retries", "1"]
-        for (name, value) in headers.fields { args += ["--add-headers", "\(name):\(value)"] }
-        // Batch stdin keeps even a signed original address out of argv.
-        args += ["--batch-file", "-"]
-        let data = try await ExtractorJob().run(executable, args, input: Data((source.playbackArgument + "\n").utf8),
+        let input: String
+        if headers.fields.isEmpty {
+            args += ["--batch-file", "-"]
+            input = source.playbackArgument + "\n"
+        } else {
+            // yt-dlp parses a config file as shlex tokens. Pass only our own
+            // option names, quote each value as a single token, and use an
+            // anonymous pipe. Neither URL nor headers enter argv or a file.
+            func quote(_ value: String) -> String {
+                "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            }
+            args += ["--config-locations", "-"]
+            let fields = headers.fields.sorted { $0.key < $1.key }.map {
+                "--add-headers " + quote($0.key + ":" + $0.value)
+            }
+            input = (fields + [quote(source.playbackArgument)]).joined(separator: "\n") + "\n"
+        }
+        let data = try await ExtractorJob().run(executable, args, input: Data(input.utf8),
                                                 timeout: timeout, limit: 8 * 1024 * 1024)
         try Task.checkCancellation()
         return try WebsiteMedia(data: data)
@@ -127,19 +141,42 @@ private final class ExtractorJob: @unchecked Sendable {
         guard posix_spawn(&pid, executable.path, &actions, &attributes, &argv, &env) == 0 else { throw Failure.failed }
         lock.lock()
         child = pid
+        let cancelledDuringSpawn = cancelled
         lock.unlock()
         defer {
+            // Do not hold the cancellation lock across a blocking wait.
+            // The group leader stays waitable until its helpers have been
+            // signalled, so even early stdout closure cannot leak helpers.
             lock.lock()
-            if child > 0 {
-                kill(-child, SIGKILL)
-                while waitpid(child, nil, 0) < 0 && errno == EINTR {}
-                child = 0
-            }
+            let owned = child
+            child = 0
             lock.unlock()
+            if owned > 0 {
+                kill(-owned, SIGKILL)
+                while waitpid(owned, nil, 0) < 0 && errno == EINTR {}
+            }
         }
+        if cancelledDuringSpawn { throw CancellationError() }
         try output.fileHandleForWriting.close()
         try stdinPipe.fileHandleForReading.close()
-        if !input.isEmpty { try writer.write(contentsOf: input) }
+        try input.withUnsafeBytes { buffer in
+            guard let start = buffer.baseAddress else { return }
+            var offset = 0
+            while offset < buffer.count {
+                lock.lock()
+                let stopped = cancelled
+                lock.unlock()
+                if stopped { throw CancellationError() }
+                guard ProcessInfo.processInfo.systemUptime < deadline else { throw Failure.timeout }
+                let count = Darwin.write(writer.fileDescriptor, start.advanced(by: offset), buffer.count - offset)
+                if count > 0 {
+                    offset += count
+                } else if errno == EAGAIN || errno == EINTR {
+                    var descriptor = pollfd(fd: writer.fileDescriptor, events: Int16(POLLOUT), revents: 0)
+                    _ = poll(&descriptor, 1, 50)
+                } else { throw Failure.failed }
+            }
+        }
         try writer.close()
 
         var data = Data()
@@ -155,18 +192,19 @@ private final class ExtractorJob: @unchecked Sendable {
                 guard data.count + count <= limit else { throw Failure.oversized }
                 data.append(contentsOf: bytes.prefix(count))
             } else if count == 0 {
+                var info = siginfo_t()
+                let result = waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT)
+                let error = errno
                 lock.lock()
-                var status: Int32 = 0
-                let result = waitpid(pid, &status, WNOHANG)
-                if result == pid || (result < 0 && errno == ECHILD) { child = 0 }
+                if result < 0 && error == ECHILD { child = 0 }
                 let wasCancelled = cancelled
                 lock.unlock()
                 if wasCancelled { throw CancellationError() }
-                if result == pid {
-                    guard status == 0 else { throw Failure.failed }
+                if result == 0, info.si_pid == pid {
+                    guard info.si_code == CLD_EXITED && info.si_status == 0 else { throw Failure.failed }
                     return data
                 }
-                if result < 0 && errno != EINTR { throw Failure.failed }
+                if result < 0 && error != EINTR { throw Failure.failed }
                 usleep(10_000)
             } else if errno == EAGAIN || errno == EINTR {
                 var descriptor = pollfd(fd: reader.fileDescriptor, events: Int16(POLLIN), revents: 0)

@@ -14,6 +14,9 @@ final class MediaSourceTests: XCTestCase {
         }
         XCTAssertThrowsError(try MediaSource(file: XCTUnwrap(URL(string: "https://example.org/v"))))
         XCTAssertThrowsError(try MediaSource(file: XCTUnwrap(URL(string: "file://evil.example/tmp/path"))))
+        for path in ["file:///movie?token=key", "file:///movie#secret", "file://user@localhost/movie"] {
+            XCTAssertThrowsError(try MediaSource(file: XCTUnwrap(URL(string: path))))
+        }
     }
 
     func testSignedHTTPPreservesExactEscapesOrderAndDuplicates() throws {
@@ -47,7 +50,8 @@ final class MediaSourceTests: XCTestCase {
         for input in ["", "/Users/name/v.mp4", "file:///etc/hosts", "edl://v.mp4", "data:,x", "javascript:alert(1)",
                       "ytdl://site", "ftp://example.org/", "https://", "http:///foo", "http://wrong host/video",
                       "https://a:b@example.org", "https://host:65536/v", "https://host:0/v", "https://host:port/v",
-                      "https://host/abc%ZZ", "http://host/a\r\nHeader: value", "http://host/a%0Db", "http://host/\u{0}a",
+                      "http://host:123456789123456789123456789/video", "http://host:+42/a", "https://.example.org",
+                      "https://foo..bar/x", "https://host/abc%ZZ", "http://host/a\r\nHeader: value", "http://host/a%0Db", "http://host/\u{0}a",
                       "https://host\\@evil.example/x", "not a url", "--foo"] {
             XCTAssertThrowsError(try MediaSource(network: input), "Accepted \(input)")
         }

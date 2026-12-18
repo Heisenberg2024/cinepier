@@ -6,20 +6,20 @@ import SuperResCore
 
 @MainActor
 final class NetworkPlaybackTests: XCTestCase {
-    private func testModel() throws -> PlayerViewModel {
+    func makeModel() throws -> PlayerViewModel {
         let suite = "srv-test-\(UUID().uuidString)"
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
         addTeardownBlock { store.removePersistentDomain(forName: suite) }
         return PlayerViewModel(store: store)
     }
 
-    private func server() throws -> String {
+    func server() throws -> String {
         guard let server = ProcessInfo.processInfo.environment["SRV_TEST_HTTP"],
               server.hasPrefix("http://127.0.0.1:") else { throw XCTSkip("Run python3 script/test-network.py") }
         return server
     }
 
-    private func waitFor(_ description: String, timeout: Double = 5,
+    @nonobjc func waitFor(_ description: String, timeout: Double = 5,
                          _ condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition() {
@@ -37,7 +37,7 @@ final class NetworkPlaybackTests: XCTestCase {
         defer { player.shutdown() }
         var error: String?
         var audio = false
-        player.onError = { error = $0 }
+        player.onError = { error = $0.message }
         player.onTracksChanged = { audio = $0.contains { $0.kind == .audio && $0.isSelected } }
         for path in ["encoded%20name%2Fx?x=1+2&x=%2F%26%25&sig=a==", "clip.mkv", "clip.webm", "master.m3u8"] {
             audio = false
@@ -56,7 +56,7 @@ final class NetworkPlaybackTests: XCTestCase {
         let player = MPVPlayer()
         defer { player.shutdown() }
         var errors = [String]()
-        player.onError = { errors.append($0) }
+        player.onError = { errors.append($0.message) }
         player.load(try MediaSource(network: base + "/stall"))
         try await Task.sleep(nanoseconds: 150_000_000)
         for _ in 0..<8 {
@@ -74,7 +74,7 @@ final class NetworkPlaybackTests: XCTestCase {
 
     func testDirectPlaybackCapabilitiesSeekPauseAndTrackChanges() async throws {
         let base = try server()
-        let model = try testModel()
+        let model = try makeModel()
         defer { model.closeMedia(); model.mpv.shutdown() }
         model.load(try MediaSource(network: base + "/clip.mp4"))
         try await waitFor("loaded tracks") { model.canSeek && model.audioTracks.count == 2 && model.currentTime > 0.1 }
@@ -107,7 +107,7 @@ final class NetworkPlaybackTests: XCTestCase {
         let player = MPVPlayer()
         defer { player.shutdown() }
         var error: String?
-        player.onError = { error = $0 }
+        player.onError = { error = $0.message }
         player.load(try MediaSource(network: tls + "/clip.mp4?secret=do_not_log"))
         try await waitFor("untrusted certificate rejection") { error != nil || player.latestFrame != nil }
         XCTAssertNil(player.latestFrame)
@@ -127,7 +127,7 @@ final class NetworkPlaybackTests: XCTestCase {
     func testNetworkRendererProcessesEnhancedAndInterpolatedFrames() async throws {
         let base = try server()
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
-        let model = try testModel()
+        let model = try makeModel()
         defer { model.closeMedia(); model.mpv.shutdown() }
         model.imageEnhancementEnabled = true
         model.enhancementEngine = .neural
@@ -166,7 +166,7 @@ final class NetworkPlaybackTests: XCTestCase {
         let player = MPVPlayer()
         defer { player.shutdown() }
         var error: String?
-        player.onError = { error = $0 }
+        player.onError = { error = $0.message }
         let headers = try HTTPHeaders(userAgent: "Player/1", custom: "X-Test: a,b")
         player.load(try MediaSource(network: server + "/protected"), headers: headers)
         try await waitFor("custom headers") { error != nil || player.latestFrame != nil }
@@ -178,7 +178,7 @@ final class NetworkPlaybackTests: XCTestCase {
 
     func testSeparateAudioURLAndWebsiteResolutionPipeline() async throws {
         let base = try server()
-        let model = try testModel()
+        let model = try makeModel()
         defer { model.closeMedia(); model.mpv.shutdown() }
         guard let path = YTDLPService.locate(customPath: "") else { throw XCTSkip("Requires optional yt-dlp") }
         let website = try MediaSource(network: base + "/page.html", mode: .website)
@@ -210,7 +210,7 @@ final class NetworkPlaybackTests: XCTestCase {
         let audio = try MediaSource(network: base + "/audio.m4a?name=a,b%2Fc")
         var hasAudio = false
         var error: String?
-        player.onError = { error = $0 }
+        player.onError = { error = $0.message }
         player.onTracksChanged = { hasAudio = $0.contains { $0.kind == .audio && $0.isSelected } }
         player.load(video, audio: audio)
         try await waitFor("audio and video") { (hasAudio && player.latestFrame != nil) || error != nil }
@@ -219,5 +219,269 @@ final class NetworkPlaybackTests: XCTestCase {
         player.load(video)
         try await waitFor("video without old audio") { player.latestFrame != nil && !hasAudio }
         XCTAssertNil(error)
+    }
+
+    func testRetryLimitAndRecoveryAfterHTTPInterruption() async throws {
+        let base = try server()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        var config = NetworkConfiguration()
+        config.retryCount = 1
+        config.timeoutSeconds = 3
+        model.load(try MediaSource(network: base + "/once?item=403&name=certificate-expired"), network: config)
+        try await waitFor("reconnect") { model.playbackState == .reconnecting }
+        try await waitFor("recovered video", timeout: 7) { model.playbackState == .playing && model.mpv.latestFrame != nil }
+        XCTAssertEqual(model.retryAttempt, 1)
+        try await waitFor("network stats") { model.metrics.bufferSeconds != nil }
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(model.metrics.totalBytes), try XCTUnwrap(model.metrics.forwardBytes))
+        print("Measured media stats · \(model.metrics)")
+        model.load(try MediaSource(network: base + "/offline"), network: config)
+        try await waitFor("finite failures", timeout: 9) { model.playbackState == .failed }
+        XCTAssertEqual(model.retryAttempt, 1)
+        XCTAssertNotNil(model.playbackErrorMessage)
+        model.load(try MediaSource(network: base + "/offline"), network: config)
+        try await waitFor("retry pending") { model.playbackState == .reconnecting }
+        model.closeMedia()
+        try await Task.sleep(nanoseconds: 1_400_000_000)
+        XCTAssertEqual(model.playbackState, .idle)
+        XCTAssertNil(model.mpv.latestFrame)
+    }
+
+    func testLiveWithoutDurationPausesWithoutSeekingAndSwitchesCleanly() async throws {
+        let base = try server()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        model.load(try MediaSource(network: base + "/live.ts", mode: .live))
+        try await waitFor("live delivery", timeout: 9) { model.mpv.latestFrame != nil && model.isPlaying }
+        XCTAssertEqual(model.duration, 0)
+        XCTAssertFalse(model.canSeek)
+        XCTAssertTrue(model.canPlayPause)
+        XCTAssertFalse(model.canProcessLocalFile)
+        model.togglePlayPause()
+        try await waitFor("paused live") { model.playbackState == .paused }
+        model.seek(toSeconds: 999)
+        XCTAssertLessThan(model.currentTime, 20)
+        model.togglePlayPause()
+        try await waitFor("playing live") { model.playbackState == .playing }
+        model.load(try MediaSource(network: base + "/clip.mp4"))
+        try await waitFor("seekable VOD") { model.canSeek }
+        XCTAssertFalse(model.isLive)
+    }
+
+    func testBufferingReleasesWithoutOverridingManualPause() async throws {
+        let base = try server()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        model.load(try MediaSource(network: base + "/starve.mp4"))
+        try await waitFor("initial playback") { model.isPlaying && model.currentTime > 0.25 }
+        try await waitFor("cache starvation", timeout: 6) { model.playbackState == .buffering }
+        XCTAssertTrue(model.wantsPlayback)
+        model.togglePlayPause()
+        try await waitFor("manual pause") { model.playbackState == .paused }
+        try await waitFor("refilled buffer", timeout: 7) { (model.metrics.bufferSeconds ?? 0) > 5 }
+        XCTAssertEqual(model.playbackState, .paused)
+        model.togglePlayPause()
+        try await waitFor("play after refill") { model.isPlaying && model.currentTime > 3 }
+    }
+
+    func testInterruptedVODRestoresPositionAndCanFinishAndReplay() async throws {
+        let base = try server()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        model.load(try MediaSource(network: base + "/interrupt.mp4"))
+        try await waitFor("video before interruption") { model.isPlaying && model.currentTime > 0.5 }
+        try await waitFor("interrupted transfer", timeout: 9) { model.playbackState == .reconnecting }
+        let stoppedAt = model.currentTime
+        try await waitFor("resume on fresh request", timeout: 8) { model.isPlaying && model.currentTime > 0.01 }
+        XCTAssertGreaterThan(model.currentTime, stoppedAt - 0.25)
+        model.seek(toSeconds: model.duration - 0.6)
+        try await waitFor("natural end") { model.playbackState == .finished }
+        model.togglePlayPause()
+        try await waitFor("replay") { model.isPlaying && model.currentTime > 0.1 && model.currentTime < 2 }
+    }
+
+    func testResumeAndPrivatePlaybackUseOnlyOriginalSource() async throws {
+        let base = try server()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        let clip = try MediaSource(network: base + "/clip.mp4")
+        model.load(clip)
+        try await waitFor("seekable movie") { model.canSeek }
+        model.seek(toSeconds: 6)
+        try await waitFor("seek confirmed") { model.isPlaying && model.mpv.playbackTime > 6 }
+        model.closeMedia()
+        model.load(clip)
+        try await waitFor("resumed from history") { model.isPlaying && model.mpv.playbackTime >= 6 }
+        XCTAssertLessThan(model.currentTime, 7)
+        model.closeMedia()
+        model.privatePlayback = true
+        model.load(clip)
+        try await waitFor("private playback starts fresh") { model.isPlaying && model.currentTime > 0 }
+        XCTAssertLessThan(model.currentTime, 1)
+        model.clearHistory()
+        model.closeMedia()
+        XCTAssertTrue(model.recent.isEmpty)
+    }
+
+    func testWebsiteRefreshesExpiredPlaybackLink() async throws {
+        let base = try server()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tool = directory.appendingPathComponent("yt-dlp")
+        let page = try MediaSource(network: base + "/page.html", mode: .website)
+        // Read the fixture's loopback URL from stdin. No request strings enter shell syntax.
+        let script = #"""
+        #!/bin/sh
+        IFS= read -r url
+        file=expired
+        if test -e "$0.seen"; then file=clip; fi
+        touch "$0.seen"
+        printf '{"title":"Fresh","url":"%s/%s.mp4?temporary=secret","height":720}' "${url%/*}" "$file"
+        """#
+        try script.write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        model.load(page, extractor: tool)
+        try await waitFor("renewed media", timeout: 9) { model.isPlaying && model.mpv.latestFrame != nil }
+        XCTAssertEqual(model.retryAttempt, 1)
+        XCTAssertEqual(model.recent.map(\.id), [page.originalURL.absoluteString])
+        XCTAssertEqual(model.qualities, [.auto, .height(720), .best])
+        model.togglePlayPause()
+        model.retryPlayback(quality: .height(720))
+        try await waitFor("paused after quality change") { model.playbackState == .paused }
+        XCTAssertEqual(model.quality, .height(720))
+    }
+
+    func testTrustedTLSRTSPAndRTMPProduceVideoWithAudio() async throws {
+        _ = try server()
+        let env = ProcessInfo.processInfo.environment
+        let ca = URL(fileURLWithPath: try XCTUnwrap(env["SRV_TEST_CA"]))
+        let player = MPVPlayer(tlsCAFile: ca)
+        let rtmp = Process()
+        defer {
+            player.shutdown()
+            if rtmp.isRunning { rtmp.terminate() }
+        }
+        var hasAudio = false
+        var error: String?
+        player.onError = { error = $0.message }
+        player.onTracksChanged = { hasAudio = $0.contains { $0.kind == .audio && $0.isSelected } }
+        for key in ["SRV_TEST_TLS", "SRV_TEST_RTSP", "SRV_TEST_RTMP"] {
+            var address = try XCTUnwrap(env[key])
+            guard address.contains("://127.0.0.1:") else { return XCTFail("Loopback fixture required") }
+            if key == "SRV_TEST_RTMP" {
+                guard address.range(of: #"^rtmp://127\.0\.0\.1:\d+/live/clip$"#, options: .regularExpression) != nil
+                else { return XCTFail("Invalid RTMP fixture") }
+                rtmp.executableURL = URL(fileURLWithPath: try XCTUnwrap(env["SRV_TEST_FFMPEG"]))
+                rtmp.arguments = ["-nostdin", "-loglevel", "quiet", "-re", "-i", try XCTUnwrap(env["SRV_TEST_PLAYBACK_FILE"]),
+                                  "-c", "copy", "-sn", "-f", "flv", "-listen", "1", address]
+                try rtmp.run()
+                try await Task.sleep(for: .milliseconds(300))
+                XCTAssertTrue(rtmp.isRunning)
+            } else if key == "SRV_TEST_TLS" {
+                address += "/clip.mp4"
+            }
+            hasAudio = false
+            error = nil
+            player.load(try MediaSource(network: address))
+            try await waitFor(key, timeout: 9) {
+                (player.latestFrame != nil && player.playbackTime > 0.15 && hasAudio) || error != nil
+            }
+            XCTAssertNil(error, key)
+            XCTAssertEqual(CVPixelBufferGetWidth(try XCTUnwrap(player.latestFrame, key).pixelBuffer), 640)
+            XCTAssertTrue(hasAudio, key)
+        }
+    }
+
+    func testRejectedPlaylistCannotStartAnUnrequestedFile() async throws {
+        let base = try server()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        var config = NetworkConfiguration()
+        config.retryCount = 0
+        model.load(try MediaSource(network: base + "/external.m3u"), network: config)
+        try await waitFor("remote playlist rejected") { model.playbackState == .failed || model.isLoaded }
+        XCTAssertEqual(model.playbackState, .failed)
+        XCTAssertNil(model.mpv.latestFrame)
+        XCTAssertTrue(model.recent.isEmpty)
+        XCTAssertFalse(model.canProcessLocalFile)
+    }
+
+    func testRapidPausedSeeksAndLoadDoNotCarryFrameHistory() async throws {
+        let base = try server()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        model.load(try MediaSource(network: base + "/clip.mp4"))
+        try await waitFor("ready") { model.canSeek && model.mpv.latestFrame != nil }
+        model.togglePlayPause()
+        let old = try XCTUnwrap(model.mpv.latestFrame)
+        let start = ProcessInfo.processInfo.systemUptime
+        for n in 1...40 { model.seek(toSeconds: Double(n) / 5) }
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 0.2, "A rapid drag must not block the UI on 40 seeks")
+        try await waitFor("last paused seek") {
+            model.playbackState == .paused && abs(model.mpv.playbackTime - 8) < 0.15 &&
+                model.mpv.latestFrame?.generation != old.generation && model.mpv.latestFrame != nil
+        }
+        model.seek(toSeconds: 5)
+        model.load(try MediaSource(network: base + "/clip.webm"))
+        try await waitFor("fresh frame") { model.isPlaying && model.mpv.latestFrame != nil && model.currentTime > 0 }
+        let fresh = try XCTUnwrap(model.mpv.latestFrame)
+        XCTAssertGreaterThan(fresh.generation, old.generation)
+        XCTAssertEqual(CVPixelBufferGetWidth(fresh.pixelBuffer), 320)
+        XCTAssertLessThan(model.currentTime, 2)
+    }
+
+    func testUnavailableFileAndCancelledFilePreparation() async throws {
+        let base = try server()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        model.load(url: missing)
+        try await waitFor("missing file") { model.playbackState == .failed }
+        XCTAssertNotNil(model.playbackErrorMessage)
+        XCTAssertFalse(model.canProcessLocalFile)
+        let path = try XCTUnwrap(ProcessInfo.processInfo.environment["SRV_TEST_PLAYBACK_FILE"])
+        let local = URL(fileURLWithPath: path)
+        model.load(url: local)
+        let token = model.beginFileDrop()
+        model.load(try MediaSource(network: base + "/clip.webm"))
+        model.finishFileDrop(local, token: token)
+        try await waitFor("replacement video") { model.mpv.latestFrame != nil }
+        XCTAssertEqual(CVPixelBufferGetWidth(try XCTUnwrap(model.mpv.latestFrame).pixelBuffer), 320)
+        XCTAssertEqual(model.mediaSource?.kind, .remoteURL)
+        XCTAssertFalse(model.canProcessLocalFile)
+        XCTAssertNil(model.playbackErrorMessage)
+    }
+
+    func testOnlyLatestPausedSeekReleasesPixels() async throws {
+        let base = try server()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        model.load(try MediaSource(network: base + "/colors.mp4"))
+        try await waitFor("red video") { model.canSeek && model.mpv.latestFrame != nil && model.currentTime > 0.1 }
+        model.togglePlayPause()
+        for index in 0..<6 {
+            let blue = index.isMultiple(of: 2)
+            model.seek(toSeconds: blue ? 1.5 : 4.5)
+            try await Task.sleep(for: .milliseconds(5))
+            model.seek(toSeconds: blue ? 4.5 : 1.5)
+            try await waitFor("final seek and pixels") {
+                model.playbackState == .paused && model.mpv.latestFrame != nil
+            }
+            let frame = try XCTUnwrap(model.mpv.latestFrame)
+            let image = frame.pixelBuffer
+            CVPixelBufferLockBaseAddress(image, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+            let row = try XCTUnwrap(CVPixelBufferGetBaseAddress(image)).advanced(by: CVPixelBufferGetBytesPerRow(image) * 90)
+            if CVPixelBufferGetPixelFormatType(image) == PipelineFormat.coreVideo {
+                let pixel = row.assumingMemoryBound(to: UInt16.self).advanced(by: 160 * 4)
+                XCTAssertGreaterThan(pixel[blue ? 2 : 0], 48_000, "Stale seek pixels at iteration \(index)")
+            } else {
+                let pixel = row.assumingMemoryBound(to: UInt8.self).advanced(by: 160 * 4)
+                XCTAssertGreaterThan(pixel[blue ? 0 : 2], 180, "Stale seek pixels at iteration \(index)")
+            }
+        }
     }
 }

@@ -30,10 +30,21 @@ final class PlayerViewModel: ObservableObject {
 
     // MARK: Published UI state
 
-    // Drives the Playback menu's Play/Pause label.
-    @Published var isPlaying = false {
-        didSet { if oldValue != isPlaying { menuState.changed() } }
+    @Published private var playback = PlaybackStateMachine() {
+        didSet { if playback != oldValue { menuState.changed() } }
     }
+    var playbackState: PlaybackStateMachine.Phase { playback.state }
+    var isPlaying: Bool { playback.state == .playing }
+    var wantsPlayback: Bool { playback.wantsPlayback }
+    var isLoaded: Bool { playback.ready }
+    var isResolving: Bool { playback.state == .resolving }
+    var isLive: Bool { mediaSource?.kind == .liveStream || resolvedLive }
+    @Published private(set) var metrics = PlaybackMetrics()
+    @Published private(set) var retryAttempt = 0
+    private var network = NetworkConfiguration()
+    var activeCache: NetworkConfiguration.Effective { network.effective(live: isLive) }
+    private var retryTask: Task<Void, Never>?
+    private var watchdog: Task<Void, Never>?
     /// The playback position lives on its own observable surface because it
     /// changes many times per second. Most of ContentView observes this model
     /// and should not redraw for clock ticks.
@@ -69,9 +80,6 @@ final class PlayerViewModel: ObservableObject {
     /// Set when a file fails to open/decode, so the UI can say why nothing
     /// is playing instead of silently showing a black view.
     @Published var playbackErrorMessage: String?
-    @Published private(set) var isLoaded = false {
-        didSet { if oldValue != isLoaded { menuState.changed() } }
-    }
     @Published private(set) var seekable = false {
         didSet { if oldValue != seekable { menuState.changed() } }
     }
@@ -267,7 +275,10 @@ final class PlayerViewModel: ObservableObject {
         didSet { menuState.changed() }
     }
     @Published var privatePlayback = false {
-        didSet { menuState.changed() }
+        didSet {
+            if privatePlayback { rememberSession = false }
+            menuState.changed()
+        }
     }
     @Published private(set) var recent: [PlaybackHistory.Entry] = [] {
         didSet { menuState.changed() }
@@ -277,17 +288,21 @@ final class PlayerViewModel: ObservableObject {
     private var lastSavedTime = 0.0
     private var sessionHeaders = HTTPHeaders()
     private var extractor: URL?
-    private var resolutionTask: Task<Void, Never>?
+    private var preparationTask: Task<Void, Never>?
     private var requestID = UUID()
+    private var fileDropID: UUID?
     private var restorePosition: Double?
     private var restorePaused = false
-    @Published private(set) var isResolving = false
     @Published private(set) var qualities: [WebsiteMedia.Quality] = []
     @Published private(set) var quality = WebsiteMedia.Quality.auto
     @Published private(set) var thumbnail: URL?
     @Published private(set) var resolvedLive = false
     var pendingWebsite: MediaSource?
-    deinit { resolutionTask?.cancel() }
+    deinit {
+        preparationTask?.cancel()
+        retryTask?.cancel()
+        watchdog?.cancel()
+    }
     @Published private(set) var mediaSource: MediaSource? {
         didSet { menuState.changed() }
     }
@@ -403,7 +418,7 @@ final class PlayerViewModel: ObservableObject {
         // mpv event callbacks (all delivered on the main queue).
         mpv.onLoaded = { [weak self] in
             guard let self, let source = self.mediaSource else { return }
-            self.isLoaded = true
+            self.playback.loaded()
             if self.rememberSession && !self.privatePlayback {
                 self.history.opened(source, headers: self.sessionHeaders)
                 self.recent = self.history.entries
@@ -415,7 +430,6 @@ final class PlayerViewModel: ObservableObject {
                 self.seek(toSeconds: seconds)
             }
             self.restorePosition = nil
-            if self.restorePaused { self.mpv.setPaused(true) }
             self.restorePaused = false
         }
         mpv.onSeekableChanged = { [weak self] in self?.seekable = $0 }
@@ -426,25 +440,31 @@ final class PlayerViewModel: ObservableObject {
         }
         mpv.onDurationChanged = { [weak self] seconds in
             guard let self else { return }
-            self.duration = (seconds.isFinite && seconds > 0) ? seconds : 0
+            // Live TS often advertises the running length of received packets.
+            // There is no fixed timeline until a DVR window is explicitly known.
+            let length = (!self.isLive && seconds.isFinite && seconds > 0) ? seconds : 0
+            if self.duration != length { self.duration = length }
         }
+        mpv.onMetrics = { [weak self] in self?.metrics = $0 }
+        mpv.onSeekingChanged = { [weak self] in self?.playback.setSeeking($0) }
+        mpv.onBufferingChanged = { [weak self] in self?.playback.setBuffering($0) }
         mpv.onPlaybackEnded = { [weak self] in
-            self?.saveProgress(finished: true)
-            self?.isPlaying = false
+            guard let self, self.isLoaded, self.playbackState != .finished else { return }
+            let position = max(self.currentTime, self.mpv.playbackTime)
+            if self.mediaSource?.isStream == true,
+               PlaybackStateMachine.interrupted(position: position, duration: self.duration, live: self.isLive) {
+                self.handleFailure(.init("The network stream ended unexpectedly.", reason: .transient))
+                return
+            }
+            self.saveProgress(finished: true)
+            self.playback.transition(.finished)
         }
         mpv.onPauseChanged = { [weak self] paused in
-            // Track mpv's real pause state (it can pause itself, e.g. on a
-            // buffering stall) — but only once a video is loaded, since mpv
-            // reports pause=false while idle at startup.
-            guard let self, self.mediaSource != nil else { return }
-            self.isPlaying = !paused
+            guard let self, self.isLoaded else { return }
+            self.playback.setPaused(paused)
+            if paused { self.saveProgress() }
         }
-        mpv.onError = { [weak self] message in
-            guard let self else { return }
-            self.isLoaded = false
-            self.playbackErrorMessage = "Couldn't play this video: \(message)"
-            self.isPlaying = false
-        }
+        mpv.onError = { [weak self] failure in self?.handleFailure(failure) }
         mpv.onColorInfoChanged = { [weak self] info in
             guard let self else { return }
             guard self.colorInfo != info else { return }
@@ -574,12 +594,24 @@ final class PlayerViewModel: ObservableObject {
         }
     }
 
+    // NSItemProvider is asynchronous. A later open, drop, or close wins.
+    func beginFileDrop() -> UUID {
+        let token = UUID()
+        fileDropID = token
+        return token
+    }
+
+    func finishFileDrop(_ url: URL, token: UUID) {
+        guard token == fileDropID, url.isFileURL else { return }
+        fileDropID = nil
+        load(url: url)
+    }
+
     func load(url: URL) {
         do {
             let source: MediaSource
             if url.isFileURL {
-                let mounted = (try? url.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal == false
-                source = try MediaSource(file: url, mounted: mounted)
+                source = try MediaSource(file: url)
             } else {
                 source = try MediaSource(network: url.absoluteString)
             }
@@ -602,40 +634,77 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func load(_ source: MediaSource, headers: HTTPHeaders = HTTPHeaders(), remember: Bool = true,
-              extractor: URL? = nil, quality: WebsiteMedia.Quality = .auto) {
+              extractor: URL? = nil, quality: WebsiteMedia.Quality = .auto,
+              network: NetworkConfiguration = NetworkConfiguration(),
+              resumeAt: Double? = nil, startPaused: Bool = false) {
         guard !isExportingVideo else { return }
         if source.kind == .websiteURL && extractor == nil {
             pendingWebsite = source
             showingOpenURL = true
             return
         }
-        if source.originalURL.isFileURL && !FileManager.default.isReadableFile(atPath: source.playbackArgument) {
-            playbackErrorMessage = "This file is unavailable. Check that the volume is mounted and the app can read the folder."
-            return
-        }
         resetMedia()
+        playback.transition(.preparing)
+        self.network = network
+        restorePosition = resumeAt
+        restorePaused = startPaused
         videoTitle = source.displayName
         mediaSource = source
         sessionHeaders = headers
         rememberSession = remember && !privatePlayback && headers.fields.isEmpty && PlaybackHistory.canRemember(source)
-        if source.kind == .websiteURL, let extractor {
+        if source.originalURL.isFileURL {
+            prepareFile(source)
+        } else if source.kind == .websiteURL, let extractor {
             self.extractor = extractor
             self.quality = quality
             resolveWebsite(source, extractor: extractor, headers: headers)
         } else {
-            mpv.load(source, headers: headers)
+            if source.isStream {
+                playback.transition(.connecting)
+                watchConnection()
+            }
+            mpv.load(source, headers: headers, network: network, startPaused: startPaused)
+        }
+    }
+
+    private func prepareFile(_ source: MediaSource) {
+        // A Finder URL might refer to a sleeping NAS. Never stat it from
+        // an AppKit handler. Recheck the volume even for a recent item.
+        mpv.stop()
+        let token = requestID
+        preparationTask = Task { @MainActor [weak self] in
+            let file: MediaSource? = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let url = source.originalURL
+                    guard FileManager.default.isReadableFile(atPath: url.path) else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let local = (try? url.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal
+                    let mounted = local.map { !$0 } ?? (source.kind == .networkFile || url.path.hasPrefix("/Volumes/"))
+                    continuation.resume(returning: try? MediaSource(file: url, mounted: mounted))
+                }
+            }
+            guard let self, self.requestID == token, !Task.isCancelled else { return }
+            self.preparationTask = nil
+            guard let file else {
+                self.playback.transition(.failed)
+                self.playbackErrorMessage = "This file is unavailable. Check the volume and read permissions."
+                return
+            }
+            self.mediaSource = file
+            self.mpv.load(file, startPaused: self.restorePaused)
         }
     }
 
     private func resolveWebsite(_ source: MediaSource, extractor: URL, headers: HTTPHeaders) {
         mpv.stop()
-        isResolving = true
+        playback.transition(.resolving)
         let token = requestID
-        resolutionTask = Task { @MainActor [weak self] in
+        preparationTask = Task { @MainActor [weak self] in
             defer {
                 if self?.requestID == token {
-                    self?.isResolving = false
-                    self?.resolutionTask = nil
+                    self?.preparationTask = nil
                 }
             }
             do {
@@ -648,22 +717,78 @@ final class PlayerViewModel: ObservableObject {
                 self.videoTitle = media.title ?? source.displayName
                 let selection = try media.select(self.quality)
                 let merged = try selection.headers.combined(with: headers, overriding: true)
-                self.mpv.load(selection.video, headers: merged, audio: selection.audio)
+                self.playback.transition(.connecting)
+                self.watchConnection()
+                self.mpv.load(selection.video, headers: merged, audio: selection.audio,
+                              network: self.network, startPaused: self.restorePaused)
             } catch {
                 guard let self, self.requestID == token, !Task.isCancelled else { return }
+                self.playback.transition(.failed)
                 self.playbackErrorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not resolve the website."
             }
+        }
+    }
+
+    private func watchConnection() {
+        let token = requestID
+        let timeout = Double(network.effective(live: isLive).timeoutSeconds)
+        watchdog?.cancel()
+        watchdog = Task { @MainActor [weak self] in
+            var lastTime: Double?
+            var changed = ProcessInfo.processInfo.systemUptime
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                guard let self, self.requestID == token else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                let position = self.mpv.playbackTime
+                if position != lastTime || self.playbackState == .paused || self.playbackState == .finished || self.isScrubbing {
+                    lastTime = position
+                    changed = now
+                } else if now - changed > timeout + 1 {
+                    self.handleFailure(.init("The media server stopped responding.", reason: .transient))
+                    return
+                }
+            }
+        }
+    }
+
+    private func handleFailure(_ failure: MPVPlayer.Failure) {
+        guard let source = mediaSource, playbackState != .reconnecting, playbackState != .failed else { return }
+        watchdog?.cancel()
+        let settings = network.effective(live: isLive)
+        let shouldRetry = failure.reason == .transient || (failure.reason == .expired && source.kind == .websiteURL)
+        if isLoaded {
+            saveProgress()
+            restorePosition = currentTime
+            restorePaused = !wantsPlayback && playbackState != .finished
+        }
+        mpv.stop()
+        pipelineStatus = nil
+        embeddedSubtitleText = ""
+        metrics = PlaybackMetrics()
+        guard source.isStream, shouldRetry, let delay = settings.retryDelay(after: retryAttempt) else {
+            playback.transition(.failed)
+            playbackErrorMessage = failure.message
+            return
+        }
+        playback.transition(.reconnecting)
+        retryAttempt += 1
+        let token = requestID
+        retryTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self, self.requestID == token, !Task.isCancelled else { return }
+            let count = self.retryAttempt
+            self.retryPlayback()
+            self.retryAttempt = count
         }
     }
 
     func retryPlayback(quality newQuality: WebsiteMedia.Quality? = nil) {
         guard let source = mediaSource, !isExportingVideo else { return }
         let position = restorePosition ?? currentTime
-        let paused = restorePaused || (isLoaded && !isPlaying)
+        let paused = restorePaused || (isLoaded && !wantsPlayback && playbackState != .finished)
         load(source, headers: sessionHeaders, remember: rememberSession, extractor: extractor,
-             quality: newQuality ?? quality)
-        restorePosition = position
-        restorePaused = paused
+             quality: newQuality ?? quality, network: network, resumeAt: position, startPaused: paused)
     }
 
     func closeMedia() {
@@ -674,9 +799,16 @@ final class PlayerViewModel: ObservableObject {
     private func resetMedia() {
         saveProgress()
         requestID = UUID()
-        resolutionTask?.cancel()
-        resolutionTask = nil
-        isResolving = false
+        fileDropID = nil
+        preparationTask?.cancel()
+        preparationTask = nil
+        retryTask?.cancel()
+        retryTask = nil
+        watchdog?.cancel()
+        watchdog = nil
+        retryAttempt = 0
+        metrics = PlaybackMetrics()
+        playback.transition(.idle)
         extractor = nil
         qualities = []
         thumbnail = nil
@@ -689,8 +821,6 @@ final class PlayerViewModel: ObservableObject {
         sessionHeaders = HTTPHeaders()
         mediaSource = nil
         videoTitle = "No video loaded"
-        isLoaded = false
-        isPlaying = false
         seekable = false
         isScrubbing = false
         embeddedSubtitleText = ""
@@ -734,24 +864,30 @@ final class PlayerViewModel: ObservableObject {
 
     func togglePlayPause() {
         guard canPlayPause else { return }
-        if isPlaying {
+        if wantsPlayback {
             mpv.setPaused(true)
-            isPlaying = false
+            playback.setPaused(true)
         } else {
             // Resuming from the very end: rewind first, otherwise unpausing
             // at EOF (keep-open) just sits on the last frame.
-            if canSeek, currentTime >= duration - 0.05 {
+            if playbackState == .finished && !canSeek {
+                retryPlayback()
+                return
+            }
+            if canSeek, playbackState == .finished || currentTime >= duration - 0.05 {
+                playback.setSeeking(true)
                 mpv.seek(to: 0)
                 currentTime = 0
             }
             mpv.setPaused(false)
-            isPlaying = true
+            playback.setPaused(false)
         }
     }
 
     func seek(toSeconds seconds: Double) {
         guard canSeek, seconds.isFinite else { return }
         let target = min(max(seconds, 0), duration)
+        playback.setSeeking(true)
         mpv.seek(to: target)
         currentTime = target
     }
@@ -825,8 +961,8 @@ final class PlayerViewModel: ObservableObject {
             // Extraction (when needed) is roughly the first 15% of the
             // progress bar; transcription fills the rest.
             func extractAudio() async throws -> URL {
-                let audioURL = try await mediaImporter.extractAudio(from: url, audioStreamIndex: audioStreamIndex) { [weak self] progress in
-                    guard let self, self.subtitleGenerationID == myGeneration else { return }
+                let audioURL = try await mediaImporter.extractAudio(from: url, audioStreamIndex: audioStreamIndex) { [weak model = self] progress in
+                    guard let self = model, self.subtitleGenerationID == myGeneration else { return }
                     self.subtitleGenerationProgress = progress * 0.15
                 }
                 print("SuperResVideoPlayer: extracted audio to \(audioURL.path)")
@@ -839,16 +975,16 @@ final class PlayerViewModel: ObservableObject {
                 // from late callbacks belonging to an earlier recognizer.
                 let generator = SubtitleGenerator()
                 self.subtitleGenerator = generator
-                generator.onStatus = { [weak self] status in
-                    guard let self, self.subtitleGenerationID == myGeneration else { return }
+                generator.onStatus = { [weak model = self] status in
+                    guard let self = model, self.subtitleGenerationID == myGeneration else { return }
                     self.statusMessage = status
                 }
                 return try await generator.generate(
                     for: audioURL,
                     locale: locale,
                     totalDuration: totalDuration
-                ) { [weak self] progress in
-                    guard let self, self.subtitleGenerationID == myGeneration else { return }
+                ) { [weak model = self] progress in
+                    guard let self = model, self.subtitleGenerationID == myGeneration else { return }
                     self.subtitleGenerationProgress = progressBase + progress * (1 - progressBase)
                 }
             }

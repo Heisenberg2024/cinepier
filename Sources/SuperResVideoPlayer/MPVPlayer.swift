@@ -43,6 +43,7 @@ final class MPVPlayer {
         let timeSeconds: Double
         let arrivalHostTime: Double
         let serial: UInt64
+        let redraw: Bool
         let generation: UInt64
     }
 
@@ -116,7 +117,19 @@ final class MPVPlayer {
     var onTimeChanged: ((Double) -> Void)?
     var onDurationChanged: ((Double) -> Void)?
     var onPlaybackEnded: (() -> Void)?
-    var onError: ((String) -> Void)?
+    struct Failure {
+        enum Reason { case permanent, transient, expired }
+        let message: String
+        let reason: Reason
+        init(_ message: String, reason: Reason = .permanent) {
+            self.message = message
+            self.reason = reason
+        }
+    }
+    var onError: ((Failure) -> Void)?
+    var onMetrics: ((PlaybackMetrics) -> Void)?
+    private var lastMetricsTime: Double = 0 // event thread
+    private var lastIssue: Failure? // sanitized category, never raw mpv logs
     /// Fired when mpv's own pause state changes (including pauses mpv
     /// initiates itself, e.g. during a buffering stall) — lets the UI's
     /// play/pause button track reality instead of inferring it.
@@ -144,6 +157,7 @@ final class MPVPlayer {
     private var session: Session? // handleLock, paired with loadfile's command result
     private var startedEntry: Int64? // event thread only
     private var networkAvailable = false
+    private weak var eventThread: Thread?
     private var renderContext: OpaquePointer?
 
     private let stateLock = NSLock()
@@ -151,8 +165,19 @@ final class MPVPlayer {
     private var frameSerial: UInt64 = 0
     private var loadEpoch: UInt64 = 0 // callbacks, including deliveries queued on main
     private var fileReady = false
+    private var initialStatePublished = false
     private var frameDuration: Double? // stateLock, media time
-    private var seeking = false
+    private struct SeekRequest {
+        let epoch: UInt64
+        let generation: UInt64
+        let seconds: Double
+        var started = false
+    }
+    // mpv provides no identifier on SEEK or PLAYBACK_RESTART. At most
+    // one issued seek may await a restart. Keep only the newest next one.
+    private var pendingSeek: SeekRequest?
+    private var submittedSeek: SeekRequest?
+    private var seeking: Bool { pendingSeek != nil || submittedSeek != nil }
     private var mediaGeneration: UInt64 = 0
     private var shuttingDown = false
     private var _pendingTimePos: Double?
@@ -217,7 +242,9 @@ final class MPVPlayer {
 
     // MARK: Lifecycle
 
-    init() {
+    // An isolated CA bundle is used only by the loopback integration test.
+    // It is never read from a URL or server metadata. Verification stays on.
+    init(tlsCAFile: URL? = nil) {
         renderQueue.setSpecific(key: Self.renderQueueKey, value: true)
 
         guard let handle = mpv_create() else {
@@ -240,6 +267,10 @@ final class MPVPlayer {
         networkAvailable = disabled.allSatisfy {
             mpv_set_option_string(handle, $0, "no") >= 0
         } && mpv_set_option_string(handle, "tls-verify", "yes") >= 0
+        if let tlsCAFile {
+            networkAvailable = networkAvailable && tlsCAFile.isFileURL
+                && mpv_set_option_string(handle, "tls-ca-file", tlsCAFile.path) >= 0
+        }
         mpv_set_option_string(handle, "msg-level", "all=warn")
 
         // Recent macOS moved its bundled CJK font (PingFang) into a protected
@@ -265,6 +296,7 @@ final class MPVPlayer {
             return
         }
 
+        mpv_request_log_messages(handle, "warn")
         mpv_observe_property(handle, 0, "time-pos", MPV_FORMAT_DOUBLE)
         mpv_observe_property(handle, 0, "duration", MPV_FORMAT_DOUBLE)
         mpv_observe_property(handle, 0, "eof-reached", MPV_FORMAT_FLAG)
@@ -310,6 +342,7 @@ final class MPVPlayer {
         mediaGeneration &+= 1
         _latestFrame = nil
         fileReady = false
+        initialStatePublished = false
         let context = renderContext
         renderContext = nil
         stateLock.unlock()
@@ -330,6 +363,7 @@ final class MPVPlayer {
         callbackBox = nil
 
         handleLock.lock()
+        session = nil
         let retiredHandle = handle
         handle = nil // Prevent new calls; in-flight calls have released the lock.
         handleLock.unlock()
@@ -340,10 +374,13 @@ final class MPVPlayer {
         // wedged thread rather than an expected path.
         eventControl.stop()
         if eventThreadStarted {
-            if eventThreadFinished.wait(timeout: .now() + 2) == .timedOut {
+            let onEventThread = Thread.current === eventThread
+            if onEventThread || eventThreadFinished.wait(timeout: .now() + 2) == .timedOut {
                 // The handle is still potentially in use. Destroying it here
                 // would recreate the shutdown race this ordering prevents.
-                print("SuperResVideoPlayer: mpv event thread did not stop within 2s; deferring handle cleanup.")
+                if !onEventThread {
+                    print("SuperResVideoPlayer: mpv event thread did not stop within 2s; deferring handle cleanup.")
+                }
                 let cleanup = DeferredHandleCleanup(
                     handle: handle, finished: eventThreadFinished)
                 DispatchQueue.global(qos: .utility).async { cleanup.run() }
@@ -437,6 +474,7 @@ final class MPVPlayer {
                 // loop without needing to interrupt libmpv from outside.
                 guard !control.isStopped else { return }
                 guard let event = mpv_wait_event(handle, 0.1) else { continue }
+                self?.sampleMetricsIfNeeded()
                 if event.pointee.event_id == MPV_EVENT_NONE { continue }
                 if event.pointee.event_id == MPV_EVENT_SHUTDOWN {
                     // Do NOT destroy the handle here — shutdown() owns that,
@@ -446,6 +484,7 @@ final class MPVPlayer {
                 self?.handleEvent(event)
             }
         }
+        eventThread = thread
         thread.name = "SuperResVideoPlayer.MPVEvents"
         thread.start()
     }
@@ -462,8 +501,39 @@ final class MPVPlayer {
         }
     }
 
+    private func sampleMetricsIfNeeded() {
+        let now = CACurrentMediaTime()
+        guard now - lastMetricsTime >= 1 else { return }
+        lastMetricsTime = now
+        handleLock.lock()
+        let active = session
+        handleLock.unlock()
+        guard let active, active.entry == startedEntry, isCurrent(active.epoch) else { return }
+        stateLock.lock()
+        let ready = fileReady
+        stateLock.unlock()
+        guard ready else { return }
+        var forward: Int64 = -1, total: Int64 = -1
+        if active.source.isStream {
+            handleLock.lock()
+            if let handle { srv_mpv_cache_bytes(handle, &forward, &total) }
+            handleLock.unlock()
+        }
+        let sample = PlaybackMetrics(
+            bytesPerSecond: getInt64("cache-speed"),
+            bufferSeconds: getDouble("demuxer-cache-duration"),
+            forwardBytes: forward, totalBytes: total,
+            videoBitrate: getDouble("video-bitrate"),
+            avSync: getDouble("avsync"),
+            decoderDrops: getInt64("decoder-frame-drop-count"),
+            outputDrops: getInt64("frame-drop-count"))
+        deliver(active.epoch) { $0.onMetrics?(sample) }
+    }
+
     private func handleEvent(_ event: UnsafeMutablePointer<mpv_event>) {
         if event.pointee.event_id == MPV_EVENT_START_FILE {
+            lastIssue = nil
+            lastMetricsTime = 0
             startedEntry = event.pointee.data?.assumingMemoryBound(to: mpv_event_start_file.self).pointee.playlist_entry_id
             return
         }
@@ -473,6 +543,24 @@ final class MPVPlayer {
         guard let active, active.entry == startedEntry, isCurrent(active.epoch) else { return }
         let epoch = active.epoch
         switch event.pointee.event_id {
+        case MPV_EVENT_LOG_MESSAGE:
+            guard active.source.isStream, let data = event.pointee.data,
+                  let raw = data.assumingMemoryBound(to: mpv_event_log_message.self).pointee.text else { return }
+            let line = String(cString: raw).lowercased()
+            // Error strings can contain private URLs. Only pass a category
+            // to the UI, and keep verification failures non-retryable.
+            guard !line.contains("://") else { return }
+            if line.contains("certificate") || line.contains("ssl peer") {
+                lastIssue = Failure("TLS certificate verification failed. Check the server certificate.")
+            } else if lastIssue == nil {
+                if line.range(of: #"\bhttp (?:error |status )?(?:401|403|410)\b"#, options: .regularExpression) != nil {
+                    lastIssue = Failure("Access denied or playback link expired.", reason: .expired)
+                } else if line.contains("http error 404") || line.contains("404 not found") {
+                    lastIssue = Failure("The server could not find this video.")
+                } else if line.contains("timeout") || line.contains("timed out") || line.contains("connection reset") {
+                    lastIssue = Failure("The media connection was interrupted.", reason: .transient)
+                }
+            }
         case MPV_EVENT_PROPERTY_CHANGE:
             stateLock.lock()
             let ready = fileReady
@@ -515,12 +603,16 @@ final class MPVPlayer {
             case "pause", "paused-for-cache", "seekable", "eof-reached":
                 guard property.format == MPV_FORMAT_FLAG, let data = property.data else { return }
                 let flag = data.assumingMemoryBound(to: Int32.self).pointee != 0
+                if name == "eof-reached" {
+                    if flag { deliverPlaybackEnd(epoch) }
+                    return
+                }
                 deliver(epoch) { player in
                     switch name {
                     case "pause": player.onPauseChanged?(flag)
                     case "paused-for-cache": player.onBufferingChanged?(flag)
                     case "seekable": player.onSeekableChanged?(flag)
-                    default: if flag { player.onPlaybackEnded?() }
+                    default: break
                     }
                 }
             case "sub-text":
@@ -534,14 +626,16 @@ final class MPVPlayer {
             }
 
         case MPV_EVENT_FILE_LOADED:
-            if active.requiresAudio && !readTracks().contains(where: { $0.kind == .audio && $0.isSelected }) {
+            let tracks = readTracks()
+            if active.requiresAudio && !tracks.contains(where: { $0.kind == .audio && $0.isSelected }) {
                 deliver(epoch) {
                     $0.stop()
-                    $0.onError?("The separate audio stream did not load. Refresh the website link or choose another quality.")
+                    $0.onError?(Failure("The separate audio stream did not load. Refresh the website link or choose another quality."))
                 }
                 return
             }
             let fps = getDouble("container-fps") ?? 0
+            guard let text = configureOverlay(tracks, epoch: epoch) else { return }
             stateLock.lock()
             guard epoch == loadEpoch else { stateLock.unlock(); return }
             fileReady = true
@@ -551,42 +645,71 @@ final class MPVPlayer {
             let canSeek = getPropertyString("seekable") == "yes"
             let paused = getPropertyString("pause") == "yes"
             let buffering = getPropertyString("paused-for-cache") == "yes"
-            deliver(epoch) {
-                $0.onDurationChanged?(length)
-                $0.onSeekableChanged?(canSeek)
-                $0.onLoaded?()
-                $0.onPauseChanged?(paused)
-                $0.onBufferingChanged?(buffering)
+            deliver(epoch) { player in
+                player.onTracksChanged?(tracks)
+                player.onSubtitleTextChanged?(text)
+                player.onDurationChanged?(length)
+                player.onSeekableChanged?(canSeek)
+                player.onLoaded?()
+                player.onPauseChanged?(paused)
+                player.onBufferingChanged?(buffering)
+                player.stateLock.lock()
+                if player.loadEpoch == epoch { player.initialStatePublished = true }
+                player.stateLock.unlock()
+                player.renderQueue.async { [weak player] in player?.renderNewFrame() }
             }
-            publishTracks(epoch)
             publishColorInfo(epoch)
-            renderQueue.async { [weak self] in self?.renderNewFrame() }
 
         case MPV_EVENT_SEEK:
             stateLock.lock()
-            if epoch == loadEpoch { seeking = false }
+            if submittedSeek?.epoch == epoch { submittedSeek?.started = true }
             stateLock.unlock()
-            deliver(epoch) { $0.onSeekingChanged?(true) }
-            renderQueue.async { [weak self] in self?.renderNewFrame() }
         case MPV_EVENT_PLAYBACK_RESTART:
-            deliver(epoch) { $0.onSeekingChanged?(false) }
+            stateLock.lock()
+            let seek = submittedSeek
+            stateLock.unlock()
+            if let seek, seek.epoch == epoch, seek.started {
+                completeSeek(seek, failed: false)
+            }
         case MPV_EVENT_END_FILE:
             guard let data = event.pointee.data else { return }
             let end = data.assumingMemoryBound(to: mpv_event_end_file.self).pointee
             startedEntry = nil
             guard end.playlist_entry_id == active.entry else { return }
             if end.reason == MPV_END_FILE_REASON_ERROR || end.reason == MPV_END_FILE_REASON_REDIRECT {
-                let message = active.source.isStream
-                    ? "Cannot open this \(active.source.originalURL.scheme?.uppercased() ?? "network") stream. Check the link, server, TLS certificate and format support in this build of mpv/FFmpeg."
-                    : String(cString: mpv_error_string(end.error))
-                let dash = active.source.isStream && active.source.originalURL.pathExtension.lowercased() == "mpd"
-                deliver(epoch) {
-                    $0.onError?(dash ? "MPEG-DASH playback failed. Check the MPD and whether this FFmpeg build includes the DASH demuxer." : message)
+                let issue: Failure
+                if !active.source.isStream {
+                    issue = Failure(String(cString: mpv_error_string(end.error)))
+                } else if let lastIssue {
+                    issue = lastIssue
+                } else if active.source.originalURL.pathExtension.lowercased() == "mpd" {
+                    issue = Failure("MPEG-DASH playback failed. Check the MPD and whether this FFmpeg build includes the DASH demuxer.")
+                } else if end.reason == MPV_END_FILE_REASON_REDIRECT {
+                    issue = Failure("External playlists cannot be opened here. Enter a direct media URL or a website.")
+                } else if end.error == MPV_ERROR_LOADING_FAILED.rawValue {
+                    issue = Failure("Connection failed. Check the media link and server.", reason: .transient)
+                } else {
+                    issue = Failure("This stream could not be decoded. Check protocol and container support in this mpv/FFmpeg build.")
                 }
+                deliver(epoch) { $0.onError?(issue) }
             } else if end.reason == MPV_END_FILE_REASON_EOF {
-                deliver(epoch) { $0.onPlaybackEnded?() }
+                deliverPlaybackEnd(epoch)
             }
         default: break
+        }
+    }
+
+    private func deliverPlaybackEnd(_ epoch: UInt64) {
+        stateLock.lock()
+        let generation = mediaGeneration
+        let busy = seeking
+        stateLock.unlock()
+        guard !busy else { return }
+        deliver(epoch) { player in
+            player.stateLock.lock()
+            let current = generation == player.mediaGeneration && !player.seeking
+            player.stateLock.unlock()
+            if current { player.onPlaybackEnded?() }
         }
     }
 
@@ -598,8 +721,10 @@ final class MPVPlayer {
         loadEpoch &+= 1
         let epoch = loadEpoch
         fileReady = false
+        initialStatePublished = false
         frameDuration = nil
-        seeking = false
+        pendingSeek = nil
+        submittedSeek = nil
         _latestFrame = nil
         mediaGeneration &+= 1
         observedPlaybackTime = 0
@@ -614,24 +739,31 @@ final class MPVPlayer {
 
     func stop() {
         invalidate()
-        transportQueue.async { [weak self] in self?.command(["stop"]) }
-    }
-
-    func load(_ source: MediaSource, headers: HTTPHeaders = HTTPHeaders(), audio: MediaSource? = nil) {
-        let epoch = invalidate()
         transportQueue.async { [weak self] in
-            guard let self, self.isCurrent(epoch) else { return }
-            self.open(source, headers: headers, audio: audio, epoch: epoch)
+            guard let self else { return }
+            self.handleLock.lock(); defer { self.handleLock.unlock() }
+            self.session = nil
+            self.command(["stop"])
         }
     }
 
-    private func open(_ source: MediaSource, headers: HTTPHeaders, audio: MediaSource?, epoch: UInt64) {
+    func load(_ source: MediaSource, headers: HTTPHeaders = HTTPHeaders(), audio: MediaSource? = nil,
+              network: NetworkConfiguration = NetworkConfiguration(), startPaused: Bool = false) {
+        let epoch = invalidate()
+        transportQueue.async { [weak self] in
+            guard let self, self.isCurrent(epoch) else { return }
+            self.open(source, headers: headers, audio: audio, network: network, startPaused: startPaused, epoch: epoch)
+        }
+    }
+
+    private func open(_ source: MediaSource, headers: HTTPHeaders, audio: MediaSource?,
+                      network: NetworkConfiguration, startPaused: Bool, epoch: UInt64) {
         handleLock.lock(); defer { handleLock.unlock() }
         stateLock.lock()
         let available = renderContext != nil && !shuttingDown
         stateLock.unlock()
         guard let handle, available else {
-            deliver(epoch) { $0.onError?("The mpv playback engine is unavailable.") }
+            deliver(epoch) { $0.onError?(Failure("The mpv playback engine is unavailable.")) }
             return
         }
         session = nil
@@ -640,16 +772,20 @@ final class MPVPlayer {
             guard networkAvailable, let scheme = source.originalURL.scheme,
                   getPropertyString("protocol-list")?.split(separator: ",").contains(Substring(scheme)) == true else {
                 command(["stop"])
-                deliver(epoch) { $0.onError?("This build of libmpv cannot safely open the requested protocol.") }
+                deliver(epoch) { $0.onError?(Failure("This build of libmpv cannot safely open the requested protocol.")) }
                 return
             }
-            options = ["autoload-files": "no", "network-timeout": "12", "cache": "yes",
-                       "cache-on-disk": "no", "demuxer-max-bytes": "96MiB",
-                       "demuxer-max-back-bytes": "32MiB"]
+            options = network.effective(live: source.kind == .liveStream).mpvOptions
+            options["autoload-files"] = "no"
+            for name in options.keys where getPropertyString("option-info/\(name)/name") == nil {
+                command(["stop"])
+                deliver(epoch) { $0.onError?(Failure("This mpv version lacks the required network option \(name).")) }
+                return
+            }
             options.merge(headers.playbackOptions) { _, value in value }
             if let audio {
                 guard let scheme = audio.originalURL.scheme, ["http", "https"].contains(scheme) else {
-                    deliver(epoch) { $0.onError?("Unsupported external audio protocol.") }
+                    deliver(epoch) { $0.onError?(Failure("Unsupported external audio protocol.")) }
                     return
                 }
                 // With autoload-files=no, mpv 0.42 opens an explicit
@@ -659,6 +795,8 @@ final class MPVPlayer {
                 options["aid"] = "1"
             }
         }
+        // Start a paused replacement paused, before the audio device starts.
+        options["pause"] = startPaused ? "yes" : "no"
         let values = options.flatMap { [$0.key, $0.value] }
         let strings = values.map { strdup($0) }
         defer { strings.forEach { free($0) } }
@@ -667,26 +805,33 @@ final class MPVPlayer {
         guard !strings.contains(nil),
               srv_mpv_load(handle, source.playbackArgument, &pairs, options.count, &entry) >= 0 else {
             command(["stop"])
-            deliver(epoch) { $0.onError?("mpv rejected the playback request. Check the installed libmpv version.") }
+            deliver(epoch) { $0.onError?(Failure("mpv rejected the playback request. Check the installed libmpv version.")) }
             return
         }
         session = Session(entry: entry, epoch: epoch, source: source, requiresAudio: audio != nil)
-        setPaused(false)
+    }
+
+    // Keep libmpv calls off the main thread, including the wait for a
+    // concurrent loadfile or decoder operation to release handleLock.
+    private func setTransportProperty(_ name: String, _ value: String, perFile: Bool = true) {
+        stateLock.lock()
+        let epoch = loadEpoch
+        stateLock.unlock()
+        transportQueue.async { [weak self] in
+            guard let self, !perFile || self.isCurrent(epoch) else { return }
+            self.handleLock.lock(); defer { self.handleLock.unlock() }
+            guard let handle = self.handle else { return }
+            mpv_set_property_string(handle, name, value)
+        }
     }
 
     func setPlaybackRate(_ rate: Double) {
         guard rate.isFinite, (0.25...4).contains(rate) else { return }
-        handleLock.lock(); defer { handleLock.unlock() }
-        guard let handle else { return }
-        var value = rate
-        mpv_set_property(handle, "speed", MPV_FORMAT_DOUBLE, &value)
+        setTransportProperty("speed", String(rate), perFile: false)
     }
 
     func setPaused(_ paused: Bool) {
-        handleLock.lock(); defer { handleLock.unlock() }
-        guard let handle else { return }
-        var flag: Int32 = paused ? 1 : 0
-        mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &flag)
+        setTransportProperty("pause", paused ? "yes" : "no")
     }
 
     func seek(to seconds: Double) {
@@ -694,27 +839,62 @@ final class MPVPlayer {
         stateLock.lock()
         guard fileReady else { stateLock.unlock(); return }
         mediaGeneration &+= 1
-        seeking = true
+        let schedule = !seeking
+        pendingSeek = SeekRequest(epoch: loadEpoch, generation: mediaGeneration, seconds: max(0, seconds))
         _pendingTimePos = nil
         _latestFrame = nil
-        observedPlaybackTime = max(0, seconds)
         stateLock.unlock()
-        command(["seek", String(seconds), "absolute+exact"])
+        if schedule { transportQueue.async { [weak self] in self?.submitSeek() } }
     }
 
-    /// mpv's software volume, 0...100 (values above 100 amplify; we don't).
+    private func submitSeek() {
+        stateLock.lock()
+        guard let seek = pendingSeek, submittedSeek == nil, fileReady,
+              seek.epoch == loadEpoch else { stateLock.unlock(); return }
+        submittedSeek = seek
+        pendingSeek = nil
+        stateLock.unlock()
+        if !command(["seek", String(seek.seconds), "absolute+exact"]) {
+            completeSeek(seek, failed: true)
+        }
+    }
+
+    private func completeSeek(_ seek: SeekRequest, failed: Bool) {
+        let position = getDouble("time-pos")
+        let atEnd = getPropertyString("eof-reached") == "yes"
+        stateLock.lock()
+        guard seek.epoch == loadEpoch, submittedSeek?.generation == seek.generation else {
+            stateLock.unlock()
+            return
+        }
+        submittedSeek = nil
+        if pendingSeek != nil {
+            stateLock.unlock()
+            transportQueue.async { [weak self] in self?.submitSeek() }
+            return
+        }
+        if let position, position.isFinite { observedPlaybackTime = position }
+        stateLock.unlock()
+        deliver(seek.epoch) { player in
+            player.stateLock.lock()
+            let current = player.mediaGeneration == seek.generation
+            player.stateLock.unlock()
+            guard current else { return }
+            if failed { player.onSeekableChanged?(false) }
+            if let position, position.isFinite { player.onTimeChanged?(position) }
+            player.onSeekingChanged?(false)
+            if atEnd { player.onPlaybackEnded?() }
+        }
+        renderQueue.async { [weak self] in self?.renderNewFrame() }
+    }
+
     func setVolume(_ percent: Double) {
-        handleLock.lock(); defer { handleLock.unlock() }
-        guard let handle else { return }
-        var value = min(100, max(0, percent))
-        mpv_set_property(handle, "volume", MPV_FORMAT_DOUBLE, &value)
+        guard percent.isFinite else { return }
+        setTransportProperty("volume", String(min(100, max(0, percent))), perFile: false)
     }
 
     func setMuted(_ muted: Bool) {
-        handleLock.lock(); defer { handleLock.unlock() }
-        guard let handle else { return }
-        var flag: Int32 = muted ? 1 : 0
-        mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &flag)
+        setTransportProperty("mute", muted ? "yes" : "no", perFile: false)
     }
 
     /// Queue property changes off the Metal draw path. Delay only our own
@@ -768,18 +948,14 @@ final class MPVPlayer {
     }
 
     func setAudioTrack(_ id: Int64) {
-        handleLock.lock(); defer { handleLock.unlock() }
-        guard let handle else { return }
-        mpv_set_property_string(handle, "aid", String(id))
+        setTransportProperty("aid", String(id))
     }
 
     /// Switch the active embedded subtitle track by id, or pass `nil` to turn
     /// embedded subtitles off. (These are the container's own subtitles,
     /// rendered by mpv into the frame — separate from the app's AI subtitles.)
     func setSubtitleTrack(_ id: Int64?) {
-        handleLock.lock(); defer { handleLock.unlock() }
-        guard let handle else { return }
-        mpv_set_property_string(handle, "sid", id.map(String.init) ?? "no")
+        setTransportProperty("sid", id.map(String.init) ?? "no")
     }
 
     /// Reads the decoded video's color characteristics and delivers them on
@@ -825,17 +1001,21 @@ final class MPVPlayer {
     /// Safe to call from the event thread — the mpv client API is thread-safe.
     private func publishTracks(_ epoch: UInt64) {
         let tracks = readTracks()
-        // Text subtitles are composited after Metal enhancement/optical flow.
-        // Keep bitmap subtitles in mpv so unsupported images never disappear.
-        let overlay = tracks.contains { $0.isSelected && $0.isTextSubtitle }
-        handleLock.lock()
-        if let handle { mpv_set_property_string(handle, "sub-visibility", overlay ? "no" : "yes") }
-        handleLock.unlock()
-        let text = overlay ? (getPropertyString("sub-text") ?? "") : ""
+        guard let text = configureOverlay(tracks, epoch: epoch) else { return }
         deliver(epoch) {
             $0.onTracksChanged?(tracks)
             $0.onSubtitleTextChanged?(text)
         }
+    }
+
+    private func configureOverlay(_ tracks: [Track], epoch: UInt64) -> String? {
+        // Bitmap subtitles stay in mpv. Hold the session lock from the
+        // identity check through the global sub-visibility write.
+        let overlay = tracks.contains { $0.isSelected && $0.isTextSubtitle }
+        handleLock.lock(); defer { handleLock.unlock() }
+        guard let handle, session?.epoch == epoch, isCurrent(epoch) else { return nil }
+        mpv_set_property_string(handle, "sub-visibility", overlay ? "no" : "yes")
+        return overlay ? (getPropertyString("sub-text") ?? "") : ""
     }
 
     private func readTracks() -> [Track] {
@@ -894,7 +1074,7 @@ final class MPVPlayer {
     private func renderNewFrame() {
         stateLock.lock()
         let context = renderContext
-        let isShuttingDown = shuttingDown || !fileReady || seeking
+        let isShuttingDown = shuttingDown || !fileReady || !initialStatePublished || seeking
         let generation = mediaGeneration
         stateLock.unlock()
         guard let context, !isShuttingDown else { return }
@@ -914,6 +1094,16 @@ final class MPVPlayer {
         let width = Int(getInt64("dwidth") ?? 0)
         let height = Int(getInt64("dheight") ?? 0)
         guard width > 0, height > 0 else { return }
+        guard VideoMath.canAllocatePlaybackFrame(width: width, height: height) else {
+            stateLock.lock()
+            guard mediaGeneration == generation else { stateLock.unlock(); return }
+            fileReady = false
+            _latestFrame = nil
+            let epoch = loadEpoch
+            stateLock.unlock()
+            deliver(epoch) { $0.onError?(Failure("The video dimensions exceed this renderer’s frame size limit.")) }
+            return
+        }
 
         if pixelBufferPool == nil || poolSize != (width, height) {
             rebuildPixelBufferPool(width: width, height: height)
@@ -1003,6 +1193,7 @@ final class MPVPlayer {
                              timeSeconds: timeSeconds,
                              arrivalHostTime: arrivalHostTime,
                              serial: frameSerial,
+                             redraw: repeated && oldFrame != nil,
                              generation: generation)
     }
 
@@ -1032,14 +1223,15 @@ final class MPVPlayer {
 
     // MARK: Property/command plumbing
 
-    private func command(_ args: [String]) {
+    @discardableResult
+    private func command(_ args: [String]) -> Bool {
         handleLock.lock(); defer { handleLock.unlock() }
-        guard let handle else { return }
+        guard let handle else { return false }
         let cStrings = args.map { strdup($0) }
         defer { cStrings.forEach { free($0) } }
         var argv: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
         argv.append(nil)
-        mpv_command(handle, &argv)
+        return !cStrings.contains(nil) && mpv_command(handle, &argv) >= 0
     }
 
     private func getDouble(_ name: String) -> Double? {

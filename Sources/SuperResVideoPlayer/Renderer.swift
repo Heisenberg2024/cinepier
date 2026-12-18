@@ -130,6 +130,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var previousSample: FrameSample?
     private var currentSample: FrameSample?
     private var lastFrameSerial: UInt64 = 0
+    private var lastInputSerial: UInt64 = 0
     private var lastMediaGeneration: UInt64?
     private var loggedFirstFrame = false
 
@@ -153,7 +154,19 @@ final class Renderer: NSObject, MTKViewDelegate {
     // MARK: Pipeline statistics (verifying SR/interpolation actually run)
 
     /// What kind of frame ended up on screen for a given draw.
-    enum FrameKind {
+    // Optional integration/diagnostics sink. A callback means a GPU command
+    // buffer finished. It makes no claim about physical display scan-out.
+    struct CompletedFrame: Sendable {
+        let inputSerial: UInt64
+        let generated: FrameKind?
+        let width: Int
+        let height: Int
+        let gpuSeconds: Double?
+        let succeeded: Bool
+    }
+    private let observeFrame: (@Sendable (CompletedFrame) -> Void)?
+
+    enum FrameKind: Sendable {
         case real        // decoded frame shown as-is
         case metalFX     // synthesized by MTLFXFrameInterpolator
         case warp        // synthesized by the custom warp kernel
@@ -189,7 +202,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// Kept as a canary: more than one renderer means SwiftUI is rebuilding
     /// the video view and multiplying Metal resources (see MetalVideoView's
     /// RendererStore, which exists to prevent exactly that).
-    init(device: MTLDevice, playerViewModel: PlayerViewModel) {
+    init(device: MTLDevice, playerViewModel: PlayerViewModel,
+         observeFrame: (@Sendable (CompletedFrame) -> Void)? = nil) {
+        self.observeFrame = observeFrame
         let registration = Self.registerInstance()
         self.instanceID = registration.id
         if registration.active > 1 {
@@ -361,6 +376,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         commandBuffer.label = "SuperResVideoPlayer.frame"
 
+        let generatedBefore = statMetalFX + statWarp
         guard let frameTexture = resolveDisplayTexture(
             source: source,
             multiplier: settings.isPlaying ? max(1, settings.frameInterpolationMultiplier) : 1,
@@ -407,6 +423,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
         }
 
+        let generated = statMetalFX + statWarp > generatedBefore ? lastResolvedKind : nil
         updateStats(input: frameTexture, output: textureToDisplay, settings: settings)
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) else {
@@ -433,6 +450,16 @@ final class Renderer: NSObject, MTKViewDelegate {
         encoder.endEncoding()
 
         processedFrame = canCache ? (processingKey, textureToDisplay) : nil
+        if let observeFrame {
+            let serial = lastInputSerial
+            let width = textureToDisplay.width, height = textureToDisplay.height
+            commandBuffer.addCompletedHandler { buffer in
+                let elapsed = buffer.gpuEndTime - buffer.gpuStartTime
+                observeFrame(CompletedFrame(inputSerial: serial, generated: generated, width: width,
+                                            height: height, gpuSeconds: elapsed > 0 ? elapsed : nil,
+                                            succeeded: buffer.status == .completed))
+            }
+        }
         commandBuffer.present(drawable)
         commandBuffer.commit()
     }
@@ -453,20 +480,22 @@ final class Renderer: NSObject, MTKViewDelegate {
             opticalFlow.reset()
             return
         }
-        guard frame.serial != lastFrameSerial,
-              let wrapped = makeColorTexture(from: frame.pixelBuffer) else {
-            return
-        }
         if lastMediaGeneration != frame.generation {
             previousSample = nil
             currentSample = nil
+            cachedInterpolation = nil
             processedFrame = nil
             opticalFlow.reset()
             statReal = 0
             statMetalFX = 0
             statWarp = 0
             lastStatsPushTime = CACurrentMediaTime()
+            lastInputSerial = 0
             lastMediaGeneration = frame.generation
+        }
+        guard frame.serial != lastFrameSerial,
+              let wrapped = makeColorTexture(from: frame.pixelBuffer) else {
+            return
         }
         // Evict unused cache entries; current/history wrappers and command
         // buffers retain everything still required by Vision or the GPU.
@@ -474,7 +503,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         let texture = wrapped.texture
         cachedInterpolation = nil
         lastFrameSerial = frame.serial
-        statReal += 1 // one count per *decoded* frame, not per display refresh
+        if !frame.redraw {
+            lastInputSerial = frame.serial
+            statReal += 1
+        }
 
         if !loggedFirstFrame {
             loggedFirstFrame = true

@@ -37,7 +37,8 @@ public struct MediaSource: Identifiable, Equatable, Sendable {
     }
 
     public init(file: URL, mounted: Bool = false) throws {
-        guard file.isFileURL, file.path.hasPrefix("/"), !file.path.utf8.contains(0),
+        guard file.isFileURL, file.query == nil, file.fragment == nil,
+              file.user == nil, file.password == nil, file.port == nil, file.path.hasPrefix("/"), !file.path.utf8.contains(0),
               ["", "localhost"].contains(file.host?.lowercased() ?? "") else { throw InputError.invalidFile }
         originalURL = file
         kind = mounted ? .networkFile : .localFile
@@ -64,7 +65,9 @@ public struct MediaSource: Identifiable, Equatable, Sendable {
         guard !authority.contains("@") else { throw InputError.credentials }
         guard !authority.isEmpty, !authority.contains("%"), !authority.hasSuffix(":"),
               let base = URL(string: "\(scheme)://\(authority)"),
-              let host = base.host, !host.isEmpty,
+              let host = base.host, !host.isEmpty, !host.hasPrefix("."), !host.contains(".."),
+              // Foundation can return nil for an explicitly supplied port that overflows Int.
+              !authority.contains(":") || authority.hasSuffix("]") || base.port != nil,
               base.port.map({ (1...65535).contains($0) }) ?? true else { throw InputError.invalidURL }
 
         // URL(string:) re-escapes valid %HH in a component if it also contains

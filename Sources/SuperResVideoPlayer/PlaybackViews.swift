@@ -17,7 +17,7 @@ struct PlaybackTransportView: View {
             Button {
                 viewModel.togglePlayPause()
             } label: {
-                Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
+                Image(systemName: viewModel.wantsPlayback ? "pause.fill" : "play.fill")
                     .frame(width: 24)
             }
             .disabled(!viewModel.canPlayPause)
@@ -25,15 +25,21 @@ struct PlaybackTransportView: View {
             Slider(
                 value: Binding(
                     get: { min(viewModel.duration, max(0, clock.currentTime)) },
-                    set: { viewModel.seek(toSeconds: $0) }
+                    set: { seconds in
+                        if viewModel.isScrubbing { clock.currentTime = seconds }
+                        else { viewModel.seek(toSeconds: seconds) }
+                    }
                 ),
                 in: 0...max(viewModel.duration, 0.01),
-                onEditingChanged: { viewModel.isScrubbing = $0 }
+                onEditingChanged: { editing in
+                    viewModel.isScrubbing = editing
+                    if !editing { viewModel.seek(toSeconds: clock.currentTime) }
+                }
             )
             .disabled(!viewModel.canSeek)
             .help(viewModel.canSeek ? "Seek" : "This stream has no seekable timeline.")
 
-            Text(timeString(clock.currentTime) + " / " + (viewModel.duration > 0 ? timeString(viewModel.duration) : "—"))
+            Text(timeString(clock.currentTime) + " / " + (viewModel.isLive ? "LIVE" : viewModel.duration > 0 ? timeString(viewModel.duration) : "—"))
                 .font(.caption)
                 .monospacedDigit()
                 .frame(minWidth: 100, alignment: .trailing)
@@ -100,7 +106,7 @@ struct SubtitleOverlayView: View {
 }
 
 private func timeString(_ seconds: Double) -> String {
-    guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+    guard seconds.isFinite, seconds >= 0, seconds < Double(Int.max) else { return "0:00" }
     let total = Int(seconds)
     let h = total / 3600
     let m = (total % 3600) / 60

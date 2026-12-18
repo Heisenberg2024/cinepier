@@ -11,7 +11,7 @@
 
 ## TODO
 
-1. 先验证本地基线，再依次接入统一媒体源、直链播放、Open URL、可选 yt-dlp、状态与缓存。用自生成静音样片和回环服务验收真实帧、音轨、错误恢复及 GPU 链路。
+1. 完成网络阶段验收。核实 30 分钟连续播放、不同显示器、第三方公开站点与目标系统版本，记录未测边界。
 2. 网络阶段通过后，依次评估自动增强与对比、自适应插帧、渲染与 HDR、交互预设及播放列表、长测与打包。各阶段独立构建和回归。
 
 ## 复现基线
@@ -21,6 +21,10 @@ Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原�
 ## 网络播放
 
 - MediaSource 区分本地、已挂载的网络文件、直链、直播、网站。仅 localFile 可进入抽音轨、转写和导出。MPVPlayer 用后台队列、mpv_command_node 与单项选项加载，按条目 ID 和加载序号过滤旧事件；渲染独立按帧代次作废。播放端 Vision 使用实测可赶上时限的 revision 1，音频延迟优先按 container-fps 补偿，离线导出不变。
-- `python3 script/test-network.py` 在临时目录生成静音样片、本地 HTTP Range 与不受信任的 TLS 服务，运行完整 SwiftPM 测试。当前构建 MP4/MKV/WebM/HLS、切换、拒绝无效证书及 360p Neural+1.5x+2x 通过。FFmpeg 9.1 此构建无 dash 解复用器，真实 MPD 打开失败并明确提示。
-- OpenURLView 使用 SwiftUI sheet，⌘L / ⌘⇧O，File 菜单提供最近播放、无痕和关闭。PlaybackHistory 最多 20 条，按原始地址保存，默认排除请求头、直播和不安全地址；HTTPHeaders 只通过单个 mpv 条目的选项传递。实测快捷键、非法地址、查询隐私提示和请求头跨源隔离。
+- `python3 script/test-network.py` 在临时目录生成静音样片、本地 HTTP Range、TLS、RTSP、RTMP 服务，运行完整 SwiftPM 测试。当前构建 MP4/MKV/WebM/HLS、HTTPS 指定测试 CA、拒绝不可信证书、RTSP TCP、RTMP、切换、断流恢复、360p Neural+1.5x+2x、Classic+3x Warp 通过。FFmpeg 9.1 此构建无 dash 解复用器，真实 MPD 打开失败并明确提示。
+- OpenURLView 使用 SwiftUI sheet，⌘L / ⌘⇧O，File 菜单提供最近播放、无痕和关闭。PlaybackHistory 最多 20 条，按原始地址保存，新网络地址默认不记录。排除请求头、直播和不安全地址；HTTPHeaders 只通过单个 mpv 条目的选项传递。实测快捷键、非法地址、查询隐私提示和请求头跨源隔离。
 - 网站经用户在 Open URL 明确选择后调用 YTDLPService。独立进程组、stdin 传地址、限制时间与输出，禁用配置、插件、远程组件和 Cookie。WebsiteMedia 仅接受 HTTP(S) 直链和原生 HLS，按真实格式选择，Auto 优先 ≤1080p。分离音频用条目级 audio-files-append 和 aid=1，并检查选中状态。重试和切换清晰度用原始网页重新解析。真实 yt-dlp 已在回环 HTML 页验证，第三方站点可用性取决于提取器、站点和地区。
+
+- PlaybackStateMachine 分离暂停意图、缓冲、跳转、结束及失败。引擎按条目 ID、请求代次、画面代次过滤回调。Seek 只允许一个未完成命令，在 PLAYBACK_RESTART 后放行或执行最后一个待发目标。首帧在已交付音轨快照后开放。文件卷属性检查在后台。
+- NetworkConfiguration 按条目设置自动、低延迟、均衡和大缓存。点播默认为 96 MiB、前读 20 秒、重试 2 次，显式直播为 24 MiB、2 秒、1 次；后向时间按字节估算，磁盘默认关。网络统计从 mpv 取值，缓存量读取 demuxer-cache-state 节点。网址、请求头都通过匿名管道送入 yt-dlp，进程组退出清理先发信号再回收 PID。
+- 长测命令为 python3 script/test-network.py --soak 1800。回环 720p24、静音 AAC、Neural 60%、1.5x、2x、离屏 60 Hz 目标。完成回调统计源帧、实际生成帧、GPU 时间，独立记录 mpv A/V、丢帧、缓存、进程物理内存及 Metal 分配。GPU 提交数不能代替屏幕呈现数。

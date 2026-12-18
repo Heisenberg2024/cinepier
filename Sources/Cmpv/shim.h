@@ -47,3 +47,19 @@ static inline int srv_mpv_load(mpv_handle *handle, const char *url,
         return mpv_get_property(handle, "playlist/0/id", MPV_FORMAT_INT64, entry_id);
     return 0;
 }
+
+// These are fields in a native node map, not individually addressable
+// properties in mpv 0.42. Read one snapshot and leave absent fields at -1.
+static inline void srv_mpv_cache_bytes(mpv_handle *handle, int64_t *forward, int64_t *total) {
+    mpv_node node = {0};
+    if (mpv_get_property(handle, "demuxer-cache-state", MPV_FORMAT_NODE, &node) < 0) return;
+    if (node.format == MPV_FORMAT_NODE_MAP) {
+        const mpv_node_list *map = node.u.list;
+        for (int i = 0; i < map->num; ++i) {
+            if (map->values[i].format != MPV_FORMAT_INT64) continue;
+            if (!strcmp(map->keys[i], "fw-bytes")) *forward = map->values[i].u.int64;
+            if (!strcmp(map->keys[i], "total-bytes")) *total = map->values[i].u.int64;
+        }
+    }
+    mpv_free_node_contents(&node);
+}

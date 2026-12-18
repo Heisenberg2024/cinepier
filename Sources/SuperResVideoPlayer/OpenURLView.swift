@@ -8,10 +8,12 @@ struct OpenURLView: View {
     @FocusState private var focused: Bool
     @State private var address = ""
     @State private var advanced = false
+    @State private var editHeaders = false
+    @State private var network = NetworkConfiguration()
     @State private var userAgent = ""
     @State private var referer = ""
     @State private var custom = ""
-    @State private var remember = true
+    @State private var remember = false
     @AppStorage("ytDlpPath") private var customPath = ""
     @State private var executable: URL?
     @State private var version: String?
@@ -82,25 +84,34 @@ struct OpenURLView: View {
             }
             DisclosureGroup("Advanced network options", isExpanded: $advanced) {
                 VStack(alignment: .leading, spacing: 10) {
-                    Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
-                        GridRow {
-                            Text("User-Agent")
-                            TextField("Player default", text: $userAgent)
-                        }
-                        GridRow {
-                            Text("Referer")
-                            TextField("https://example.org/", text: $referer)
-                        }
-                        GridRow(alignment: .firstTextBaseline) {
-                            Text("HTTP headers")
-                            TextField("One header per line", text: $custom, axis: .vertical)
-                                .lineLimit(2...4)
-                        }
+                    Picker("Options", selection: $editHeaders) {
+                        Text("Cache & Connection").tag(false)
+                        Text("HTTP Headers").tag(true)
                     }
-                    .textFieldStyle(.roundedBorder)
-                    Text("Use public headers only. They apply to redirects and media segments. Cookies and authorization headers are disabled.")
-                        .foregroundStyle(.secondary).font(.caption)
-                        .fixedSize(horizontal: false, vertical: true)
+                    .labelsHidden().pickerStyle(.segmented)
+                    if editHeaders {
+                        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+                            GridRow {
+                                Text("User-Agent")
+                                TextField("Player default", text: $userAgent)
+                            }
+                            GridRow {
+                                Text("Referer")
+                                TextField("https://example.org/", text: $referer)
+                            }
+                            GridRow(alignment: .firstTextBaseline) {
+                                Text("HTTP headers")
+                                TextField("One header per line", text: $custom, axis: .vertical)
+                                    .lineLimit(2...4)
+                            }
+                        }
+                        .textFieldStyle(.roundedBorder)
+                        Text("Use public headers only. They apply to redirects and media segments. Cookies and authorization headers are disabled.")
+                            .foregroundStyle(.secondary).font(.caption)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        CacheOptions(config: $network, live: valid?.source.kind == .liveStream)
+                    }
                 }
                 .padding(.top, 10)
             }
@@ -121,7 +132,7 @@ struct OpenURLView: View {
                     guard let valid else { return }
                     dismiss()
                     model.load(valid.source, headers: valid.headers, remember: remember,
-                               extractor: valid.source.kind == .websiteURL ? executable : nil)
+                               extractor: valid.source.kind == .websiteURL ? executable : nil, network: network)
                 }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
@@ -138,6 +149,21 @@ struct OpenURLView: View {
                 model.pendingWebsite = nil
             }
             focused = true
+        }
+        .onChange(of: address) { old, new in
+            guard old != new else { return }
+            let source = try? MediaSource(network: new, mode: mode)
+            remember = source.map { candidate in
+                model.recent.contains { $0.source.originalURL == candidate.originalURL }
+            } ?? false
+            guard let previous = try? MediaSource(network: old, mode: mode) else { return }
+            let url = previous.originalURL
+            if url.host != source?.originalURL.host || url.port != source?.originalURL.port ||
+                url.scheme != source?.originalURL.scheme {
+                userAgent = ""
+                referer = ""
+                custom = ""
+            }
         }
         .task(id: customPath) {
             let path = customPath

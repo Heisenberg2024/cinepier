@@ -60,5 +60,27 @@ final class YTDLPTests: XCTestCase {
         let result = try await service.resolve(page)
         XCTAssertTrue(result.title?.contains("Loopback") == true)
         XCTAssertEqual(try result.select(.auto).video.playbackArgument, base + "/clip.mp4")
+        let headers = try HTTPHeaders(custom: "X-Test: O'Leary --version, 20%")
+        let quoted = try MediaSource(network: base + "/quoted.mp4?name=O'Leary", mode: .website)
+        let protected = try await service.resolve(quoted, headers: headers)
+        XCTAssertEqual(try protected.select(.auto).video.playbackArgument, quoted.playbackArgument)
+    }
+
+    func testSuccessfulExtractorCannotLeaveDetachedOutputHelperRunning() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tool = directory.appendingPathComponent("yt-dlp")
+        let script = #"""
+        #!/bin/sh
+        /bin/sleep 4 </dev/null >/dev/null 2>&1 &
+        echo "$!" > "$0.child"
+        echo '2026.01.01'
+        """#
+        try script.write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        let value = try await YTDLPService(executable: tool).version(timeout: 2)
+        XCTAssertEqual(value, "2026.01.01")
+        try await checkChildExited(tool.appendingPathExtension("child"))
     }
 }

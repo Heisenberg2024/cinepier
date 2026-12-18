@@ -17,6 +17,13 @@ public enum VideoMath {
     /// Metal 2D-texture side limit on Apple-family GPUs.
     public static let maxTextureDimension = 16384
 
+    /// Check each side before multiplication or conversion to mpv's Int32.
+    /// Limit each software surface to the pixel count of an 8K DCI frame.
+    public static func canAllocatePlaybackFrame(width: Int, height: Int) -> Bool {
+        (1...maxTextureDimension).contains(width) && (1...maxTextureDimension).contains(height)
+            && width * height <= 8192 * 4320
+    }
+
     /// Whether playback should ask libmpv for PQ passthrough. All three
     /// conditions are required: an HDR source, the 16-bit software output
     /// path, and meaningful extended-range display headroom.

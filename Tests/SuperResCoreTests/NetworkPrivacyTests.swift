@@ -10,8 +10,17 @@ final class NetworkPrivacyTests: XCTestCase {
                     "X-T: a\rb", "X-A: one\nx-a: two", "Content-Length: 1", "X-B: a\u{0}b", "X-Key: a\n Bad: b"] {
             XCTAssertThrowsError(try HTTPHeaders(custom: bad), bad)
         }
+        var headers = HTTPHeaders()
+        XCTAssertThrowsError(try headers.add("X-Test\n", "one"))
+        XCTAssertThrowsError(try headers.add("X-ApiKey", "two"))
+        XCTAssertThrowsError(try headers.add("X-Access-Key", "three"))
         XCTAssertThrowsError(try HTTPHeaders(userAgent: "x\r\nCookie: injected"))
         XCTAssertThrowsError(try HTTPHeaders(referer: "file:///tmp/example"))
+        XCTAssertThrowsError(try HTTPHeaders(referer: "https://example.org/path?token=abc"))
+        XCTAssertThrowsError(try HTTPHeaders(referer: "https://example.org/path#private"))
+        XCTAssertThrowsError(try HTTPHeaders(custom: "Origin: https://example.org/other"))
+        XCTAssertThrowsError(try HTTPHeaders(custom: "Origin: https://example.org/?v=secret"))
+        XCTAssertNoThrow(try HTTPHeaders(custom: "Origin: https://example.org:443"))
     }
 
     func testUnsafeURLsAndHeadersCannotEnterPersistentHistory() throws {
@@ -20,6 +29,8 @@ final class NetworkPrivacyTests: XCTestCase {
         for url in ["https://example.org/movie?token=secret", "https://example.org/path#secret",
                     "https://example.org/auth/secret/movie.m3u8", "rtmp://localhost/live/secret",
                     "https://example.org/secret=abc/one", "https://example.org/abcdef0123456789abcdef0123456789/file",
+                    "https://media.example/hls/fA6vRt1BuIPz2oYU3SA8yg/1893456000/movie.mp4",
+                    "https://server.example/x/1893456000/shortKey/clip",
                     "https://youtube.com/watch?v=test&sig=secret"] {
             history.opened(try MediaSource(network: url))
         }

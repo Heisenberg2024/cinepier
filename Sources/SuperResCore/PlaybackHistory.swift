@@ -45,7 +45,7 @@ public struct PlaybackHistory {
             else { return false }
         }
         let path = url.path(percentEncoded: false).lowercased()
-        return path.range(of: #"(auth|token|sig(nature)?[=/]|secret|password|session|expires|credential|key[=/]|[=;%]|[a-z0-9_-]{28,})"#,
+        return path.range(of: #"(auth|token|sig(nature)?[=/]|secret|password|session|expires|credential|key[=/]|[=;%]|[a-z0-9_-]{20,}|[0-9]{10,})"#,
                           options: .regularExpression) == nil
     }
 
