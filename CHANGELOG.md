@@ -16,10 +16,14 @@
   A late drawable can still use an available midpoint until its real
   playback deadline. Matching 60 fps source and draw rates keep timed
   prefetch when HDR bypasses a saved interpolation setting.
+- Moved playback setup of the MetalFX interpolator off the draw thread.
+  Warp can supply intermediate frames while the native effect starts or
+  recovers. A seek or new video retires the old preparation request.
 - Stopped unchanged subtitles from redrawing the whole player on every
   video frame. The transport updates its slider less often during playback
   while preserving exact seek positions and subtitle timing. Added a
-  4K60 presentation test with the SwiftUI controls on screen.
+  4K60 presentation test with the SwiftUI controls on screen and an
+  optional long playback test in a separate app on an external 5K display.
 - Suspended presentation and headroom polling in fully covered windows.
   Resuming starts fresh timing samples. Replacing a video releases its
   textures even while the player stays hidden.

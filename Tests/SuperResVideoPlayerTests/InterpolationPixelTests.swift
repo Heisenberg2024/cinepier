@@ -1,6 +1,7 @@
 import CoreVideo
 import Metal
 import MetalFX
+import os
 import XCTest
 @testable import SuperResVideoPlayer
 
@@ -58,6 +59,110 @@ final class InterpolationPixelTests: XCTestCase {
         XCTAssertGreaterThan(row[expected + 4].x, 48_000)
         XCTAssertGreaterThan(row[expected + 316].x, 48_000)
         XCTAssertLessThan(row[expected + 324].x, 12_000)
+    }
+
+    func testDelayedMetalFXPreparationKeepsPlayingAndUsesOnlyTheLatestSize() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              MTLFXFrameInterpolatorDescriptor.supportsDevice(device) else { throw XCTSkip("Requires MetalFX") }
+        let library = Renderer.loadShaderLibrary(device: device)
+        let clear = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: "clearDepthKernel")))
+        let commands = try XCTUnwrap(device.makeCommandQueue())
+        let work = DispatchQueue(label: "test.interpolation.preparation")
+        let gate = DispatchSemaphore(value: 0)
+        work.async {
+            if gate.wait(timeout: .now() + 8) == .timedOut { XCTFail("Draw waited for the preparation queue") }
+        }
+        defer { gate.signal() }
+        let engine = FrameInterpolator(device: device, pixelFormat: .rgba16Unorm, preparationQueue: work)
+        let flow = try motion(device, divisor: 1)
+        var previous = try stripe(device, index: 0)
+        let current = try stripe(device, index: 1)
+        weak var retiredTexture: MTLTexture?
+        weak var retiredEngine: FrameInterpolator?
+        try autoreleasepool {
+            let small = try texture(device, .rgba16Unorm, divisor: 2)
+            let unused = FrameInterpolator(device: device, pixelFormat: .rgba16Unorm, preparationQueue: work)
+            retiredTexture = small
+            retiredEngine = unused
+            for (item, image) in [(unused, small), (engine, small), (engine, previous), (engine, previous)] {
+                let buffer = try XCTUnwrap(commands.makeCommandBuffer())
+                let next = image === previous ? current : small
+                XCTAssertNil(item.interpolate(previous: image, current: next, motionTexture: flow,
+                                              deltaTime: 1.0 / 24, clearDepthPipeline: clear, commandBuffer: buffer))
+                XCTAssertTrue(item.isSupported)
+                XCTAssertEqual(item.encodedPasses, 0)
+                XCTAssertNil(item.motionWidth)
+                XCTAssertEqual(item.textureBytes, 0)
+                // A fallback pass can still use this command buffer.
+                let blit = try XCTUnwrap(buffer.makeBlitCommandEncoder())
+                blit.endEncoding()
+                buffer.commit()
+                buffer.waitUntilCompleted()
+                XCTAssertEqual(buffer.status, .completed)
+            }
+        }
+        XCTAssertNil(retiredEngine)
+        XCTAssertNil(retiredTexture)
+        gate.signal()
+        work.sync {} // Test barrier only. Rendering never waits for the builder.
+
+        for index in 1...4 {
+            let next = try stripe(device, index: index)
+            let buffer = try XCTUnwrap(commands.makeCommandBuffer())
+            let middle = engine.interpolate(previous: previous, current: next, motionTexture: flow,
+                                            serials: (UInt64(index - 1), UInt64(index)), deltaTime: 1.0 / 24,
+                                            clearDepthPipeline: clear, commandBuffer: buffer)
+            XCTAssertEqual(engine.motionWidth, width)
+            XCTAssertEqual(engine.encodedPasses, UInt64(index))
+            if index <= 2 {
+                XCTAssertNil(middle)
+                buffer.commit()
+                buffer.waitUntilCompleted()
+                XCTAssertEqual(buffer.status, .completed)
+            } else {
+                try check(try XCTUnwrap(middle), commands: buffer, expected: left + shift * index - shift / 2)
+            }
+            previous = next
+        }
+    }
+
+    func testTemporaryNativeCreationFailureBacksOffAndReconsidersOtherSizes() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              MTLFXFrameInterpolatorDescriptor.supportsDevice(device) else { throw XCTSkip("Requires MetalFX") }
+        let library = Renderer.loadShaderLibrary(device: device)
+        let clear = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: "clearDepthKernel")))
+        let commands = try XCTUnwrap(device.makeCommandQueue())
+        let work = DispatchQueue(label: "test.interpolation.recovery")
+        let attempts = OSAllocatedUnfairLock(initialState: 0)
+        let engine = FrameInterpolator(device: device, pixelFormat: .rgba16Unorm, preparationQueue: work,
+                                       createEffect: { descriptor, device in
+            let count = attempts.withLock { $0 += 1; return $0 }
+            return count == 1 ? nil : descriptor.makeFrameInterpolator(device: device)
+        })
+        let flow = try motion(device, divisor: 1)
+        let a = try stripe(device, index: 0), b = try stripe(device, index: 1)
+        let small = try texture(device, .rgba16Unorm, divisor: 2)
+        func step(_ first: MTLTexture, _ second: MTLTexture) throws {
+            let buffer = try XCTUnwrap(commands.makeCommandBuffer())
+            XCTAssertNil(engine.interpolate(previous: first, current: second, motionTexture: flow,
+                                            deltaTime: 1.0 / 24, clearDepthPipeline: clear, commandBuffer: buffer))
+            buffer.commit()
+            buffer.waitUntilCompleted()
+            XCTAssertEqual(buffer.status, .completed)
+            XCTAssertTrue(engine.isSupported)
+        }
+        try step(small, small)
+        work.sync {}
+        for _ in 0..<6 { try step(small, small) }
+        work.sync {}
+        XCTAssertEqual(attempts.withLock { $0 }, 1)
+        XCTAssertEqual(engine.encodedPasses, 0)
+        try step(a, b)
+        work.sync {}
+        try step(a, b)
+        XCTAssertEqual(attempts.withLock { $0 }, 2)
+        XCTAssertEqual(engine.motionWidth, width)
+        XCTAssertEqual(engine.encodedPasses, 1)
     }
 
     func testMetalFXUsesContinuousHistoryAndDoesNotCountWarmup() throws {

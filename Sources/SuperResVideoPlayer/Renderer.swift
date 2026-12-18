@@ -170,6 +170,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let submissions = FrameSubmissions()
     private let interpolationTimer: GPUStageTimer?
     private let scaleTimer: GPUStageTimer?
+    // One serial factory per renderer, including across seeks and format
+    // changes. A slow native setup must not occupy the draw thread.
+    private let interpolationBuilder: DispatchQueue
     private var frameInterpolator: FrameInterpolator
     private var warpOutputTexture: MTLTexture?
     private var lastWarpSize: (width: Int, height: Int) = (0, 0)
@@ -261,9 +264,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// the video view and multiplying Metal resources (see MetalVideoView's
     /// RendererStore, which exists to prevent exactly that).
     init(device: MTLDevice, playerViewModel: PlayerViewModel,
+         interpolationBuilder: DispatchQueue = DispatchQueue(label: "player.metal.interpolation", qos: .userInitiated),
          observePresentation: (@Sendable (MotionFeedback.Presentation) -> Void)? = nil,
          observeFrame: (@Sendable (CompletedFrame) -> Void)? = nil,
          inspectDrawable: DrawableInspector? = nil) {
+        self.interpolationBuilder = interpolationBuilder
         self.inspectDrawable = inspectDrawable
         self.observeFrame = observeFrame
         self.observePresentation = observePresentation
@@ -281,7 +286,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             fatalError("SuperResVideoPlayer: could not create a Metal command queue.")
         }
         self.commandQueue = queue
-        self.frameInterpolator = FrameInterpolator(device: device, pixelFormat: PipelineFormat.metal)
+        self.frameInterpolator = FrameInterpolator(device: device, pixelFormat: PipelineFormat.metal,
+                                                   preparationQueue: interpolationBuilder)
         super.init()
 
         buildPipelines()
@@ -430,7 +436,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                 // In-flight commands retain their own textures and buffers.
                 releaseMediaResources()
                 pipelinePixelFormat = frame.metalFormat
-                frameInterpolator = FrameInterpolator(device: device, pixelFormat: pipelinePixelFormat)
+                frameInterpolator = FrameInterpolator(device: device, pixelFormat: pipelinePixelFormat,
+                                                      preparationQueue: interpolationBuilder)
                 enhancementProcessor = nil
             }
             // A color change may arrive before SwiftUI publishes the new
@@ -643,7 +650,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     private func discardMotionTargets() {
         cachedInterpolation = nil
         processedFrame = nil
-        frameInterpolator = FrameInterpolator(device: device, pixelFormat: pipelinePixelFormat)
+        frameInterpolator = FrameInterpolator(device: device, pixelFormat: pipelinePixelFormat,
+                                              preparationQueue: interpolationBuilder)
         warpOutputTexture = nil
         lastWarpSize = (0, 0)
     }

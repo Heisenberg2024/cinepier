@@ -429,6 +429,49 @@ extension NetworkPlaybackTests {
         try await waitFor("last coordinator released without another draw") { liveRenderer == nil }
     }
 
+    func testNativePreparationDoesNotDelayWarpAndCannotCrossMedia() async throws {
+        let base = try server()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        guard let device = MTLCreateSystemDefaultDevice(), MTLFXFrameInterpolatorDescriptor.supportsDevice(device)
+        else { throw XCTSkip("Needs native interpolation") }
+        let builder = DispatchQueue(label: "test.slow.interpolator")
+        let gate = DispatchSemaphore(value: 0)
+        builder.async {
+            if gate.wait(timeout: .now() + 12) == .timedOut { XCTFail("Playback waited for the native factory") }
+        }
+        defer { gate.signal() }
+        let frames = GPUFrames()
+        let renderer = Renderer(device: device, playerViewModel: model, interpolationBuilder: builder,
+                                observeFrame: { frames.record($0) })
+        let view = makeView(device, width: 1280, height: 720)
+        view.delegate = renderer
+        func draw() { renderer.sync(with: model); view.draw() }
+        model.imageMode = .off
+        model.resolutionMode = .off
+        model.frameInterpolationMultiplier = 2
+        model.load(try MediaSource(network: base + "/high.mp4"), remember: false)
+        try await waitForMotion("Warp during native setup", draw: draw) {
+            frames.snapshot.warp >= 6 && frames.snapshot.inputs >= 8
+        }
+        XCTAssertEqual(frames.snapshot.metalFX, 0)
+        XCTAssertFalse(model.nativeFrameInterpolationUnsupported)
+        let prior = model.mpv.latestFrame?.generation
+        model.load(try MediaSource(network: base + "/clip.mp4"), remember: false)
+        let before = frames.snapshot.warp
+        try await waitForMotion("new media while still preparing", draw: draw) {
+            frames.snapshot.warp >= before + 4 && frames.snapshot.width == 640
+        }
+        XCTAssertNotEqual(prior, model.mpv.latestFrame?.generation)
+        XCTAssertEqual(frames.snapshot.metalFX, 0)
+        gate.signal()
+        try await waitForMotion("native recovery", timeout: 8, draw: draw) { frames.snapshot.metalFX > 3 }
+        XCTAssertEqual(frames.snapshot.width, 640)
+        XCTAssertEqual(frames.snapshot.height, 360)
+        XCTAssertEqual(frames.snapshot.errors, 0)
+        XCTAssertTrue(model.isPlaying)
+    }
+
     func testFailedMotionCommandDiscardsTargetsAndRebuildsFromValidFrames() async throws {
         let base = try server()
         let model = try makeModel()

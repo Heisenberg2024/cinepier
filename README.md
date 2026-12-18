@@ -112,8 +112,9 @@ of the image and scaling controls.
   24 fps can target 48 on a 60 Hz display, 30 can target 60 and 60 can
   target 120 on a sufficiently fast display. A 60 fps source on a 60 Hz
   display needs no motion work.
-- **2×** prefers native MetalFX when available. Warp covers startup,
-  discontinuities in MetalFX history and native overload. **3×** uses Warp
+- **2×** prefers native MetalFX when available. Playback prepares the
+  effect on a background queue. Warp covers startup, discontinuities in
+  MetalFX history and native overload. **3×** uses Warp
   at one third and two thirds of the interval. Detected hard cuts bypass
   generation. Both paths preserve the original color texture dimensions.
 - **Target** settings are limited by source cadence, playback speed, the
@@ -406,6 +407,8 @@ convert_model.py              — SRVGGNetCompact → .mlpackage conversion
 Sources/Cmpv/                 — libmpv module map (pkg-config: mpv)
 Sources/SuperResCore/         — media sources, history, headers, cache and state policies
 script/test-network.py        — synthetic loopback media and integration tests
+script/test-window-soak.py    — temporary Release app for the 5K display test
+script/ScreenPlaybackStudy.swift — window sampling for that test only
 script/bundle-libraries.py    — embed and audit arm64 dylibs
 Sources/SuperResVideoPlayer/
   OpenURLView.swift            — address sheet and optional resolver selection
@@ -423,6 +426,7 @@ Sources/SuperResVideoPlayer/
   MotionScheduler.swift        — live use of SuperResCore/MotionPolicy.swift
   MotionFeedback.swift         — generation, presentation and in-flight limits
   GPUStageTimer.swift          — sparse Metal counter samples
+  MetalCallback.swift          — one-time handoff to completion and presentation threads
   MotionControls.swift         — available targets and timing popover
   SceneChange.swift            — cut detection shared with local export
   AdaptivePicture.swift        — live decisions using SuperResCore/PicturePolicy.swift
@@ -463,11 +467,13 @@ included in this repository or in `make-dist.sh` bundles.
 
 ## Regression checks
 
-[Motion and frame timing tests on M3 Max](Validation/Phase3/README.md)
-cover target rates, 4K60 source pickup, hard cuts, A/V timing and
-actual presentation on the built-in and 5K displays. See the earlier
-[picture and comparison results](Validation/Phase2/README.md) and
-[network baseline](Validation/Phase1/README.md) for the original measurements.
+[Metal and HDR tests on M3 Max](Validation/Phase4/README.md) compare
+4K60 presentation delay, buffer use and interpolation with the previous
+version on the built-in and 5K displays. The report separates offscreen
+GPU completions from display callbacks and includes PQ and HLG pixel
+readback. Earlier results cover [motion and frame timing](Validation/Phase3/README.md),
+[picture enhancement and comparison](Validation/Phase2/README.md) and
+[network playback](Validation/Phase1/README.md).
 
 ```sh
 bash run-tests.sh
@@ -484,6 +490,7 @@ python3 script/test-network.py --matrix auto
 python3 script/test-network.py --auto-displays 1080
 python3 script/test-network.py --auto-fullscreen 1440 60
 python3 script/test-network.py --auto-soak 1800
+python3 script/test-network.py --release --player-window
 python3 script/test-network.py --color-displays
 python3 script/test-network.py --color-fullscreen
 ```
@@ -533,6 +540,21 @@ expired requests, instead of just changes to the load level. Run the
 tests separately to avoid GPU contention.
 
 The display commands opt into visible tests on attached displays.
+`--release --player-window` activates the complete SwiftUI player window on
+each screen and plays a silent 4K60 clip from disk and over loopback HTTP.
+It checks for redundant subtitle updates and counts actual presentations
+of source and interpolated frames over eight timing windows. Keep that
+window visible during the test.
+
+For a longer run in the app's own WindowGroup, connect an external display
+running at 5120 × 2880. Run `python3 script/test-window-soak.py 18` first.
+For 30 minutes use `caffeinate -di python3 script/test-window-soak.py 1800`
+and allow 8 GiB for temporary files. This builds a Release copy with a
+unique bundle ID and a sampling hook in a temporary directory. It moves
+the window to the 5K screen, plays a synthetic local 4K60 clip and prints
+a record per timing window. Its final rates use actual presentations.
+The player distributed by `make-dist.sh` contains no test hook.
+
 `--color-displays` moves a paused window with lossless HEVC test bars,
 checks a continuous stream that changes transfer functions, and plays
 4K60 PQ over loopback. `--color-fullscreen` checks 4K60 PQ in native

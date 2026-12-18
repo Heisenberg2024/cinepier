@@ -37,7 +37,7 @@ Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原�
 
 - 构建脚本给 keg-only libarchive 补充 pkg-config 路径。make-dist.sh 用 script/bundle-libraries.py 从原始 keg 解析相对依赖，重写后验证 arm64、LC_RPATH 与动态库闭包。许可证目录内 MachO-Minimums.tsv 和 Homebrew-Formulae.tsv 记录最低系统和安装配方来源。发布前需准备对应源码。
 - 2026-12-18 本地 ZIP 解包签名及 ffprobe/ffmpeg 通过，53 个 Mach-O、42 个配方。移除 Brotli 依赖的隔离副本会被拒绝。临时解压版实测 ⌘L、⇧⌘O、直链、缓存统计、yt-dlp 本机页和暂停切清晰度。DYLD 日志无 Homebrew 库。系统 FoundationModels 返回 deviceNotEligible，日语翻译实测待验证。
-- 读屏结果为内屏当前渲染模式 4112×2658 / 120 Hz，外接屏 5120×2880 / 180 Hz，均为 2× backing。逻辑尺寸不直接用于超分目标。`python3 script/test-network.py --matrix full` 使用固定离屏 5K 目标、60 次/秒调度。`--matrix motion` 用 120 次/秒，对比仅插帧与组合增强。`--displays` 和 `--fullscreen` 是需要显式启用的可见测试，跨屏统计非零 presentedTime。
+- 本机内屏面板为 3456×2234，当前渲染模式 4112×2658 / 120 Hz，全屏 drawable 4112×2580。外接屏 5120×2880 / 180 Hz，两屏均为 2× backing。逻辑尺寸不直接用于超分目标。`python3 script/test-network.py --matrix full` 使用固定离屏 5K 目标、60 次/秒调度。`--matrix motion` 用 120 次/秒，对比仅插帧与组合增强。`--displays` 和 `--fullscreen` 是需要显式启用的可见测试，跨屏统计非零 presentedTime。
 
 ## 第一阶段验收
 
@@ -81,7 +81,8 @@ Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原�
 - `MetalCallback` 在注册时和回调线程之间用独立的单次交接传递闭包，取出后解锁再调用。完成、呈现、GPU 计时共用此边界。画质统计按代次隔离，旧副本不能写入或消费新窗口。只用于延长 CVPixelBuffer 生命周期的回调不读写共享状态。
 - VideoSurface 在屏幕至少 180 Hz 且源图像至少 3840×2160 像素时用两张 drawable，其余用三张。DisplayTiming 只为有真实呈现时间及媒体目标的稳定样本提供至多 6 ms 提前量。原帧按目标时刻定时提交，插帧按显示节拍提交。DisplayTiming.pairElapsed 限制提前量，只有真实时间到期才能结束一对输入。内屏双缓冲和逐个定时提交生成帧的原型都出现实测呈现缺失。
 - 完全遮挡时停止请求 drawable 和余量轮询，音频继续。恢复可见或切到其他屏幕时 visibilityID 重启插帧与画质采样，包括两屏刷新率相同的情况。同屏 EDR 余量修订不影响采样。隐藏换片可无后续绘制，Renderer.sync 在工作队列内获取 drawGate 后核对最新媒体与加载代次，合并并释放旧资源。禁止主线程持 settingsLock 等待 drawGate。
-- SwiftUI 完整窗口需单独验证。原先用 NONE 观察 sub-text 会让整套控件反复响应空字幕，4K60 插帧严重下降。现在 mpv 事件线程立即复制 STRING，主线程只发布变化值。MPVPlayer 在事件接收和交付时核对跳转代次，完成后重读一次字幕，避免菜单积压时闪回旧文字或丢失仍有效的同一句字幕。PlaybackClock 保存最新时间，播放中进度条通常每秒刷新约 12 次，暂停、跳转、跨整秒、拖动、生成及翻译字幕使用即时通知。用 `python3 script/test-network.py --release --player-window` 验证完整窗口，测试时保持可见。
+- 播放时 Renderer 的串行队列按尺寸、格式和设备准备 MetalFX 插帧器及深度、输出纹理。请求不持有视频帧，切换媒体或尺寸后丢弃，绘制端只取一次准备结果并在首个命令中写入深度。未就绪或创建失败时 Warp 继续插帧，同规格失败冷却 5 秒，规格变化可重试。导出仍同步准备。这台机器的冷启动曾因在主线程创建插帧器堵塞约 462 ms。
+- SwiftUI 完整窗口需单独验证。原先用 NONE 观察 sub-text 会让整套控件反复响应空字幕，4K60 插帧严重下降。现在 mpv 事件线程立即复制 STRING，主线程只发布变化值。MPVPlayer 在事件接收和交付时核对跳转代次，完成后重读一次字幕，避免菜单积压时闪回旧文字或丢失仍有效的同一句字幕。PlaybackClock 保存最新时间，播放中进度条通常每秒刷新约 12 次，暂停、跳转、跨整秒、拖动、生成及翻译字幕使用即时通知。用 `python3 script/test-network.py --release --player-window` 验证带控件的固定窗口。在 5K 外屏运行 `python3 script/test-window-soak.py 1800` 可测真实 WindowGroup，临时 Release 副本有独立标识，保留约 8 GiB 可用空间并保持窗口可见。
 
 ## 第四阶段色彩
 

@@ -1,3 +1,5 @@
+import Foundation
+import QuartzCore
 import Metal
 import MetalFX
 import MetalPerformanceShaders
@@ -30,18 +32,31 @@ final class FrameInterpolator {
     /// Pixel format of the frames being interpolated (see
     /// EnhancementProcessor for why this is parameterised).
     private let pixelFormat: MTLPixelFormat
-    private var interpolator: (any MTLFXFrameInterpolator)?
-    private var depthTexture: MTLTexture?
-    private var outputTexture: MTLTexture?
+    typealias Factory = @Sendable (MTLFXFrameInterpolatorDescriptor, MTLDevice) -> (any MTLFXFrameInterpolator)?
+    private let preparationQueue: DispatchQueue?
+    private let buildResources: @Sendable (Shape) -> Resources?
+    private var failure: (shape: Shape, retryAt: Double)?
+    private var pending: Preparation?
+    private var resources: Resources?
     private lazy var scaleMotion = MPSImageBilinearScale(device: device)
     private var expandedMotion: MTLTexture?
 
-    private var configuredWidth = 0
-    private var configuredHeight = 0
-    private var requestedGrid = SIMD2<Int>.zero
-    var motionWidth: Int? { interpolator?.inputWidth }
+    private struct Shape: Equatable, Sendable {
+        let color: SIMD2<Int>
+        let grid: SIMD2<Int>
+    }
+
+    private struct Resources {
+        let shape: Shape
+        let effect: any MTLFXFrameInterpolator
+        let depth: MTLTexture
+        let output: MTLTexture
+        var bytes: Int { depth.allocatedSize + output.allocatedSize }
+    }
+
+    var motionWidth: Int? { resources?.effect.inputWidth }
     var textureBytes: Int {
-        (depthTexture?.allocatedSize ?? 0) + (expandedMotion?.allocatedSize ?? 0) + (outputTexture?.allocatedSize ?? 0)
+        (resources?.bytes ?? pending?.bytes ?? 0) + (expandedMotion?.allocatedSize ?? 0)
     }
 
     // The first two outputs of a new instance and three after a reset
@@ -57,13 +72,20 @@ final class FrameInterpolator {
         lastSerial = nil
     }
 
-    /// Set to false the first time `MTLFXFrameInterpolatorDescriptor.supportsDevice`
-    /// reports no support, so `Renderer` can stop calling into this class.
-    private(set) var isSupported = true
+    /// Hardware support is independent of a transient allocation or encoder failure.
+    private(set) lazy var isSupported = MTLFXFrameInterpolatorDescriptor.supportsDevice(device)
 
-    init(device: MTLDevice, pixelFormat: MTLPixelFormat = .bgra8Unorm) {
+    // Offline export needs the result for this exact pair. Playback supplies
+    // a serial builder and can use Warp until the native effect is ready.
+    init(device: MTLDevice, pixelFormat: MTLPixelFormat = .bgra8Unorm,
+         preparationQueue: DispatchQueue? = nil,
+         createEffect: @escaping Factory = { $0.makeFrameInterpolator(device: $1) }) {
+        buildResources = { shape in
+            Self.build(shape, format: pixelFormat, device: device, createEffect: createEffect)
+        }
         self.device = device
         self.pixelFormat = pixelFormat
+        self.preparationQueue = preparationQueue
     }
 
     /// Returns the interpolated midpoint frame between `previous` and
@@ -87,24 +109,19 @@ final class FrameInterpolator {
               motionTexture.pixelFormat == .rg32Float else { return nil }
         let color = SIMD2(current.width, current.height)
         let grid = compactMotion ? SIMD2(motionTexture.width, motionTexture.height) : color
-        if interpolator == nil || configuredWidth != current.width || configuredHeight != current.height ||
-            grid != requestedGrid {
+        let shape = Shape(color: color, grid: grid)
+        if resources?.shape != shape {
             resetHistory()
-            let compact = grid != color && configure(width: current.width, height: current.height,
-                                                      grid: grid, clearDepthPipeline: clearDepthPipeline,
-                                                      commandBuffer: commandBuffer)
-            guard compact || configure(width: current.width, height: current.height, grid: color,
-                                        clearDepthPipeline: clearDepthPipeline, commandBuffer: commandBuffer) else {
-                isSupported = false
-                return nil
-            }
-            // Cache a rejected grid too, to avoid retrying an unsupported
-            // descriptor for every pair of the same dimensions.
-            requestedGrid = grid
+            resources = nil
+            expandedMotion = nil
+            guard configure(shape, clearDepthPipeline: clearDepthPipeline, commandBuffer: commandBuffer)
+            else { return nil }
         }
-
-        guard let interpolator, let depthTexture, let outputTexture,
-              current.usage.isEmpty || current.usage.isSuperset(of: interpolator.colorTextureUsage),
+        guard let resources else { return nil }
+        let interpolator = resources.effect
+        let depthTexture = resources.depth
+        let outputTexture = resources.output
+        guard current.usage.isEmpty || current.usage.isSuperset(of: interpolator.colorTextureUsage),
               previous.usage.isEmpty || previous.usage.isSuperset(of: interpolator.colorTextureUsage)
         else { resetHistory(); return nil }
 
@@ -184,13 +201,68 @@ final class FrameInterpolator {
         return outputTexture
     }
 
-    private func configure(width: Int, height: Int, grid: SIMD2<Int>,
-                           clearDepthPipeline: MTLComputePipelineState, commandBuffer: MTLCommandBuffer) -> Bool {
-        guard MTLFXFrameInterpolatorDescriptor.supportsDevice(device) else {
-            print("SuperResVideoPlayer: MetalFX Frame Interpolator is not supported on this GPU/OS. Frame interpolation will be limited to the custom warp fallback.")
-            return false
+    // Only the request crosses threads. The worker sees dimensions, format
+    // and device, never a decoded picture, renderer or command buffer. A
+    // seek, close or size change drops the request. Queued stale jobs skip
+    // construction, and an already running factory cannot attach its result
+    // to a replacement, even if the new movie has exactly the same size.
+    private final class Preparation: @unchecked Sendable {
+        enum Outcome {
+            case ready(Resources)
+            case unavailable
         }
 
+        let shape: Shape
+        private let lock = NSLock()
+        private var result: Outcome?
+
+        init(shape: Shape, queue: DispatchQueue, build: @escaping @Sendable (Shape) -> Resources?) {
+            self.shape = shape
+            queue.async { [weak self] in
+                guard self != nil else { return }
+                autoreleasepool {
+                    let built = build(shape)
+                    self?.publish(built)
+                }
+            }
+        }
+
+        private func publish(_ resources: Resources?) {
+            lock.lock()
+            result = resources.map(Outcome.ready) ?? .unavailable
+            lock.unlock()
+        }
+
+        var bytes: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            if case let .ready(resources) = result { return resources.bytes }
+            return 0
+        }
+
+        // Consume once under the same lock. Only draw can subsequently
+        // bind textures or encode with this mutable MetalFX instance.
+        func take() -> Outcome? {
+            lock.lock()
+            defer { result = nil; lock.unlock() }
+            return result
+        }
+    }
+
+    private static func build(_ shape: Shape, format: MTLPixelFormat, device: MTLDevice,
+                              createEffect: Factory) -> Resources? {
+        // Keep the requested shape on a successful full-grid fallback to
+        // avoid retrying an unsupported compact grid on every pair.
+        if shape.grid != shape.color,
+           let small = allocate(shape, grid: shape.grid, pixelFormat: format, device: device, create: createEffect) {
+            return small
+        }
+        return allocate(shape, grid: shape.color, pixelFormat: format, device: device, create: createEffect)
+    }
+
+    private static func allocate(_ shape: Shape, grid: SIMD2<Int>, pixelFormat: MTLPixelFormat,
+                                 device: MTLDevice, create: Factory) -> Resources? {
+        let width = shape.color.x, height = shape.color.y
         let descriptor = MTLFXFrameInterpolatorDescriptor()
         descriptor.inputWidth = grid.x
         descriptor.inputHeight = grid.y
@@ -201,11 +273,10 @@ final class FrameInterpolator {
         descriptor.motionTextureFormat = .rg32Float
         descriptor.outputTextureFormat = pixelFormat
 
-        guard let newInterpolator = descriptor.makeFrameInterpolator(device: device),
+        guard let newInterpolator = create(descriptor, device),
               newInterpolator.inputWidth == grid.x, newInterpolator.inputHeight == grid.y,
               newInterpolator.outputWidth == width, newInterpolator.outputHeight == height else {
-            print("SuperResVideoPlayer: failed to create MTLFXFrameInterpolator.")
-            return false
+            return nil
         }
 
         let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(
@@ -213,38 +284,54 @@ final class FrameInterpolator {
         )
         depthDescriptor.usage = newInterpolator.depthTextureUsage.union(.shaderWrite)
         depthDescriptor.storageMode = .private
-        guard let newDepthTexture = device.makeTexture(descriptor: depthDescriptor) else { return false }
+        guard let newDepthTexture = device.makeTexture(descriptor: depthDescriptor) else { return nil }
 
         let outputDescriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: pixelFormat, width: width, height: height, mipmapped: false
         )
         outputDescriptor.usage = newInterpolator.outputTextureUsage.union([.shaderRead, .shaderWrite])
         outputDescriptor.storageMode = .private
-        guard let newOutputTexture = device.makeTexture(descriptor: outputDescriptor) else { return false }
+        guard let newOutputTexture = device.makeTexture(descriptor: outputDescriptor) else { return nil }
 
-        // Fill the depth texture once with a flat/constant value (see the
-        // class doc comment on why video has no real depth to provide).
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return false }
-        do {
-            encoder.setComputePipelineState(clearDepthPipeline)
-            encoder.setTexture(newDepthTexture, index: 0)
-            let threadsPerGroup = MTLSize(width: 16, height: 16, depth: 1)
-            let groups = MTLSize(
-                width: (grid.x + threadsPerGroup.width - 1) / threadsPerGroup.width,
-                height: (grid.y + threadsPerGroup.height - 1) / threadsPerGroup.height,
-                depth: 1
-            )
-            encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threadsPerGroup)
-            encoder.endEncoding()
+        return Resources(shape: shape, effect: newInterpolator, depth: newDepthTexture, output: newOutputTexture)
+    }
+
+    private func configure(_ shape: Shape, clearDepthPipeline: MTLComputePipelineState,
+                           commandBuffer: MTLCommandBuffer) -> Bool {
+        if let failure, failure.shape == shape, CACurrentMediaTime() < failure.retryAt { return false }
+        failure = nil
+        let candidate: Resources?
+        if let preparationQueue {
+            guard let request = pending, request.shape == shape else {
+                pending = Preparation(shape: shape, queue: preparationQueue, build: buildResources)
+                return false
+            }
+            guard let result = request.take() else { return false }
+            pending = nil
+            switch result {
+            case .ready(let built): candidate = built
+            case .unavailable: candidate = nil
+            }
+        } else {
+            candidate = buildResources(shape)
         }
 
-        interpolator = newInterpolator
+        // Keep depth initialization in the first submitted playback command
+        // so its ordering, failure handling and lifetime remain unchanged.
+        guard let candidate, let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            // Continue with Warp. Playback can recover at the next size or
+            // after a cooldown. Export retains its fallback for this size.
+            failure = (shape, preparationQueue == nil ? .infinity : CACurrentMediaTime() + 5)
+            return false
+        }
+        encoder.setComputePipelineState(clearDepthPipeline)
+        encoder.setTexture(candidate.depth, index: 0)
+        let groups = MTLSize(width: (candidate.depth.width + 15) / 16,
+                             height: (candidate.depth.height + 15) / 16, depth: 1)
+        encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: .init(width: 16, height: 16, depth: 1))
+        encoder.endEncoding()
+        resources = candidate
         hasEncoded = false
-        expandedMotion = nil
-        depthTexture = newDepthTexture
-        outputTexture = newOutputTexture
-        configuredWidth = width
-        configuredHeight = height
         return true
     }
 }
