@@ -1,0 +1,7 @@
+order,version,launch,nativeSetupMs,mainThread,drawsOver13ms,maxSlowDrawMs,firstWindowSec,inputs,missed,dec,out,real,generated,native,warp,repeats,zero,errors,next11Sec,next11Real,nextRealFPS,next11Generated,nextGeneratedFPS,next11Native,next11Warp,next11Missed,next11Zero,next11Errors
+1,e16e6e7,1,474.746,true,1,475.346,1.00543,32,27,0,2,28,0,0,2,9,1,0,11.06087,663,59.941,176,15.912,0,176,0,0,0
+2,92ea158,1,462.058,true,1,462.775,1.00896,35,26,0,2,31,23,19,5,9,1,0,11.05001,663,60.0,643,58.19,579,63,0,0,0
+3,92ea158,2,2.604,true,1,14.068,1.00011,59,0,0,2,57,53,49,5,4,0,0,11.04999,663,60.0,640,57.919,574,66,0,0,0
+4,e16e6e7,2,2.254,true,0,N/A,1.00286,59,0,0,2,55,13,0,14,5,0,0,11.04573,662,59.933,185,16.749,1,184,0,0,0
+5,70c6fd1,1,469.087,false,0,N/A,1.00178,59,0,0,2,55,49,20,29,11,0,0,11.04997,662,59.91,644,58.281,589,55,0,0,0
+6,70c6fd1,2,2.636,false,0,N/A,1.00137,60,0,0,2,58,53,45,9,4,0,0,11.0666,663,59.91,643,58.103,583,60,0,0,0

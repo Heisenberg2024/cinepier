@@ -1,0 +1,17 @@
+variant,transport,screen,layout,ticks,medianAcquireMs,maxAcquireMs,maxDrawMs,pairs,midpoints,earlyExpirations,input,synth,completed,presented,shownInputs,shownGenerated,shownRepeats,displayMs,clockErrorMs,uploadBytes,poolDrops
+bd15d63,localFile,internal,window,239,12.703,18.987,0.376,179,32,27,59.70,10.94,79.26,78.93,59.70,10.94,8.29,33.377,33.293,0,0
+bd15d63,localFile,external,window,217,14.282,19.619,0.293,179,7,30,60.08,2.32,72.03,72.36,59.41,2.32,10.62,22.404,24.236,0,0
+bd15d63,remoteURL,internal,window,221,14.72,20.031,0.242,180,13,27,60.24,4.33,73.55,73.22,60.57,3.99,8.65,37.115,37.659,0,0
+bd15d63,remoteURL,external,window,273,10.861,16.119,0.269,181,33,58,59.88,10.98,90.82,90.82,60.21,10.98,19.63,21.412,27.656,0,0
+bd15d63,localFile,internal,fullscreen,356,8.117,15.849,0.207,181,33,142,60.09,10.96,117.86,118.19,60.42,11.62,46.15,32.131,28.801,0,0
+bd15d63,localFile,external,fullscreen,360,0.028,1.905,0.295,181,179,0,60.00,60.00,120.00,120.00,60.00,60.00,0.00,9.977,9.567,0,0
+bd15d63,remoteURL,internal,fullscreen,361,7.785,12.1,0.222,182,109,64,59.99,36.13,119.31,119.64,59.99,36.46,23.20,31.761,30.911,0,0
+bd15d63,remoteURL,external,fullscreen,360,0.025,3.266,0.392,180,36,143,59.65,12.33,119.97,120.31,59.99,12.66,47.66,8.711,5.940,0,0
+corrected,localFile,internal,window,357,6.177,12.634,0.243,181,176,0,59.62,58.95,118.56,118.90,59.62,59.28,0.00,30.403,34.933,0,0
+corrected,localFile,external,window,314,8.317,20.146,0.303,180,131,0,60.27,43.62,104.88,104.22,59.27,43.29,1.66,18.827,25.631,0,0
+corrected,remoteURL,internal,window,359,5.023,14.674,0.287,181,178,0,60.19,59.19,119.38,119.38,59.85,59.52,0.00,32.176,32.306,0,0
+corrected,remoteURL,external,window,361,0.023,0.291,0.708,181,180,0,59.97,59.97,119.94,119.94,59.97,59.97,0.00,8.882,12.843,0,0
+corrected,localFile,internal,fullscreen,360,0.024,0.72,0.3,180,180,0,59.93,59.93,119.85,120.18,60.26,59.93,0.00,28.041,27.085,0,0
+corrected,localFile,external,fullscreen,360,0.045,2.62,0.416,181,179,0,60.00,60.00,120.00,120.00,60.00,60.00,0.00,12.366,20.521,0,0
+corrected,remoteURL,internal,fullscreen,360,4.043,7.342,0.248,180,180,0,60.00,60.00,120.00,120.00,60.00,60.00,0.00,32.364,39.332,0,0
+corrected,remoteURL,external,fullscreen,361,0.062,2.598,0.304,181,180,0,59.99,59.99,119.97,119.97,59.99,59.99,0.00,12.379,16.187,0,0
