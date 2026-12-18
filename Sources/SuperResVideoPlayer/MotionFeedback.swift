@@ -174,6 +174,16 @@ struct DisplayTiming {
         return motion || sourceFPS > 60 * 1.0011 ? limit : min(60, limit)
     }
 
+    /// A slow drawable can leave one more tick before the pair expires.
+    /// The lead may move its midpoint earlier, but only the real playback
+    /// clock can expire the pair. Never replace the last viable midpoint
+    /// with an early endpoint, or resurrect a slot after the deadline.
+    static func pairElapsed(at tick: Double, target: Double, span: Double, lead: Double) -> Double {
+        let elapsed = tick - target
+        guard lead.isFinite, lead > 0, span.isFinite, span > 0, elapsed < span else { return elapsed }
+        return min(span.nextDown, elapsed + min(lead, maximumLead))
+    }
+
     static func drawableCount(screenHz: Int) -> Int {
         // A 180 Hz mode has a spare scan every two 120 Hz draws. At 120 Hz,
         // two drawables starved native UHD interpolation on the built-in panel.

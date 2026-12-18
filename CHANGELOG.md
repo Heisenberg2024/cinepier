@@ -9,8 +9,9 @@
   timing panel reports surface traffic, CPU fallback uploads, owned
   intermediate textures and skipped updates at color changes.
 - Adjusted drawable buffering and timing using presentation callbacks.
-  Matching 60 fps source and draw rates keep timed prefetch when HDR
-  bypasses a saved interpolation setting.
+  A late drawable can still use an available midpoint until its real
+  playback deadline. Matching 60 fps source and draw rates keep timed
+  prefetch when HDR bypasses a saved interpolation setting.
 - Added experimental PQ and HLG tone mapping, BT.709, BT.2020 and
   Display P3 handling, and automatic linear EDR on eligible screens.
   The HDR selector also offers SDR output. Both comparison views use

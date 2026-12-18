@@ -78,7 +78,7 @@ Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原�
 
 - 在第三阶段的同一条 libmpv 软件渲染链路上，确认是普通 8 位 SDR 的输入使用 BGRA8，其余优先 RGBA16。MPVPlayer 在事件线程读 video-params 的原生节点，尺寸、色彩和格式跟随帧发布。PlaybackSurfacePool 用 64 字节行对齐和 5–8 张硬上限，满时先清理过期调度历史，再让 VO 跳过一次更新。保持 IOSurface 直接绑定和 GPU 完成前保活。
 - Neural 将准确的 2×2 块均值合入锐化，省去一张纹理。MotionTimings 核算已绑定的 RGB 缓冲字节、上传回退、池满和自有中间纹理，不估算解码器、MetalFX 内部分配。
-- VideoSurface 在 180 Hz 及以上使用两张 drawable，120 Hz 留三张。DisplayTiming 只为有真实呈现时间及媒体目标的稳定样本提供至多 6 ms 提前量。原帧按目标时刻定时提交，插帧按显示节拍提交。内屏双缓冲和逐个定时提交生成帧的原型都出现实测呈现缺失。
+- VideoSurface 在 180 Hz 及以上使用两张 drawable，120 Hz 留三张。DisplayTiming 只为有真实呈现时间及媒体目标的稳定样本提供至多 6 ms 提前量。原帧按目标时刻定时提交，插帧按显示节拍提交。DisplayTiming.pairElapsed 限制提前量，只有真实时间到期才能结束一对输入。内屏双缓冲和逐个定时提交生成帧的原型都出现实测呈现缺失。
 
 ## 第四阶段色彩
 

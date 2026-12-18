@@ -1108,10 +1108,23 @@ extension NetworkPlaybackTests {
                 // isVisible also includes windows hidden by another Space.
                 // Require a visible window and a new real presentation before
                 // warm-up. Keep the independent measurement assertion below.
-                let prior = draws.counter.counts.shown
-                try await waitFor("presented drawable on " + role, timeout: 10) {
-                    panel.screen == screen && panel.occlusionState.contains(.visible)
-                        && draws.counter.counts.shown > prior
+                func surfaceState() -> String {
+                    "visible=\(panel.occlusionState.contains(.visible)) activeSpace=\(panel.isOnActiveSpace) " +
+                    "sameScreen=\(panel.screen == screen) fullscreen=\(panel.styleMask.contains(.fullScreen))"
+                }
+                let beforeMove = draws.counter.counts
+                let firstCompleted = frames.snapshot.completed
+                do {
+                    try await waitFor("presented drawable on " + role, timeout: 10) {
+                        panel.screen == screen && panel.occlusionState.contains(.visible)
+                            && draws.counter.counts.shown > beforeMove.shown
+                    }
+                } catch {
+                    let end = draws.counter.counts
+                    let completed = frames.snapshot.completed - firstCompleted
+                    print("WINDOW unavailable \(role) \(surfaceState()) paused=\(view.isPaused) " +
+                          "completed=\(completed) shown=\(end.shown - beforeMove.shown) zero=\(end.skipped - beforeMove.skipped)")
+                    throw error
                 }
                 try await Task.sleep(for: .seconds(1))
                 if automatic, fullscreen, screen === first, !source.isStream {
@@ -1193,10 +1206,6 @@ extension NetworkPlaybackTests {
                     // per second without presenting a single frame. Recheck
                     // visibility after the refresh-rate transition as well.
                     let prior = draws.counter.counts.shown
-                    func surfaceState() -> String {
-                        "visible=\(panel.occlusionState.contains(.visible)) activeSpace=\(panel.isOnActiveSpace) " +
-                        "sameScreen=\(panel.screen == screen) fullscreen=\(panel.styleMask.contains(.fullScreen))"
-                    }
                     do {
                         try await waitFor("visible source-only timing on \(role)", timeout: 10) {
                             model.currentMotion?.mode == .off && model.mpv.interpolationDelay == 0 &&

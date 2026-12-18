@@ -102,6 +102,70 @@ final class MotionPipelineTests: XCTestCase {
         XCTAssertEqual(generated, 18)
     }
 
+    func testDisplayLeadDoesNotExpireAnAvailableMidpointAfterDrawableWait() {
+        let plan = MotionPlan(mode: .auto, nominalFPS: 60, displayHz: 120)
+        let span = 1.0 / 60
+        let target = 10.0
+        for age in [0.0108, 0.0127, 0.01366, 0.01472, 0.0166] {
+            var cursor = MotionCursor()
+            func phase(_ seconds: Double, ready: Bool) -> Double {
+                let elapsed = DisplayTiming.pairElapsed(at: target + seconds, target: target,
+                                                        span: span, lead: DisplayTiming.maximumLead)
+                return cursor.phase(elapsed: elapsed, span: span, plan: plan, ordinal: 10, ready: ready)
+            }
+            XCTAssertEqual(phase(0.0007, ready: false), 0)
+            XCTAssertFalse(cursor.canAdvanceEarly)
+            XCTAssertEqual(phase(age, ready: true), 0.5, "Available slot at \(age)")
+            XCTAssertTrue(cursor.canAdvanceEarly)
+            XCTAssertEqual(phase(span + 0.0001, ready: true), 1)
+        }
+    }
+
+    func testClockedSixtyUsesAvailableSlotsWithoutLosingRealFramesWhenDrawablesSlowDown() throws {
+        let plan = MotionPlan(mode: .auto, nominalFPS: 60, displayHz: 120)
+        let interval = 1.0 / 60
+        let image = try buffer()
+        // Model a 120 Hz request and slower drawable availability. Every
+        // pair already has trustworthy timing and a result at its midpoint.
+        for hz in [72, 90, 100, 120] {
+            for offset in 0..<24 {
+                var frames = PlaybackFrames()
+                var input: UInt64 = 0, published: UInt64 = 0
+                var cursor = MotionCursor()
+                var last = -1.0
+                var originals = 0, generated = 0
+                for index in 0..<(hz * 2) {
+                    let tick = 0.05 + (Double(index) + Double(offset) / 24) / Double(hz)
+                    while Double(published + 1) * interval <= tick + 0.011 {
+                        published += 1
+                        let t = Double(published) * interval
+                        frames.append(MPVPlayer.Frame(pixelBuffer: image, timeSeconds: t, arrivalHostTime: t - 0.011,
+                                                      nominalInterval: interval, serial: published, inputSerial: published,
+                                                      redraw: false, generation: 1, hasTarget: true))
+                    }
+                    let lead = DisplayTiming.maximumLead
+                    let selected = try XCTUnwrap(frames.due(at: tick, after: input, rate: 1,
+                                                            interpolating: cursor.canAdvanceEarly, lead: lead))
+                    if input != selected.inputSerial {
+                        input = selected.inputSerial
+                        cursor = MotionCursor()
+                    }
+                    let elapsed = DisplayTiming.pairElapsed(at: tick, target: selected.timeSeconds, span: interval, lead: lead)
+                    let phase = cursor.phase(elapsed: elapsed, span: interval, plan: plan,
+                                             ordinal: input - 1, ready: true)
+                    let identity = Double(input - 1) + phase
+                    XCTAssertGreaterThanOrEqual(identity, last)
+                    if identity > last {
+                        if phase == 0.5 { generated += 1 } else { originals += 1 }
+                    }
+                    last = identity
+                }
+                XCTAssertGreaterThanOrEqual(originals, 119, "\(hz) Hz at \(offset)")
+                XCTAssertGreaterThanOrEqual(generated, 2 * hz - 123, "\(hz) Hz at \(offset)")
+            }
+        }
+    }
+
     func testSaturatedSixtyPreservesBothSlotsForAllRefreshOffsets() throws {
         let plan = MotionPlan(mode: .auto, nominalFPS: 60, displayHz: 120)
         let interval = 1.0 / 60

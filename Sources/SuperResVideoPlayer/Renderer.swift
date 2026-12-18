@@ -721,7 +721,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         let span = current.itemTimeSeconds - previous.itemTimeSeconds
         let outcome = motion.opticalFlow.outcome(serial: current.serial)
         if outcome?.status == .cut { frameInterpolator.resetHistory() }
-        let t = cursor.phase(elapsed: tick + lead - current.itemTimeSeconds, span: span, plan: motion.plan,
+        let elapsed = DisplayTiming.pairElapsed(at: tick, target: current.itemTimeSeconds, span: span, lead: lead)
+        let t = cursor.phase(elapsed: elapsed, span: span, plan: motion.plan,
                              ordinal: previous.frame.inputSerial, ready: outcome?.flow != nil && tick >= bypassUntil)
         guard t < 1 else { return current.texture }
         guard t > 0, tick >= bypassUntil, let flow = outcome?.flow,
