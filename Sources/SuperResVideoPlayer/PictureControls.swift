@@ -77,6 +77,19 @@ struct PictureControls: View {
             .pickerStyle(.segmented).labelsHidden().frame(width: 149)
         }
 
+        HStack(spacing: 12) {
+            Text("Compare").frame(width: 136, alignment: .leading)
+            ComparisonPicker(model: model)
+                .labelsHidden().pickerStyle(.segmented)
+                .frame(minWidth: 320, maxWidth: 400)
+            Spacer(minLength: 0)
+            Text("Hold V").foregroundStyle(.secondary)
+                .help("Hold V to preview the original picture. Release to return to the selected comparison.")
+            Button("All AI Off") { model.disableAllEffects() }
+                .disabled(!model.hasEffects && model.compareMode == .enhanced)
+                .help("Turn off image enhancement, super resolution and motion interpolation.")
+        }
+
         if model.imageMode == .max {
             Text(model.maxHelp).font(.caption).foregroundStyle(.secondary)
         }

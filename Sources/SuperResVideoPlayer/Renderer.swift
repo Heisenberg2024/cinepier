@@ -21,7 +21,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     let device: MTLDevice
     private let commandQueue: MTLCommandQueue
-    private var pipelineState: MTLRenderPipelineState!
+    private var presentation: VideoPresentation!
     private var clearDepthPipelineState: MTLComputePipelineState!
     private var warpBlendPipelineState: MTLComputePipelineState!
     private let colorTextures: PlaybackTextures
@@ -43,6 +43,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     struct RenderSettings {
         var picture = PictureRequest(image: .off, scale: .off, strength: 0)
         var display = DisplayGeometry()
+        var comparison = PictureComparison()
         var frameInterpolationMultiplier = 1
         var isPlaying = false
         var rate = 1.0
@@ -69,6 +70,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     func sync(with viewModel: PlayerViewModel) {
         var snapshot = RenderSettings(
             picture: viewModel.pictureRequest,
+            comparison: viewModel.comparison,
             frameInterpolationMultiplier: viewModel.frameInterpolationMultiplier,
             isPlaying: viewModel.isPlaying,
             rate: viewModel.playbackRate,
@@ -296,19 +298,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// the colour attachment without recreating every compute pipeline.
     private func buildRenderPipeline() {
         guard let library = shaderLibrary,
-              let vertexFn = library.makeFunction(name: "videoVertexShader"),
-              let fragmentFn = library.makeFunction(name: "videoFragmentShader") else {
-            fatalError("SuperResVideoPlayer: missing shader functions in Shaders.metal.")
+              let presenter = VideoPresentation(device: device, library: library, format: drawablePixelFormat) else {
+            fatalError("SuperResVideoPlayer: failed to build the video presentation pipeline.")
         }
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = vertexFn
-        descriptor.fragmentFunction = fragmentFn
-        descriptor.colorAttachments[0].pixelFormat = drawablePixelFormat
-        do {
-            pipelineState = try device.makeRenderPipelineState(descriptor: descriptor)
-        } catch {
-            fatalError("SuperResVideoPlayer: failed to build render pipeline state: \(error)")
-        }
+        presentation = presenter
     }
 
     // MARK: MTKViewDelegate
@@ -460,21 +453,11 @@ final class Renderer: NSObject, MTKViewDelegate {
             commandBuffer.commit()
             return
         }
-        encoder.setRenderPipelineState(pipelineState)
-        // Preserve the video's aspect ratio when the window is resized.
-        // The render pass clears the remaining area to black.
-        let canvasWidth = Double(drawable.texture.width)
-        let canvasHeight = Double(drawable.texture.height)
-        let fit = min(canvasWidth / Double(textureToDisplay.width),
-                      canvasHeight / Double(textureToDisplay.height))
-        let videoWidth = Double(textureToDisplay.width) * fit
-        let videoHeight = Double(textureToDisplay.height) * fit
-        encoder.setViewport(MTLViewport(originX: (canvasWidth - videoWidth) / 2,
-                                        originY: (canvasHeight - videoHeight) / 2,
-                                        width: videoWidth, height: videoHeight,
-                                        znear: 0, zfar: 1))
-        encoder.setFragmentTexture(textureToDisplay, index: 0)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        // Hold and split never select another decoded frame or interpolation
+        // phase. Keep processing warm so releasing the key is immediate.
+        presentation.draw(encoder: encoder, original: frameTexture, enhanced: textureToDisplay,
+                          canvas: CGSize(width: canvas.width, height: canvas.height),
+                          comparison: settings.comparison)
         encoder.endEncoding()
 
         processedFrame = (processingKey, textureToDisplay, plan)

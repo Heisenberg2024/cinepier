@@ -29,9 +29,17 @@ vertex VertexOut videoVertexShader(uint vertexID [[vertex_id]]) {
 }
 
 fragment float4 videoFragmentShader(VertexOut in [[stage_in]],
-                                     texture2d<float> videoTexture [[texture(0)]]) {
+                                     texture2d<float> enhanced [[texture(0)]],
+                                     texture2d<float> original [[texture(1)]],
+                                     constant float2 &comparison [[buffer(0)]]) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    return videoTexture.sample(s, in.uv);
+    // ComparisonMode in VideoPresentation.swift. Use video UVs so that black
+    // bars and window resizing never change the reveal fraction.
+    bool showSource = comparison.x == 1.0
+        || (comparison.x == 2.0 && in.uv.x < comparison.y)
+        || (comparison.x == 3.0 && in.uv.y < comparison.y);
+    if (showSource) return original.sample(s, in.uv, level(0));
+    return enhanced.sample(s, in.uv, level(0));
 }
 
 // MARK: - AI Image Enhancer

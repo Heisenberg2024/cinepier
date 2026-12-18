@@ -141,6 +141,26 @@ final class PlayerViewModel: ObservableObject {
     @Published var pipelineStatus: String?
     @Published var currentPicture: PictureReadout?
 
+    // Comparison is transient. It never changes the media, mpv clock,
+    // interpolation schedule, saved preferences or export configuration.
+    @Published var compareMode: ComparisonMode = .enhanced {
+        didSet { if oldValue != compareMode { menuState.changed() } }
+    }
+    @Published var dividerPosition = 0.5
+    @Published var previewOriginal = false
+    var comparison: PictureComparison {
+        PictureComparison(mode: previewOriginal ? .original : compareMode, position: dividerPosition)
+    }
+    var hasEffects: Bool { imageEnhancementEnabled || superResolutionEnabled || frameInterpolationMultiplier > 1 }
+
+    func disableAllEffects() {
+        compareMode = .enhanced
+        previewOriginal = false
+        imageMode = .off
+        resolutionMode = .off
+        frameInterpolationMultiplier = 1
+    }
+
     // MARK: Video export state
 
     // Drives the enabled state of Open/Export items in the menus.
@@ -834,6 +854,9 @@ final class PlayerViewModel: ObservableObject {
     }
 
     private func resetMedia() {
+        previewOriginal = false
+        compareMode = .enhanced
+        dividerPosition = 0.5
         saveProgress()
         requestID = UUID()
         fileDropID = nil

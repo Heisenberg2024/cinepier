@@ -119,6 +119,83 @@ extension NetworkPlaybackTests {
         XCTAssertNil(model.currentPicture)
     }
 
+    func testComparisonDoesNotSeekOrReprocessPausedPlaybackAndSharesMotionTiming() async throws {
+        let base = try server()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        guard let device = MTLCreateSystemDefaultDevice(),
+              MTLFXSpatialScalerDescriptor.supportsDevice(device) else { throw XCTSkip("Needs MetalFX") }
+        let frames = GPUFrames()
+        let renderer = Renderer(device: device, playerViewModel: model) { frames.record($0) }
+        let view = makeView(device, width: 1440, height: 900)
+        view.delegate = renderer
+        func draw() {
+            renderer.sync(with: model)
+            view.draw()
+        }
+        model.imageMode = .neural
+        model.resolutionMode = .x2
+        model.frameInterpolationMultiplier = 2
+        model.load(try MediaSource(network: base + "/clip.mp4"), remember: false)
+        try await waitFor("playing with SR") {
+            draw()
+            return model.isPlaying && frames.snapshot.width == 1280
+        }
+        let generation = try XCTUnwrap(model.mpv.latestFrame?.generation)
+        let id = model.mediaSource?.id
+        let start = model.mpv.playbackTime
+        let initial = frames.snapshot
+        var peakSync: Double?
+        for step in 0..<120 {
+            model.compareMode = step < 60 ? .leftRight : .topBottom
+            model.previewOriginal = step % 30 < 5
+            model.dividerPosition = Double(step % 30 + 1) / 31
+            draw()
+            if step > 30, let sync = model.metrics.avSync { peakSync = max(peakSync ?? 0, abs(sync)) }
+            XCTAssertTrue(model.isPlaying)
+            try await Task.sleep(for: .milliseconds(12))
+        }
+        let moving = frames.snapshot
+        XCTAssertGreaterThan(moving.metalFX + moving.warp - initial.metalFX - initial.warp, 0)
+        XCTAssertGreaterThan(model.mpv.playbackTime - start, 1)
+        XCTAssertLessThan(try XCTUnwrap(peakSync), 0.1)
+        XCTAssertEqual(model.mpv.latestFrame?.generation, generation)
+        XCTAssertEqual(model.mediaSource?.id, id)
+        XCTAssertGreaterThan(model.mpv.interpolationDelay, 0)
+        model.togglePlayPause()
+        try await waitFor("paused") { draw(); return model.playbackState == .paused }
+        try await Task.sleep(for: .milliseconds(300))
+        draw()
+        try await Task.sleep(for: .milliseconds(80))
+        let paused = frames.snapshot
+        let serial = model.mpv.latestFrame?.serial
+        let creations = model.currentPicture?.scalerCreations
+        let time = model.mpv.playbackTime
+        for step in 0..<40 {
+            model.compareMode = ComparisonMode.allCases[step % 4]
+            model.previewOriginal = step % 5 == 0
+            model.dividerPosition = Double(step + 1) / 41
+            draw()
+            try await Task.sleep(for: .milliseconds(8))
+        }
+        try await waitFor("all divider samples completed") { frames.snapshot.completed >= paused.completed + 40 }
+        XCTAssertEqual(frames.snapshot.reused - paused.reused, 40)
+        XCTAssertEqual(model.currentPicture?.scalerCreations, creations)
+        XCTAssertEqual(model.mpv.latestFrame?.serial, serial)
+        XCTAssertEqual(model.mpv.playbackTime, time, accuracy: 0.001)
+        model.disableAllEffects()
+        try await waitFor("AI off") {
+            draw()
+            return model.currentPicture?.plan.engine == .off && frames.snapshot.width == 640
+        }
+        XCTAssertEqual(model.playbackState, .paused)
+        XCTAssertEqual(model.mpv.interpolationDelay, 0, accuracy: 0.002)
+        XCTAssertEqual(model.mediaSource?.id, id)
+        XCTAssertEqual(model.mpv.latestFrame?.generation, generation)
+        XCTAssertEqual(frames.snapshot.errors, 0)
+        print("COMPARE played synth=\(moving.metalFX + moving.warp - initial.metalFX - initial.warp) avMs=\((peakSync ?? 0) * 1000) pausedReuse=\(frames.snapshot.reused - paused.reused)")
+    }
+
     func testClassicWarpAndCacheResetOnNetworkSwitch() async throws {
         let base = try server()
         let model = try makeModel()

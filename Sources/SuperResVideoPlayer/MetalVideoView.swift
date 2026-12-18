@@ -26,6 +26,7 @@ struct MetalVideoView: NSViewRepresentable {
     func makeNSView(context: Context) -> MTKView {
         let view = VideoSurface(frame: .zero, device: context.coordinator.device)
         view.renderer = context.coordinator
+        view.model = playerViewModel
         view.delegate = context.coordinator
         // Must match Renderer's render-pipeline colour attachment.
         // NOT PipelineFormat.metal — CAMetalLayer rejects rgba16Unorm.
@@ -97,16 +98,52 @@ struct MetalVideoView: NSViewRepresentable {
 
 }
 
+/// Track the physical key so changing modifiers before key-up cannot
+/// latch the preview. Stray repeat events after a focus change are ignored.
+struct OriginalKey {
+    private var code: UInt16?
+    var held: Bool { code != nil }
+
+    mutating func consume(_ event: NSEvent, allowed: Bool) -> Bool {
+        if event.type == .keyUp {
+            guard code == event.keyCode else { return false }
+            code = nil
+            return true
+        }
+        guard event.type == .keyDown, allowed else { return false }
+        if event.isARepeat { return code == event.keyCode }
+        guard event.modifierFlags.intersection([.shift, .option, .command, .control]).isEmpty,
+              event.charactersIgnoringModifiers?.lowercased() == "v" else { return false }
+        code = event.keyCode
+        return true
+    }
+}
+
 /// AppKit owns the screen and coordinate transforms. Publish a small value
 /// snapshot on changes instead of reading NSScreen in every draw callback.
 final class VideoSurface: MTKView {
     weak var renderer: Renderer?
+    weak var model: PlayerViewModel?
+    private var previewKey = OriginalKey()
+    private var keyMonitor: Any?
     private var notifications: [NSObjectProtocol] = []
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         removeObservers()
         guard let window else { return }
+        if model != nil {
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+                self?.handlePreview(event) == true ? nil : event
+            }
+            for name in [NSWindow.didResignKeyNotification, NSWindow.willBeginSheetNotification,
+                         NSApplication.didResignActiveNotification] {
+                let owner = name == NSApplication.didResignActiveNotification ? nil : window
+                notifications.append(NotificationCenter.default.addObserver(forName: name, object: owner, queue: .main) {
+                    [weak self] _ in self?.endPreview()
+                })
+            }
+        }
         let names: [Notification.Name] = [NSWindow.didChangeScreenNotification,
                                           NSWindow.didEnterFullScreenNotification,
                                           NSWindow.didExitFullScreenNotification,
@@ -143,12 +180,35 @@ final class VideoSurface: MTKView {
                                               maximumFPS: screen.maximumFramesPerSecond))
     }
 
+    private func handlePreview(_ event: NSEvent) -> Bool {
+        guard let model, let window else { return false }
+        let allowed = event.window === window && window.isKeyWindow && window.attachedSheet == nil
+            && !(window.firstResponder is NSTextView) && !model.showingOpenURL
+            && !model.isExportingVideo && model.isLoaded
+        guard previewKey.consume(event, allowed: allowed) else { return false }
+        if model.previewOriginal != previewKey.held { model.previewOriginal = previewKey.held }
+        return true
+    }
+
+    private func endPreview() {
+        if previewKey.held {
+            previewKey = OriginalKey()
+            if model?.previewOriginal == true { model?.previewOriginal = false }
+        }
+    }
+
     private func removeObservers() {
+        endPreview()
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
         notifications.forEach { NotificationCenter.default.removeObserver($0) }
         notifications.removeAll()
     }
 
     deinit {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         notifications.forEach { NotificationCenter.default.removeObserver($0) }
     }
 }

@@ -93,6 +93,7 @@ struct ContentView: View {
         ZStack(alignment: .bottom) {
             MetalVideoView(playerViewModel: playerViewModel)
                 .background(Color.black)
+                .overlay { ComparisonOverlay(model: playerViewModel) }
                 .overlay {
                     if isDropTargeted {
                         RoundedRectangle(cornerRadius: 8)
@@ -256,6 +257,8 @@ struct ContentView: View {
 
             if let stats = playerViewModel.pipelineStatus {
                 Text(stats)
+                    .lineLimit(2, reservesSpace: true)
+                    .help(stats)
                     .font(.caption2)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
@@ -494,6 +497,9 @@ struct SettingsMenuContent: View {
             Text("2x").tag(2)
             Text("3x").tag(3)
         }
+        ComparisonPicker(model: viewModel)
+        Button("Turn Off All AI Effects") { viewModel.disableAllEffects() }
+            .disabled(!viewModel.hasEffects && viewModel.compareMode == .enhanced)
 
         Divider()
 
