@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Playback stability and local packaging
+
+- Invalidate the active video surface across display and system sleep.
+  The view waits for both wake events when the two overlap, even if it
+  temporarily leaves its window. Late presentations cannot restore old
+  HDR status.
+- Recover a recent original after a short interruption to high-rate
+  interpolation. Keep the lookahead check separate from overdue frames.
+  A long variable-rate pair now ends when the clocked original is due.
+- Added local and HTTP audio-clock markers using silent output, optical
+  flow checks against known motion and occlusion, repeated SDR/HDR
+  replacement and shutdown tests, and allocation samples after close.
+  Test resolver startup timeouts separately from active helper cleanup.
+- Added private arm64 playback dependencies, optional Tahoe bottles,
+  per-image deployment checks, file-to-formula hashes and license notices.
+  Local builds produce an app, ZIP, checksums and an optional DMG. Tests
+  exercise the extracted libmpv and FFmpeg helpers and cover rollback on
+  interruption. Release builds exclude the linker's source and object paths.
+  Development builds now require explicit helper selection.
+
 ### Player controls, picture presets and playlists
 
 - The video fills the playback area. Floating controls hide during playback.
@@ -150,4 +170,4 @@
   source checksums or Git revisions and per-image minimum macOS versions.
 - The tested Homebrew FFmpeg 9.1 build rejects DASH. The UI reports the
   failure. The Swift deployment target remains macOS 26, while this particular
-  dependency set declares minimum versions up to 27.2.
+  original installed dependency set declares minimum versions up to 27.2.

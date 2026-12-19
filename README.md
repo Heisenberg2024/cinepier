@@ -346,10 +346,10 @@ Follow macOS security prompts and verify the source before running a build.
 ## Requirements
 
 - Apple Silicon Mac (MetalFX requires an Apple-family GPU).
-- The Swift deployment target is **macOS 26**. Each bundled dependency also
-  has a minimum OS version. Some Homebrew binaries tested on the M3 Max
-  declare macOS 27.2 even though they ran on 27.0.1. A macOS 26 distribution
-  needs compatible library builds and testing on that system.
+- The Swift deployment target is **macOS 26**. Use the arm64 Tahoe
+  packaging option below to check the minimum version of every image.
+  The local macOS 27.0.1 Homebrew installation includes images declaring
+  27.2. Running the Tahoe build on macOS 26 remains a separate device test.
 - Xcode 27+ / a Swift 6.4+ toolchain to build.
 - Developers can install the playback and media dependencies with
   `brew install mpv ffmpeg`. libmpv uses the FFmpeg libraries for playback.
@@ -378,21 +378,58 @@ require a real bundle identity), ad-hoc signs it, and launches it with logs
 in your terminal.
 
 Use `SRV_BUILD_ONLY=1 bash make-app.sh` to build without launching.
+`SRV_APP_OUTPUT` accepts a separate development `.app` path. The script
+checks the copy before replacing a previous test app and refuses to
+overwrite a distribution. To include trusted, standalone ffmpeg and
+ffprobe helpers in a test app, set `SRV_HELPERS_DIR` explicitly on each build.
 
-To produce an **arm64 application and ZIP** (libmpv and its dependency
-tree bundled into `Contents/Frameworks`, ffmpeg/ffprobe into
-`Contents/Helpers`), run the distribution script.
+### Self-contained Apple Silicon build
+
+Run from a trusted checkout with Xcode 27, Python 3.10+ and Homebrew.
+Only the developer needs these build tools. The app includes libmpv and
+its libraries under `Contents/Frameworks`, plus ffmpeg and ffprobe under
+`Contents/Helpers`. Website playback uses an optional external yt-dlp.
 
 ```sh
-bash make-dist.sh   # → dist/SuperResVideoPlayer.app + dist/SuperResVideoPlayer.zip
+bash make-dist.sh --tahoe --require-macos 26 --dmg
+python3 -B script/verify_dist.py dist --require-macos 26 --dmg
+(cd dist && shasum -a 256 -c SuperResVideoPlayer.sha256)
 ```
 
-Packaging requires Python 3, Homebrew, jq and the Apple command-line tools.
-The packager checks each Mach-O dependency and writes `MachO-Minimums.tsv`
-to `Contents/Resources/Licenses`. Verify a copy with
-`python3 script/bundle-libraries.py dist/SuperResVideoPlayer.app` and
-`codesign --verify --deep --strict dist/SuperResVideoPlayer.app`. Website
-resolution remains optional and external to the package.
+`--tahoe` asks Homebrew to fetch and verify arm64 macOS 26 bottles and
+stages the reachable files in a private directory. It leaves the installed
+kegs and links alone. A missing bottle or a minimum above 26 fails the build.
+A plain `bash make-dist.sh` uses the locally installed versions and reports
+the highest minimum. Use `--require-macos 26` to enforce that limit with
+either source. The version check cannot certify compatibility on its own.
+
+The default products are the app, ZIP and a SHA-256 file in `dist/`.
+`--output DIRECTORY` selects another destination. `--dmg` adds a read-only
+image with an Applications shortcut. The release linker omits the debug
+map that can expose local checkout paths. The packaging script checks
+this, the signature, file contents, architecture, load paths, license
+inventory and optional disk image before replacing those products. A failed final
+check restores the previous copies. It uses local ad-hoc signatures only.
+
+For repeated development, testing and packaging with the exact same files,
+prepare the private runtime once in a new temporary folder.
+
+```sh
+work="$(mktemp -d)"
+export SRV_PLAYBACK_PREFIX="$work/playback"
+python3 -B script/prepare_runtime.py --tahoe "$SRV_PLAYBACK_PREFIX"
+python3 script/test-network.py --release
+bash make-dist.sh --require-macos 26 --dmg
+```
+
+Keep this directory while running development builds linked to it.
+Distribution builds copy the libraries into the app and remove its
+temporary search path. Every package build runs a silent test of the
+extracted ZIP under a system-only PATH. It generates and probes H.264,
+then checks red pixels rendered by libmpv from a file and loopback HTTP.
+For a trusted build you can repeat the executable probes by adding
+`--smoke --mpv-headers "$SRV_PLAYBACK_PREFIX/include"` to the verification
+command. Without matching headers, `--smoke` runs only the two FFmpeg tools.
 
 ## How it works
 
@@ -424,6 +461,11 @@ libmpv (demux + decode + audio + A/V sync)
   The renderer keeps one source interval of delay, compensated in mpv
   while the surface draws. Pausing holds the last due input. A new file
   waits for its own playback restart before publishing video geometry.
+  After a short stall during high-rate interpolation, the next draw can
+  recover one recent original if the display has two refreshes per input.
+  This extra recovery requires matching cadence and clocked pictures
+  less than two intervals and 1/30 second old. A missed midpoint cannot
+  block an already due original. A longer stall can still skip inputs.
   Measured presentation delay can advance acquisition of a clocked pair
   by up to 6 ms. At 180 Hz or higher the view uses two drawables for
   sources with at least 3840×2160 pixels. Other cases use three. The
@@ -487,7 +529,7 @@ libmpv (demux + decode + audio + A/V sync)
 Package.swift                 — SPM manifest (Cmpv system library + executable)
 Info.plist                    — bundle metadata, browser scheme and privacy descriptions
 make-app.sh                   — debug build → minimal .app → run
-make-dist.sh                  — release build → self-contained shareable .app/.zip
+make-dist.sh                  — arm64 .app, ZIP, checksums and optional DMG
 convert-model.sh              — one-time Real-ESRGAN → Core ML install (Max engine)
 convert_model.py              — SRVGGNetCompact → .mlpackage conversion
 Sources/Cmpv/                 — libmpv module map (pkg-config: mpv)
@@ -495,7 +537,10 @@ Sources/SuperResCore/         — media sources, playlist, browser links, histor
 script/test-network.py        — synthetic loopback media and integration tests
 script/test-window-soak.py    — temporary Release app for the 5K display test
 script/ScreenPlaybackStudy.swift — window sampling for that test only
-script/bundle-libraries.py    — embed and audit arm64 dylibs
+script/prepare_runtime.py     — stage installed kegs or arm64 Tahoe bottles
+script/bundle-libraries.py    — embed and audit arm64 dylibs with macho.py
+script/verify_dist.py         — verify local build products and update the output
+Tests/ReleaseTests/           — packaging, rollback and playback probe tests
 Sources/SuperResVideoPlayer/
   OpenURLView.swift            — address sheet and optional resolver selection
   NetworkViews.swift           — cache options and playback metrics
@@ -558,6 +603,11 @@ included in this repository or in `make-dist.sh` bundles.
 
 ## Regression checks
 
+[Release and stability checks on M3 Max](Validation/Phase6/README.md)
+cover the dependency graph, media and surface lifetime, timed color and
+audio markers, and sustained playback. Run the packaging tests with
+`python3 -B -m unittest discover -s Tests/ReleaseTests`.
+
 [Player, playlist and HUD checks on M3 Max](Validation/Phase5/README.md)
 cover the packaged app, browser confirmation, history, picture presets,
 4K60 playback and HDR across the built-in and 5K displays.
@@ -591,6 +641,7 @@ python3 script/test-network.py --release --player-window-hud
 python3 script/test-network.py --release --player-window-queue
 python3 script/test-network.py --color-displays
 python3 script/test-network.py --color-fullscreen
+python3 script/test-network.py --release --marker-display
 ```
 
 The loopback suite uses Python 3, ffmpeg with libx264 and 10-bit libx265, ffprobe and OpenSSL
@@ -601,6 +652,9 @@ The second command generates silent FFmpeg playback clips and starts
 temporary loopback servers. An offline-only clip pairs bright frames
 with short audio bursts to verify sync after fractional-rate export.
 That test reads decoded pixels and PCM without playing the sound.
+`--marker-display` compares presented pixel timestamps with the mpv
+audio clock at four decoded pulse positions. It requires a clocked null
+audio output. The comparison excludes panel and speaker latency.
 The full suite covers real libmpv decoding, Metal,
 trusted TLS, untrusted and mismatched certificates, live HLS manifest
 refresh, starvation, interruptions, stale callbacks, split audio, timeouts
@@ -652,9 +706,21 @@ and allow 8 GiB for temporary files. This builds a Release copy with a
 unique bundle ID and a sampling hook in a temporary directory. It moves
 the window to the 5K screen, plays a synthetic local 4K60 clip and prints
 a record per timing window. Add `--hud` for the overlay and `--http` for
-loopback streaming. If another Space hides the test window, add
+loopback streaming. Use `--packaged` to build a temporary distribution
+and verify the loaded libmpv path with the development search paths
+removed. If another Space hides the test window, add
 `--across-spaces` to float the test copy in the lower right and let clicks
-pass through it. Its final rates use actual presentations.
+pass through it. Its final rates use actual presentations. The study
+rejects missing sample intervals, hidden windows, refresh-rate changes
+and growth of at least 128 MiB between the warm and final three-minute
+windows in runs lasting ten minutes or longer. The heap, VM and Metal
+allocation counters overlap.
+
+Add `--restore` to minimize and restore only the test window. For an
+attended system sleep test use `--wake 20` without caffeinate, wait for
+`READY`, then put the Mac to sleep, wake it and unlock it. The study
+requires an actual sleep interval on the host clocks and fresh presentations
+on the same media load. A screen lock alone does not qualify.
 The player distributed by `make-dist.sh` contains no test hook.
 
 `--color-displays` moves a paused window with lossless HEVC test bars,

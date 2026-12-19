@@ -1,0 +1,13 @@
+overlays,transport,screen,hz,seconds,subtitleChanges,shownInputs,shownGenerated,shownRepeats,metalFXFrames,warpFrames,missed,mpvDrops,expired,zeroCount,uploadBytes,poolDrops,gpuMS,presentMS
+off,localFile,internal,120,8.033280958334217,0,60.00,60.00,0.00,482,0,0,0,0,0,0,0,3.083,28.144
+off,localFile,external,180,8.036906416673446,0,59.97,56.99,0.37,390,69,0,0,0,0,0,0,3.225,14.828
+off,remoteURL,internal,120,8.024902958321036,0,60.06,59.94,0.00,0,482,0,0,0,0,0,0,1.055,32.451
+off,remoteURL,external,180,8.033258583323914,0,60.00,59.88,0.12,0,481,0,0,0,0,0,0,0.875,12.749
+hud,localFile,internal,120,8.049918666656595,0,60.00,60.00,0.00,483,0,0,0,0,0,0,0,3.080,28.198
+hud,localFile,external,180,8.036651083326433,0,60.10,59.73,0.00,475,6,0,0,0,0,0,0,3.093,15.887
+hud,remoteURL,internal,120,8.049962749995757,0,60.00,60.00,0.00,483,0,0,0,0,0,0,0,3.095,28.191
+hud,remoteURL,external,180,8.024687833341886,0,59.94,55.95,1.25,183,265,0,0,0,0,0,0,2.500,14.529
+queue,localFile,internal,120,8.05755804166256,0,59.94,60.07,0.00,483,0,0,0,0,0,0,0,3.042,28.209
+queue,localFile,external,180,8.0367634583381,0,59.97,59.73,0.00,474,6,0,0,0,0,0,0,3.059,16.677
+queue,remoteURL,internal,120,8.04154583333002,0,60.06,59.94,0.00,483,0,0,0,0,0,0,0,3.058,28.224
+queue,remoteURL,external,180,8.027703125000698,0,60.04,59.92,0.12,478,3,0,0,0,0,0,0,3.068,16.196
