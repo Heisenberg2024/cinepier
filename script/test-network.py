@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test only synthetic, silent media on a server bound to loopback."""
+"""Use loopback and synthetic media. Audio markers require the null output."""
 import os
 import re
 import shutil
@@ -21,6 +21,17 @@ ROOT = Path(__file__).resolve().parents[1]
 
 PROFILES = [(720, 24), (1080, 24), (1080, 30), (1080, 60), (1440, 30), (1440, 60),
             (2160, 24), (2160, 30), (2160, 60)]
+
+
+def select_playback_tools():
+    prefix = os.environ.get("SRV_PLAYBACK_PREFIX")
+    if not prefix:
+        return
+    helpers = Path(prefix) / "Helpers"
+    if not helpers.is_absolute() or not all((helpers / name).is_file() and os.access(helpers / name, os.X_OK)
+                                             for name in ("ffmpeg", "ffprobe")):
+        raise SystemExit("Invalid playback toolchain in SRV_PLAYBACK_PREFIX")
+    os.environ["PATH"] = str(helpers) + os.pathsep + os.environ["PATH"]
 
 
 def color_fixtures(directory):
@@ -379,6 +390,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    select_playback_tools()
     args = sys.argv[1:]
     release = args[:1] == ["--release"]
     if release:
@@ -411,7 +423,10 @@ def main():
     displays = args == ["--displays"] or fullscreen or player
     colors = args in (["--color-displays"], ["--color-fullscreen"])
     color_fullscreen = args == ["--color-fullscreen"]
-    if colors:
+    markers = args == ["--marker-display"]
+    if markers:
+        args = ["--filter", "NetworkPlaybackTests.testMarkerPresentationAndAudioClock"]
+    elif colors:
         args = ["--filter", "NetworkPlaybackTests.testColorWindowAcrossDisplays"]
     elif displays:
         args = ["--filter", "NetworkPlaybackTests.testWindowAcrossDisplays"]
@@ -434,6 +449,17 @@ def main():
     with tempfile.TemporaryDirectory(prefix="srv-test-") as temp:
         directory = Path(temp)
         fixtures(directory, 60 if displays else soak, matrix, auto_height, auto_rate, profiles)
+        if markers:
+            # Local / loopback playback uses ao=null exclusively. Leave the
+            # export-only fixture under offline/ inaccessible to this server.
+            box = "x=240:y=140:w=160:h=80:t=fill"
+            edge = "+".join(f"between(n,{i},{i+2})" for i in (45, 90, 135, 180))
+            audio = "+".join(f"between(t,{i},{i + .04})" for i in (1.5, 3, 4.5, 6))
+            subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+                            f"testsrc2=s=640x360:r=30:d=7,drawbox={box}:c=black,drawbox={box}:c=white:enable='{edge}'",
+                            "-f", "lavfi", "-i", f"aevalsrc='0.5*sin(2*PI*1200*t)*({audio})':s=48000:d=7",
+                            "-c:v", "libx264", "-preset", "veryfast", "-g", "30", "-c:a", "aac",
+                            "-b:a", "128k", "-movflags", "+faststart", directory / "sync.mp4"], check=True)
         if colors:
             uhd_color_fixture(directory)
         # Keep the temporary key outside the directory served over HTTP.
@@ -478,6 +504,8 @@ def main():
                 env["SRV_AUTO_HEIGHT"] = str(auto_height)
             if auto_rate:
                 env["SRV_AUTO_RATE"] = str(auto_rate)
+            if markers:
+                env["SRV_CLOCK_MARKERS"] = "1"
             if colors:
                 env["SRV_COLOR_DISPLAYS"] = "fullscreen" if color_fullscreen else "window"
             if displays:

@@ -359,6 +359,7 @@ final class MPVPlayer {
     // directory. Use the OS-provided PEM file even when Homebrew is absent.
     // Loopback tests inject their own CA without changing the system store.
     init(tlsCAFile: URL = URL(fileURLWithPath: "/etc/ssl/cert.pem", isDirectory: false),
+         discardAudio: Bool = false,
          writeAudioDelay: @escaping @Sendable (OpaquePointer, Double) -> Bool = { MPVPlayer.setAudioDelay($0, $1) }) {
         self.writeAudioDelay = writeAudioDelay
         renderQueue.setSpecific(key: Self.renderQueueKey, value: true)
@@ -368,6 +369,14 @@ final class MPVPlayer {
             return
         }
         self.handle = handle
+
+        // A clocked null output lets the opt-in marker study run without
+        // sending sound to the system. Never fall back to a real device.
+        if discardAudio && mpv_set_option_string(handle, "ao", "null") < 0 {
+            mpv_terminate_destroy(handle)
+            self.handle = nil
+            return
+        }
 
         // Options must be set before mpv_initialize.
         mpv_set_option_string(handle, "vo", "libmpv")          // we drive rendering
@@ -1297,6 +1306,12 @@ final class MPVPlayer {
     var tlsConfiguration: (verifiesPeer: Bool, caFile: String?) {
         (getPropertyString("options/tls-verify") == "yes", getPropertyString("options/tls-ca-file"))
     }
+
+    /// Point-in-time audio clock diagnostics. Never query libmpv from
+    /// draw, GPU completion or presentation callbacks.
+    var discardsAudio: Bool { getPropertyString("options/ao") == "null" }
+    var activeAudioDriver: String? { getPropertyString("current-ao") }
+    var audioPresentationTime: Double? { getDouble("audio-pts") }
 
     /// Point-in-time diagnostic readback. Never poll from a draw callback.
     var effectiveControls: (rate: Double?, volume: Double?, muted: Bool?) {

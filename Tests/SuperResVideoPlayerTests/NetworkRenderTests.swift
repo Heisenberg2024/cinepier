@@ -361,8 +361,8 @@ extension NetworkPlaybackTests {
 
     // Generic polling sleeps for 20 ms. Use the player's requested tick
     // cadence to exercise consecutive phases during native warm-up.
-    private func waitForMotion(_ description: String, timeout: Double = 5,
-                               draw: () -> Void, until ready: () -> Bool) async throws {
+    @nonobjc func waitForMotion(_ description: String, timeout: Double = 5,
+                                draw: () -> Void, until ready: () -> Bool) async throws {
         let deadline = CACurrentMediaTime() + timeout
         var next = CACurrentMediaTime()
         while !ready() {
@@ -782,15 +782,20 @@ extension NetworkPlaybackTests {
         let logAllSamples = seconds < 180 || env["SRV_MOTION_SAMPLES"] == "1"
         let automatic = env["SRV_AUTO_HEIGHT"] == "1080" || uhd
         let cadence = uhd ? 120.0 : 60.0
-        let view = makeView(device, width: automatic ? 5120 : 1920, height: automatic ? 2880 : 1080)
+        var view: MTKView! = makeView(device, width: automatic ? 5120 : 1920, height: automatic ? 2880 : 1080)
         model.imageMode = automatic ? .auto : .neural
         model.enhancementStrength = automatic ? 0.65 : 0.6
         model.resolutionMode = automatic ? .auto : .x15
         model.motionMode = uhd ? .auto : .x2
         if stress { model.imageMode = .neural; model.resolutionMode = .x15 }
-        let renderer = Renderer(device: device, playerViewModel: model, observeFrame: { frames.record($0) })
+        var renderer: Renderer! = Renderer(device: device, playerViewModel: model, observeFrame: { frames.record($0) })
         renderer.setDisplay(DisplayGeometry(maximumFPS: Int(cadence)))
         view.delegate = renderer
+        func memory(_ phase: String, at seconds: Double) {
+            let snapshot = PlaybackMemory.snapshot(device, phase: phase, seconds: seconds)
+            FileHandle.standardOutput.write(Data((snapshot + "\n").utf8))
+        }
+        memory("initial", at: 0)
         model.load(try MediaSource(network: base + "/continuous.mp4"), remember: false)
         try await waitFor("continuous movie", timeout: 10) { model.isPlaying && model.mpv.latestFrame != nil }
         let start = CACurrentMediaTime()
@@ -848,6 +853,7 @@ extension NetworkPlaybackTests {
                 let gpu = measured > 0 ? String(format: "%.3f", (sample.seconds - previous.seconds) * 1000 / Double(measured)) : "N/A"
                 let footprint = try XCTUnwrap(physicalFootprint())
                 footprints.append(footprint)
+                memory("playing", at: elapsed)
                 let data = model.metrics
                 let drops = [data.decoderDrops, data.outputDrops].map { $0.map(String.init) ?? "N/A" }.joined(separator: "/")
                 let sync = syncCount > 0 ? String(format: "%.2f/%.2f", sumSync * 1000 / Double(syncCount), maxSync * 1000) : "N/A"
@@ -912,6 +918,40 @@ extension NetworkPlaybackTests {
             print("SOAK warm-to-end physical footprint change \(late - early) MiB")
             XCTAssertLessThan(late - early, 128, "Investigate sustained post-warm-up growth")
         }
+
+        // Do not draw again after closing. Probe the same player and Metal
+        // device so deinit or process exit cannot hide retained surfaces.
+        let released = { [weak image = model.mpv.latestFrame?.pixelBuffer] in image == nil }
+        XCTAssertFalse(released())
+        let activeBytes = device.currentAllocatedSize
+        model.closeMedia()
+        renderer.sync(with: model)
+        try await waitFor("final frame retirement without another draw", timeout: 4) {
+            released() && model.mpv.latestFrame == nil
+        }
+        try await Task.sleep(for: .seconds(2))
+        memory("closed", at: CACurrentMediaTime() - start)
+        if uhd { XCTAssertLessThan(device.currentAllocatedSize, activeBytes) }
+        // Separate the footprint while the idle 5K view is still alive
+        // from the one after MetalKit is explicitly asked to trim it.
+        view.delegate = nil
+        view.releaseDrawables()
+        try await Task.sleep(for: .milliseconds(250))
+        memory("trimmed", at: CACurrentMediaTime() - start)
+        XCTAssertEqual(frames.snapshot.errors, 0)
+        let retiredView = { [weak original = view] in original == nil }
+        let retiredRenderer = { [weak original = renderer] in original == nil }
+        view = nil
+        try await waitFor("offscreen view retired") { retiredView() }
+        try await Task.sleep(for: .milliseconds(250))
+        memory("viewReleased", at: CACurrentMediaTime() - start)
+        renderer = nil
+        try await waitFor("offscreen renderer retired") { retiredRenderer() }
+        try await Task.sleep(for: .milliseconds(250))
+        memory("rendererReleased", at: CACurrentMediaTime() - start)
+        model.mpv.shutdown()
+        try await Task.sleep(for: .milliseconds(250))
+        memory("shutdown", at: CACurrentMediaTime() - start)
     }
 
     /// The loopback server makes the same bitstream available as a local

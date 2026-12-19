@@ -535,7 +535,7 @@ final class PlayerViewModel: ObservableObject {
     /// libmpv-backed engine. The Metal renderer reads frames from it
     /// directly (via the settings snapshot pushed in MetalVideoView).
     ///
-    let mpv = MPVPlayer()
+    let mpv: MPVPlayer
 
     /// Keys + typed accessors for the settings that persist across launches.
     private enum Key: String {
@@ -600,7 +600,8 @@ final class PlayerViewModel: ObservableObject {
         }
     }
 
-    init(store: UserDefaults = .standard) {
+    init(store: UserDefaults = .standard, mpv: MPVPlayer = MPVPlayer()) {
+        self.mpv = mpv
         preferences = Preferences(store: store)
         history = PlaybackHistory(store: store)
         let supported = SubtitleGenerator.supportedLocales

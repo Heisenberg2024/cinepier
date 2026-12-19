@@ -6,6 +6,20 @@ import Metal
 @testable import SuperResVideoPlayer
 
 final class RegressionTests: XCTestCase {
+    func testLoadedPlaybackLibraryAndFixtureToolchain() throws {
+        let library = try XCTUnwrap(PlaybackMemory.loadedLibrary)
+        XCTAssertTrue(library.lastPathComponent.hasPrefix("libmpv."))
+        let env = ProcessInfo.processInfo.environment
+        if let chosen = env["SRV_PLAYBACK_PREFIX"] {
+            let root = URL(fileURLWithPath: chosen).resolvingSymlinksInPath()
+            XCTAssertEqual(library, root.appendingPathComponent("libmpv.dylib").resolvingSymlinksInPath())
+            if let tool = env["SRV_TEST_FFMPEG"] {
+                XCTAssertEqual(URL(fileURLWithPath: tool).resolvingSymlinksInPath(),
+                               root.appendingPathComponent("Helpers/ffmpeg").resolvingSymlinksInPath())
+            }
+        }
+    }
+
     @MainActor
     func testMPVFrameClockAndTextSubtitlesWhenRequested() async throws {
         guard let path = ProcessInfo.processInfo.environment["SRV_TEST_PLAYBACK_FILE"] else {
@@ -821,65 +835,11 @@ final class RegressionTests: XCTestCase {
         try await exporter.export(source: source, to: output, configuration: config) { _ in }
 
         let original = AVURLAsset(url: source)
-        func markers(_ asset: AVAsset, type: AVMediaType) async throws -> [Double] {
-            let tracks = try await asset.loadTracks(withMediaType: type)
-            let track = try XCTUnwrap(tracks.first)
-            let reader = try AVAssetReader(asset: asset)
-            let settings: [String: Any] = type == .audio ? [
-                AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 16,
-                AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false
-            ] : [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
-            let decoded = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
-            reader.add(decoded)
-            guard reader.startReading() else {
-                XCTFail("Cannot decode the A/V markers")
-                return []
-            }
-            var times = [Double]()
-            var samples = 0
-            while let sample = decoded.copyNextSampleBuffer() {
-                samples += 1
-                var time = sample.presentationTimeStamp.seconds
-                if type == .audio {
-                    let format = try XCTUnwrap(sample.formatDescription)
-                    let desc = try XCTUnwrap(CMAudioFormatDescriptionGetStreamBasicDescription(format)).pointee
-                    let block = try XCTUnwrap(sample.dataBuffer)
-                    let count = CMBlockBufferGetDataLength(block)
-                    var pcm = [Int16](repeating: 0, count: count / 2)
-                    guard desc.mChannelsPerFrame == 1, desc.mSampleRate == 48000, count.isMultiple(of: 2), count > 0,
-                          pcm.withUnsafeMutableBytes({ bytes in
-                              CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count,
-                                                         destination: bytes.baseAddress!)
-                          }) == kCMBlockBufferNoErr else {
-                        XCTFail("Expected 48 kHz mono PCM")
-                        break
-                    }
-                    guard let offset = pcm.firstIndex(where: { abs(Int($0)) > 6000 }) else { continue }
-                    time += Double(offset) / desc.mSampleRate
-                } else {
-                    let image = try XCTUnwrap(sample.imageBuffer)
-                    guard CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else {
-                        XCTFail("Cannot read decoded pixels")
-                        break
-                    }
-                    defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
-                    let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(image))
-                    let center = CVPixelBufferGetHeight(image) / 2 * CVPixelBufferGetBytesPerRow(image)
-                        + CVPixelBufferGetWidth(image) / 2 * 4
-                    guard base.load(fromByteOffset: center, as: UInt8.self) > 160 else { continue }
-                }
-                if time - (times.last ?? -.infinity) > 0.25 { times.append(time) }
-            }
-            XCTAssertEqual(reader.status, .completed)
+        for movie in [original, AVURLAsset(url: output)] {
             // 59 source intervals give 148 samples including both endpoints.
             // Each flash suppresses two steps on entry and one on exit.
-            if type == .video { XCTAssertEqual(samples, asset === original ? 60 : 142) }
-            return times
-        }
-
-        for movie in [original, AVURLAsset(url: output)] {
-            let video = try await markers(movie, type: .video)
-            let audio = try await markers(movie, type: .audio)
+            let video = try await decodedMarkers(movie, type: .video, expectedFrames: movie === original ? 60 : 142)
+            let audio = try await decodedMarkers(movie, type: .audio)
             XCTAssertEqual(video.count, 2)
             XCTAssertEqual(audio.count, 2)
             for ((flash, pulse), expected) in zip(zip(video, audio), [0.5, 2.0]) {

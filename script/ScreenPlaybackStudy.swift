@@ -16,6 +16,84 @@ enum ScreenPlaybackStudy {
     private static var last = 0.0
     private static var start = 0.0
     private static var records = 0
+    private static var nextMemory = 60.0
+    private static var powerObservers: [NSObjectProtocol] = []
+    private static var armedAt: Double?
+    private static var beforeSurface: UUID?
+    private static var beforeLoad: UInt64?
+    private static var beforePosition = 0.0
+    private static var slept = 0.0
+    private static var sleepStart: Double?
+    private static var resumedAt: Double?
+    private static var validated = false
+
+    /// The two host clocks differ by system sleep time. A screen blank,
+    /// an occlusion or a wall-clock adjustment cannot satisfy this check.
+    private static func sleepSeconds() -> Double {
+        var scale = mach_timebase_info_data_t()
+        mach_timebase_info(&scale)
+        let active = mach_absolute_time()
+        return Double(mach_continuous_time() - active) * Double(scale.numer) / Double(scale.denom) * 1e-9
+    }
+
+    private static func observeSleep() {
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification,
+                     NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification] {
+            powerObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated {
+                    note("POWER event=\(name.rawValue) t=\(CACurrentMediaTime() - start)")
+                    guard armedAt != nil, !validated else { return }
+                    if name == NSWorkspace.willSleepNotification { sleepStart = sleepSeconds() }
+                    if name == NSWorkspace.didWakeNotification, let before = sleepStart {
+                        slept += sleepSeconds() - before
+                        sleepStart = nil
+                        resumedAt = CACurrentMediaTime()
+                    }
+                }
+            })
+        }
+    }
+
+    /// Do not count any pre-interruption or partial interval. Both phases
+    /// must show real presentations from the same player load.
+    private static func recovered(_ mode: String, model: PlayerViewModel, window: NSWindow,
+                                  sample: MotionReadout) -> Bool {
+        if validated { return true }
+        guard sample.frames.presentedReal > 0, model.actualOutput != nil,
+              let view = window.contentView.flatMap({ surface($0) }) as? VideoSurface,
+              let id = view.colorState.snapshot?.visibilityID else { return false }
+        let now = CACurrentMediaTime()
+        if armedAt == nil, now - start > 3 {
+            armedAt = now
+            beforeSurface = id
+            beforeLoad = model.mpv.renderSource.epoch
+            beforePosition = model.mpv.playbackTime
+            note("READY mode=\(mode) media=\(beforePosition) real=\(sample.frames.presentedReal) generated=\(sample.frames.presentedSynth)")
+            if mode == "restore" {
+                DispatchQueue.main.async {
+                    window.miniaturize(nil)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                        let hidden = window.isMiniaturized && view.colorState.snapshot == nil && model.actualOutput == nil
+                        let advanced = model.mpv.playbackTime > beforePosition + 1
+                        note("POWER minimized=\(hidden) advanced=\(advanced)")
+                        if hidden && advanced { resumedAt = CACurrentMediaTime() }
+                        window.deminiaturize(nil)
+                        if window.ignoresMouseEvents {
+                            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications]
+                        }
+                        window.orderFrontRegardless()
+                    }
+                }
+            }
+        }
+        guard let resume = resumedAt, sample.sampledAt - sample.interval >= resume,
+              id != beforeSurface, model.mpv.playbackTime > beforePosition else { return false }
+        let same = beforeLoad == model.mpv.renderSource.epoch
+        note("RESUME mode=\(mode) newSurface=true sameLoad=\(same) slept=\(slept) resumed=true media=\(model.mpv.playbackTime) elapsed=\(now - resume)")
+        validated = true
+        return true
+    }
 
     private static func note(_ s: String) {
         FileHandle.standardOutput.write(Data((s + "\n").utf8))
@@ -57,11 +135,22 @@ enum ScreenPlaybackStudy {
             NSApp.terminate(nil)
             return
         }
+        if env["SRV_STUDY_PACKAGED"] == "1" {
+            let folder = Bundle.main.bundleURL.appendingPathComponent("Contents/Frameworks")
+            guard let lib = PlaybackMemory.loadedLibrary, lib.lastPathComponent.hasPrefix("libmpv."),
+                  lib.deletingLastPathComponent().path == folder.resolvingSymlinksInPath().path else {
+                note("FAILED the test app loaded an external playback library")
+                NSApp.terminate(nil)
+                return
+            }
+            note("RUNTIME bundled=true image=\(lib.lastPathComponent)")
+        }
         // A regular window can end up behind a fullscreen Space on the
         // second display. Keep this opt-in behavior out of the shipped app.
         let acrossSpaces = env["SRV_STUDY_SPACES"] == "1"
         if acrossSpaces {
-            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications]
+            window.hidesOnDeactivate = false
             window.ignoresMouseEvents = true
             window.level = .floating
         }
@@ -69,7 +158,13 @@ enum ScreenPlaybackStudy {
         window.setFrameOrigin(CGPoint(x: r.maxX - window.frame.width - 28, y: r.minY + 28))
         if acrossSpaces {
             window.orderFrontRegardless()
-            NSApp.deactivate()
+            // A Space transition can move the test window
+            // offscreen. Order it once more before beginning measurement.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                if records == 0, !window.occlusionState.contains(.visible), !window.isMiniaturized {
+                    window.orderFrontRegardless()
+                }
+            }
         } else {
             window.makeKeyAndOrderFront(nil)
         }
@@ -77,11 +172,16 @@ enum ScreenPlaybackStudy {
         model.selectPreset(.auto)
         model.showsHUD = env["SRV_WINDOW_HUD"] == "1"
         start = CACurrentMediaTime()
+        let transition = env["SRV_TRANSITION"]
+        if transition == "wake" { observeSleep() }
+        if let device = MTLCreateSystemDefaultDevice() {
+            note(PlaybackMemory.snapshot(device, phase: "initial", seconds: 0))
+        }
         visibleToken = NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
         ) { _ in
             MainActor.assumeIsolated {
-                note("VIS t=\(CACurrentMediaTime() - start) visible=\(window.occlusionState.contains(.visible))")
+                note("VIS t=\(CACurrentMediaTime() - start) visible=\(window.occlusionState.contains(.visible)) mini=\(window.isMiniaturized) activeSpace=\(window.isOnActiveSpace) hidden=\(NSApp.isHidden) flags=\(window.collectionBehavior.rawValue)")
             }
         }
         // Use only closed windows. Short windows around changes of the
@@ -91,6 +191,7 @@ enum ScreenPlaybackStudy {
                 return
             }
             last = s.sampledAt
+            if let transition, !recovered(transition, model: model, window: window, sample: s) { return }
             total += s.interval
             records += 1
             let dt = CACurrentMediaTime() - start
@@ -106,7 +207,7 @@ enum ScreenPlaybackStudy {
             let metal = view?.device.map { String($0.currentAllocatedSize >> 20) } ?? "N/A"
             func ms(_ x: Double?) -> String { x.map { String(format: "%.5f", 1000 * $0) } ?? "N/A" }
             func num<T>(_ x: T?) -> String { x.map { String(describing: $0) } ?? "N/A" }
-            var p = "ACT t=\(dt) media=\(pos) sec=\(s.interval) seen=\(total)"
+            var p = "ACT t=\(dt) sample=\(s.sampledAt - start) media=\(pos) sec=\(s.interval) seen=\(total)"
             p +=
                 " window=\(Int(window.frame.width))x\(Int(window.frame.height)) drawable=\(width)x\(height) hz=\(s.screenHz)"
             p +=
@@ -129,14 +230,28 @@ enum ScreenPlaybackStudy {
             let source = model.mediaSource?.isStream == true ? "http" : "local"
             p += " sourceType=\(source) hud=\(model.showsHUD) buffer=\(num(m.bufferSeconds)) cache=\(num(m.totalBytes))"
             note(p)
+            if total >= nextMemory || (dt >= dur && pos >= dur && total >= dur) {
+                if let device = view?.device { note(PlaybackMemory.snapshot(device, phase: "playing", seconds: total)) }
+                nextMemory += 60
+            }
             if dt >= dur && pos >= dur && total >= dur {
                 finished = true
-                note("FINISHED records=\(records) t=\(dt) media=\(pos) sec=\(total)")
+                let released = { [weak image = model.mpv.latestFrame?.pixelBuffer] in image == nil }
+                let wasLive = !released()
+                let device = view?.device
                 DispatchQueue.main.async {
                     token?.cancel()
                     if let visibleToken { NotificationCenter.default.removeObserver(visibleToken) }
+                    powerObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
                     model.closeMedia()
-                    NSApp.terminate(nil)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                        let empty = model.mediaSource == nil && model.mpv.latestFrame == nil
+                        if let device { note(PlaybackMemory.snapshot(device, phase: "closed", seconds: total)) }
+                        let after = device.map { String($0.currentAllocatedSize >> 20) } ?? "N/A"
+                        note("CLOSE released=\(wasLive && released()) empty=\(empty) physical=\(physicalMiB()) metal=\(after)")
+                        note("FINISHED records=\(records) t=\(dt) media=\(pos) sec=\(total)")
+                        NSApp.terminate(nil)
+                    }
                 }
             }
         }
@@ -147,7 +262,8 @@ enum ScreenPlaybackStudy {
             model.load(file, remember: false)
         }
         // An occluded window can stop producing readouts altogether.
-        DispatchQueue.main.asyncAfter(deadline: .now() + dur + 26) {
+        let allowance = transition == "wake" ? 600.0 : transition == "restore" ? 12.0 : 0.0
+        DispatchQueue.main.asyncAfter(deadline: .now() + dur + allowance + 26) {
             if !finished {
                 note("FAILED study stopped at \(total) seconds")
                 model.closeMedia()
