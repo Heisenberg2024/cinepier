@@ -29,7 +29,7 @@ enhancement pipeline for local and streaming video.
   PQ and HLG sources, with an SDR tone mapping option. See [Color output](#color-output).
 - **Audio & subtitle track selection** — multi-track files (MKVs with
   several audio languages, commentary, or embedded subtitles) get pickers
-  in the controls bar, in the video's right-click menu, and in the **Video**
+  under **Audio & Subtitles**, in the video's right-click menu and in the **Video**
   menu. Local transcription and export use the selected audio track.
 - **AI Subtitles** — on-device transcription with the
   **SpeechAnalyzer/SpeechTranscriber** API introduced in macOS 26
@@ -46,18 +46,84 @@ enhancement pipeline for local and streaming video.
   audio re-encoded to AAC. Export computes flow for scheduled phases
   offline and leaves detected hard cuts intact.
 - **.srt export** of the generated (or translated) subtitles.
-- A live **pipeline stats** readout (input→output resolution, real vs.
-  synthesized frames per second, which interpolation engine is active) so
-  you can verify the enhancements are actually running.
+- **Performance HUD** (⌘I) shows what the GPU generated and which frames
+  reached the display. **More → Frame timing** has the detailed counters.
+
+## Player and playlist
+
+Move the pointer to reveal the floating controls. They stay available while
+paused, scrubbing or adjusting a setting. Use **Audio & Subtitles** for tracks
+and local subtitle tools, **Picture Settings** for detailed controls and
+**More** for export. Website quality appears when the resolver finds choices.
+
+| Shortcut | Action |
+| --- | --- |
+| ⌘O / ⌘L | Open files / Open URL |
+| Space / ← / → | Play or pause / seek 10 seconds |
+| ↑ / ↓ / M | Change volume / mute |
+| ⌘[ / ⌘] | Previous / next playlist item |
+| ⇧⌘P | Playlist & History |
+| ⌘I | Performance HUD |
+| F / hold V | Fullscreen / preview the original picture |
+
+Open multiple files or drop them into the player to start a new playlist.
+Open **Playlist & History** first to append a drop, or use **Add Files…**.
+In Open URL, **Add to Playlist** keeps the current movie running. Select
+**Queue with yt-dlp** to authorize resolution when that item plays. The
+playlist lives in memory and closes with the media.
+
+- Choose **Repeat Off** for normal order, **One** for the current movie or
+  **All** to wrap around. Manual skips still work in Repeat One. A row's
+  menu lets you move or remove it.
+- The **History** tab shows resume positions and lets you forget an item.
+  The player resumes seekable recordings from five seconds in until five
+  seconds before the end. A finished movie starts over.
+- **Private Playback** hides history and stops recording the current queue,
+  including pending additions. Turning it off applies to new requests.
+  Clearing history also revokes saving for the existing queue. See
+  [network privacy](#network-controls-and-privacy) for address filtering.
+
+### Open from a browser
+
+Launch the built macOS app, then add a bookmark with the following line
+as its address. On an HTTP or HTTPS page, choose the bookmark and review
+the address in **Open URL** before playing or queuing it.
+
+```javascript
+javascript:(()=>{if(/^https?:$/.test(location.protocol)){location.href="superresplayer://open?url="+encodeURIComponent(location.href)}})()
+```
+
+The same link format works with a browser's external-app prompt. Browsers
+and sites can restrict bookmark scripts or external links. Use ⌘L to paste
+a link manually when needed. Only send public addresses you intend to share
+with the app. The scheme carries a single percent-encoded HTTP(S) target.
+Local paths, URL credentials, additional parameters and launch options are
+rejected. No browser cookies are imported. The sheet requires a user action
+before playback, website resolution or adding an item to the queue.
 
 ## Picture controls
 
-New installations start with **Auto** for Image Enhancement and Super
-Resolution. Existing manual choices are preserved. Each control can be set
-independently without reloading the movie. Motion stays at its own setting.
+Choose a preset in **Picture Settings** or **Video → Picture Preset**.
+Switching presets keeps the current movie, clock and output color preference.
+Hardware, source color and frame budget can limit the active effects.
+
+| Preset | Image | Super resolution | Motion |
+| --- | --- | --- | --- |
+| Original | Off | Off | Off |
+| Auto | Auto, up to 65% | Auto | Auto |
+| Balanced | Neural 75% | Auto | Auto |
+| Quality | Neural 90% | Auto | Off |
+| Smooth Motion | Classic 45% | Off | Auto |
+| Low Power | Classic 30% | Off | Off |
+| Custom | Last manual values | Last manual values | Last manual values |
+
+New installations use **Auto**. Existing manual settings are preserved as
+**Custom**, including an earlier default of motion off. Editing a picture
+or motion setting saves Custom. **Restore Defaults** clears it and selects
+Auto. Use the sparkles button to switch all effects off and back on.
 
 - **Off** bypasses the selected stage. **Auto** chooses an available engine
-  and treats **Limit** as a ceiling. **Strength** in manual mode blends the
+  and treats **Strength limit** as a ceiling. **Strength** in manual mode blends the
   complete enhancement with the original, including Neural reconstruction.
   Zero bypasses image enhancement. Super Resolution can still be enabled.
 - Auto uses gentle Classic cleanup on low-resolution sources. For HD it can
@@ -99,14 +165,14 @@ The Video menu and the picture's context menu also offer these modes.
 Both sides share the same decoded frame or motion-interpolated instant,
 viewport and color path. Original previews the picture before spatial
 processing. Motion continues and the enhanced result stays warm. Comparing
-does not alter saved choices or exported pixels. **All AI Off** switches off
+does not alter saved choices or exported pixels. **Turn Off All AI Effects** switches off
 enhancement, scaling and interpolation together and saves those choices.
 
 ### Motion controls
 
-Open **AI Frame Interpolation** in the player or Video menu. New installs
-start with motion off. The player remembers the selection independently
-of the image and scaling controls.
+Choose **AI Frame Interpolation** in Picture Settings or the Video menu.
+Adjusting motion changes the preset to Custom and keeps your picture and
+scaling choices.
 
 - **Auto** prefers one generated midpoint between real frames. For example,
   24 fps can target 48 on a 60 Hz display, 30 can target 60 and 60 can
@@ -128,7 +194,7 @@ of the image and scaling controls.
   the target or temporarily stop interpolation. Sustained pressure can
   also reduce automatic scaling and enhancement. Recovery requires several
   light windows. The app keeps manual picture settings.
-- Open **Frame timing** next to the pipeline readout to see the effective
+- Open **More → Frame timing** to see the effective
   target, actual engine, distinct source inputs, generated frames, repeats,
   cuts, timing and nonzero presentation callbacks. A target is a request.
   The most recent sample has its own target and load level, so changing
@@ -145,10 +211,30 @@ changes. It preserves explicit 2× and 3× exports. Fractional targets space
 samples within each source interval and keep the original frame timestamps.
 No filler sample is inserted at a detected cut.
 
+### Reading the HUD
+
+The HUD reads the last completed measurement window about once a second
+while visible. The heading shows the interval. On pause or with missing or
+stale samples, unavailable rates and timing counters show **N/A**.
+
+- **Source** is the video's nominal frame rate. **Target** is the effective
+  scheduled rate. **Shown** counts distinct presentations with a nonzero
+  display timestamp. **Shown real / AI** separates the two contributions.
+- **Input / Generated** counts distinct input frames and completed synthetic
+  frames. AI fps here measures completed GPU work. An output might miss its
+  presentation. **Gap / Drop / Repeat** separates input sequence gaps,
+  reported mpv drops and repeated presentations. No refresh rate is counted
+  as an AI output.
+- **Flow / FI / SR** reports mean flow computation time and sampled GPU time
+  for interpolation and scaling. **GPU / Present** shows GPU command time
+  and submission-to-presentation latency. App RAM is the process footprint.
+  System RAM is installed capacity. Network sources include packet cache,
+  buffer duration and transfer speed when reported.
+
 ### Color output
 
-For a recognized HDR source, choose **Auto** or **SDR** beside the color
-status. Auto requests extended linear Display P3 on a screen with EDR
+For a recognized HDR source, open **Picture Settings** and choose
+**Auto** or **SDR Tone Mapping**. Auto requests extended linear Display P3 on a screen with EDR
 potential when the source is at least 10-bit, the software target is
 high precision and the signal is recognized. The player checks actual
 headroom while paused and during playback. The status reports EDR only
@@ -248,8 +334,8 @@ streams, requests with custom headers, fragments, most queries and common
 signed path patterns. A plain public YouTube watch ID is allowed. Keep
 history off for any sensitive address. **File → Private Playback** suppresses
 history and progress restoration for newly opened media. **Open Recent →
-Clear All History** removes saved entries. Private playback does not conceal
-network activity from the servers you contact.
+Clear All History** removes saved entries. Private Playback covers the player's own history.
+Your browser, macOS and the servers you contact may keep separate records.
 
 ## Local builds
 
@@ -311,7 +397,7 @@ resolution remains optional and external to the package.
 ## How it works
 
 ```
-MediaSource → optional website resolution → MPVPlayer
+Playlist item → original MediaSource → optional website resolution → MPVPlayer
 libmpv (demux + decode + audio + A/V sync)
    └─ software render API → BGRA8 or RGBA16 CVPixelBuffer (MPVPlayer.swift, dedicated queue)
         └─ IOSurface → Metal texture              (PlaybackTextures.swift, MTKView draw loop)
@@ -399,13 +485,13 @@ libmpv (demux + decode + audio + A/V sync)
 
 ```
 Package.swift                 — SPM manifest (Cmpv system library + executable)
-Info.plist                    — bundle metadata + TCC usage strings
+Info.plist                    — bundle metadata, browser scheme and privacy descriptions
 make-app.sh                   — debug build → minimal .app → run
 make-dist.sh                  — release build → self-contained shareable .app/.zip
 convert-model.sh              — one-time Real-ESRGAN → Core ML install (Max engine)
 convert_model.py              — SRVGGNetCompact → .mlpackage conversion
 Sources/Cmpv/                 — libmpv module map (pkg-config: mpv)
-Sources/SuperResCore/         — media sources, history, headers, cache and state policies
+Sources/SuperResCore/         — media sources, playlist, browser links, history and playback policies
 script/test-network.py        — synthetic loopback media and integration tests
 script/test-window-soak.py    — temporary Release app for the 5K display test
 script/ScreenPlaybackStudy.swift — window sampling for that test only
@@ -414,8 +500,13 @@ Sources/SuperResVideoPlayer/
   OpenURLView.swift            — address sheet and optional resolver selection
   NetworkViews.swift           — cache options and playback metrics
   YTDLPService.swift           — bounded, cancellable website lookup
-  SuperResVideoPlayerApp.swift — @main; foreground-app activation
-  ContentView.swift            — UI: player, controls, subtitle overlay, status rows
+  SuperResVideoPlayerApp.swift — app entry, commands and Open With events
+  MediaIntake.swift            — batched Finder files, drops and external links
+  ContentView.swift            — player surface and auto-hiding overlays
+  PlaybackControls.swift       — transport and popovers
+  PlaylistPanel.swift          — queue, repeat and history
+  QualityPreset.swift          — named presets and manual choices
+  PerformanceHUD.swift         — measured presentation, processing and system data
   PlayerViewModel.swift        — app state; wires mpv/subtitles/translation/export
   MPVPlayer.swift              — libmpv embedding (render queue, event thread)
   PipelineFormat.swift         — pixel formats and bounded software frame pool
@@ -467,6 +558,11 @@ included in this repository or in `make-dist.sh` bundles.
 
 ## Regression checks
 
+[Player, playlist and HUD checks on M3 Max](Validation/Phase5/README.md)
+cover the packaged app, browser confirmation, history, picture presets,
+4K60 playback and HDR across the built-in and 5K displays.
+[View the player with both overlays](Validation/Phase5/player.jpg).
+
 [Metal and HDR tests on M3 Max](Validation/Phase4/README.md) compare
 4K60 presentation delay, buffer use and interpolation with the previous
 version on the built-in and 5K displays. The report separates offscreen
@@ -491,6 +587,8 @@ python3 script/test-network.py --auto-displays 1080
 python3 script/test-network.py --auto-fullscreen 1440 60
 python3 script/test-network.py --auto-soak 1800
 python3 script/test-network.py --release --player-window
+python3 script/test-network.py --release --player-window-hud
+python3 script/test-network.py --release --player-window-queue
 python3 script/test-network.py --color-displays
 python3 script/test-network.py --color-fullscreen
 ```
@@ -540,19 +638,23 @@ expired requests, instead of just changes to the load level. Run the
 tests separately to avoid GPU contention.
 
 The display commands opt into visible tests on attached displays.
-`--release --player-window` activates the complete SwiftUI player window on
-each screen and plays a silent 4K60 clip from disk and over loopback HTTP.
+`--release --player-window` hosts the complete SwiftUI view in a nonactivating
+panel on each display and plays a silent 4K60 clip from disk and over loopback
+HTTP. Add the `-hud` suffix for the HUD or `-queue` for both the HUD and playlist.
 It checks for redundant subtitle updates and counts actual presentations
 of source and interpolated frames over eight timing windows. Keep that
 window visible during the test.
 
-For a longer run in the app's own WindowGroup, connect an external display
+For a longer run in the app's own window, connect an external display
 running at 5120 × 2880. Run `python3 script/test-window-soak.py 18` first.
 For 30 minutes use `caffeinate -di python3 script/test-window-soak.py 1800`
 and allow 8 GiB for temporary files. This builds a Release copy with a
 unique bundle ID and a sampling hook in a temporary directory. It moves
 the window to the 5K screen, plays a synthetic local 4K60 clip and prints
-a record per timing window. Its final rates use actual presentations.
+a record per timing window. Add `--hud` for the overlay and `--http` for
+loopback streaming. If another Space hides the test window, add
+`--across-spaces` to float the test copy in the lower right and let clicks
+pass through it. Its final rates use actual presentations.
 The player distributed by `make-dist.sh` contains no test hook.
 
 `--color-displays` moves a paused window with lossless HEVC test bars,

@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Player controls, picture presets and playlists
+
+- The video fills the playback area. Floating controls hide during playback.
+  Picture, audio, subtitle, export and timing tools open from the control bar.
+- Added Original, Auto, Balanced, Quality, Smooth Motion, Low Power and a
+  saved Custom preset. Manual settings from previous versions are preserved.
+  Preset changes use the current playback session and respect HDR bypass.
+- Added a performance HUD (⌘I). It distinguishes source rate, target,
+  newly generated pictures, distinct presentations and repeated frames.
+- Added multi-file open and drop, session playlists with per-item network
+  options, repeat one/all, previous/next and a history panel (⇧⌘P). Each
+  playlist action menu names its video for accessibility. Forgetting
+  items or entering Private Playback revokes pending saves. Exporting SRT
+  captures the selected cues before the next movie can replace them.
+- Added a `superresplayer://open` link handler and browser bookmark.
+  A single HTTP(S) target opens a confirmation sheet without starting playback
+  or invoking a resolver. External file selections are checked again when
+  they reach the front of the queue.
+- The queued HDR regression test now uses input serials to distinguish
+  delayed SDR completions from interpolation of an HDR frame.
+
 ### Playback surfaces and experimental HDR
 
 - Reduced RGB storage for identified 8-bit SDR, capped the shared buffer

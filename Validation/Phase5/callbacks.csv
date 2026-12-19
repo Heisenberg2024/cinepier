@@ -1,0 +1,6 @@
+trial,round,oldGeneration,newGeneration,lastSDR,input,outputWidth,submitBeforeSwitchMs,doneAfterSwitchMs
+trace-origin,3,1,2,17,16,1280,0.0397,8.586
+trace-origin,6,1,2,17,16,1280,0.0343,8.5574
+trace-origin,8,1,2,16,15,1280,0.0725,8.671
+trace-fixed,8,1,2,17,16,1280,0.0377,8.8103
+trace-fixed,9,1,2,17,16,1280,0.0775,8.799
