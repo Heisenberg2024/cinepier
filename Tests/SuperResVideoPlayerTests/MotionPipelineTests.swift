@@ -82,7 +82,7 @@ final class MotionPipelineTests: XCTestCase {
             push(i)
             for offset in [i.isMultiple(of: 2) ? -0.0008 : 0.0003, interval / 2 - 0.0004] {
                 let tick = Double(i) * interval + offset
-                let frame = try XCTUnwrap(frames.due(at: tick, after: input, rate: 1, interpolating: cursor.canAdvanceEarly))
+                let frame = try XCTUnwrap(frames.due(at: tick, after: input, rate: 1, interpolating: true, acceptEarlyPair: cursor.canAdvanceEarly))
                 if frame.inputSerial != input {
                     originals += 1
                     input = frame.inputSerial
@@ -110,7 +110,7 @@ final class MotionPipelineTests: XCTestCase {
             var cursor = MotionCursor()
             func phase(_ seconds: Double, ready: Bool) -> Double {
                 let elapsed = DisplayTiming.pairElapsed(at: target + seconds, target: target,
-                                                        span: span, lead: DisplayTiming.maximumLead)
+                                                        span: span, lead: DisplayTiming.maximumLead, clockedFPS: plan.sourceFPS)
                 return cursor.phase(elapsed: elapsed, span: span, plan: plan, ordinal: 10, ready: ready)
             }
             XCTAssertEqual(phase(0.0007, ready: false), 0)
@@ -145,12 +145,13 @@ final class MotionPipelineTests: XCTestCase {
                     }
                     let lead = DisplayTiming.maximumLead
                     let selected = try XCTUnwrap(frames.due(at: tick, after: input, rate: 1,
-                                                            interpolating: cursor.canAdvanceEarly, lead: lead))
+                                                            interpolating: true, acceptEarlyPair: cursor.canAdvanceEarly, lead: lead))
                     if input != selected.inputSerial {
                         input = selected.inputSerial
                         cursor = MotionCursor()
                     }
-                    let elapsed = DisplayTiming.pairElapsed(at: tick, target: selected.timeSeconds, span: interval, lead: lead)
+                    let elapsed = DisplayTiming.pairElapsed(at: tick, target: selected.timeSeconds, span: interval,
+                                                            lead: lead, clockedFPS: plan.sourceFPS)
                     let phase = cursor.phase(elapsed: elapsed, span: interval, plan: plan,
                                              ordinal: input - 1, ready: true)
                     let identity = Double(input - 1) + phase
@@ -187,7 +188,7 @@ final class MotionPipelineTests: XCTestCase {
                                                   nominalInterval: interval, serial: published, inputSerial: published,
                                                   redraw: false, generation: 1))
                 }
-                guard let frame = frames.due(at: tick, after: input, rate: 1, interpolating: cursor.canAdvanceEarly) else { continue }
+                guard let frame = frames.due(at: tick, after: input, rate: 1, interpolating: true, acceptEarlyPair: cursor.canAdvanceEarly) else { continue }
                 if frame.inputSerial != input {
                     originals += 1
                     input = frame.inputSerial
@@ -202,6 +203,192 @@ final class MotionPipelineTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(originals, 119)
             XCTAssertGreaterThanOrEqual(generated, 117, "60→120 starting at \(offset)")
         }
+    }
+
+    func testSkippedDrawsResumeWithoutRewindingOrReplayingStalePictures() throws {
+        let plan = MotionPlan(mode: .auto, nominalFPS: 60, displayHz: 120)
+        let span = 1.0 / 60
+        let pixels = try buffer()
+        for lost in 1...7 {
+            // Sweep an entire 120 Hz tick with and without the measured lead.
+            for shift in 0..<84 {
+                for lead in [0.0, DisplayTiming.maximumLead] {
+                    var queue = PlaybackFrames()
+                    var published: UInt64 = 0, input: UInt64 = 0
+                    var last = 0.0
+                    var cursor = MotionCursor()
+                    var continuous = false
+                    for i in 0..<40 {
+                        let tick = Double(i + 2) / 120 + Double(shift) * 0.0001
+                        while Double(published + 1) * span <= tick + 0.011 {
+                            published += 1
+                            let t = Double(published) * span
+                            queue.append(MPVPlayer.Frame(pixelBuffer: pixels, timeSeconds: t, arrivalHostTime: t - 0.011,
+                                nominalInterval: span, serial: published, inputSerial: published,
+                                redraw: false, generation: 1, hasTarget: true))
+                        }
+                        if (16..<(16 + lost)).contains(i) { continue }
+                        let pick = try XCTUnwrap(queue.due(at: tick, after: input, rate: 1,
+                                                           interpolating: true, acceptEarlyPair: cursor.canAdvanceEarly, lead: lead))
+                        if input != pick.inputSerial {
+                            if input > 0, lost <= 3 {
+                                XCTAssertEqual(pick.inputSerial, input + 1)
+                            }
+                            continuous = input != 0 && input + 1 == pick.inputSerial
+                            input = pick.inputSerial
+                            cursor = MotionCursor()
+                        }
+                        let elapsed = DisplayTiming.pairElapsed(at: tick, target: pick.timeSeconds, span: span,
+                                                                lead: lead, clockedFPS: plan.sourceFPS)
+                        let phase = continuous ? cursor.phase(elapsed: elapsed, span: span, plan: plan,
+                                                              ordinal: input - 1, ready: true) : 1
+                        let picture = Double(input - 1) + phase
+                        XCTAssertGreaterThanOrEqual(picture, last)
+                        // Include the one source interval of audio compensation.
+                        XCTAssertLessThanOrEqual(tick - picture * span, 2 * span + 1e-6)
+                        last = picture
+                    }
+                    XCTAssertGreaterThanOrEqual(input, 20)
+                }
+            }
+        }
+    }
+
+    func testHighRefreshPickupKeepsTheOriginalUnderTheCompensatedClock() throws {
+        // A 60 fps input is displayed one interval late during interpolation.
+        // Miss a few 120 Hz ticks. Suppress synthetic work first, but keep a
+        // recent original if the next draw can still catch up.
+        let step = 1.0 / 60
+        var frames = PlaybackFrames()
+        for i in UInt64(2)...4 {
+            var sample = try frame(i)
+            sample.hasTarget = true
+            frames.append(sample)
+        }
+        let now = 4 * step + 0.012
+        XCTAssertEqual(frames.due(at: now, after: 2, rate: 1, interpolating: true)?.inputSerial, 3)
+        XCTAssertEqual(frames.due(at: now, after: 1, rate: 1, interpolating: true)?.inputSerial, 3)
+        // Resume at the next input as soon as it is due.
+        XCTAssertEqual(frames.due(at: now, after: 3, rate: 1, interpolating: true)?.inputSerial, 4)
+        var fifth = try frame(5)
+        fifth.hasTarget = true
+        frames.append(fifth)
+        XCTAssertEqual(frames.due(at: now + 0.5 * step, after: 3, rate: 1,
+                                  interpolating: true)?.inputSerial, 4)
+        XCTAssertEqual(frames.due(at: now + step, after: 4, rate: 1, interpolating: true)?.inputSerial, 5)
+    }
+
+    func testExpiredMidpointCannotBlockRecoveryOrOpenAnEarlyPair() throws {
+        let plan = MotionPlan(mode: .auto, nominalFPS: 60, displayHz: 120)
+        let interval = 1.0 / 60
+        var frames = PlaybackFrames()
+        for (i, time) in [0.0, interval, 2 * interval].enumerated() {
+            var input = try frame(UInt64(i + 883), time: time)
+            input.hasTarget = true
+            frames.append(input)
+        }
+        var cursor = MotionCursor()
+        XCTAssertEqual(cursor.phase(elapsed: 0.010, span: interval, plan: plan, ordinal: 882, ready: true), 0)
+        XCTAssertFalse(cursor.canAdvanceEarly)
+        func pick(_ tick: Double) -> UInt64? {
+            frames.due(at: tick, after: 883, rate: 1, interpolating: true, acceptEarlyPair: cursor.canAdvanceEarly,
+                       lead: DisplayTiming.maximumLead)?.inputSerial
+        }
+        XCTAssertEqual(pick(interval - 0.001), 883)
+        // A delayed draw missed the midpoint entirely. Both pictures are
+        // now due, so this selection never advances a future pair.
+        XCTAssertEqual(pick(interval + 0.026393), 884)
+    }
+
+    func testRecoveryShowsTheSelectedOriginalOnVariableCadence() throws {
+        let plan = MotionPlan(mode: .auto, nominalFPS: 60, displayHz: 120)
+        var frames = PlaybackFrames()
+        for (i, time) in [0.0, 0.027, 0.043666667].enumerated() {
+            var input = try frame(UInt64(i + 4), time: time)
+            input.hasTarget = true
+            frames.append(input)
+        }
+        let previous = try XCTUnwrap(frames.due(at: 0, after: 0, rate: 1))
+        let tick = 0.0525
+        let next = try XCTUnwrap(frames.due(at: tick, after: 4, rate: 1, interpolating: true))
+        XCTAssertEqual(next.inputSerial, 5)
+        XCTAssertTrue(next.follows(previous, rate: 1))
+        let span = next.timeSeconds - previous.timeSeconds
+        for lead in [0.0, DisplayTiming.maximumLead] {
+            var cursor = MotionCursor()
+            let elapsed = DisplayTiming.pairElapsed(at: tick, target: next.timeSeconds, span: span,
+                                                    lead: lead, clockedFPS: plan.sourceFPS)
+            XCTAssertEqual(cursor.phase(elapsed: elapsed, span: span, plan: plan,
+                                        ordinal: previous.inputSerial, ready: false), 1)
+            // Neither a lookahead nor an unclocked arrival is a deadline.
+            let early = DisplayTiming.pairElapsed(at: next.timeSeconds + 0.016, target: next.timeSeconds,
+                                                  span: span, lead: lead, clockedFPS: plan.sourceFPS)
+            XCTAssertLessThan(early, span)
+            XCTAssertLessThan(DisplayTiming.pairElapsed(at: tick, target: next.timeSeconds,
+                                                        span: span, lead: lead, clockedFPS: nil), span)
+        }
+    }
+
+    func testCatchUpDoesNotCrossAnUnconfirmedChangeOfCadence() throws {
+        let pixels = try buffer()
+        for earlier in [1.0 / 30, nil] {
+            var frames = PlaybackFrames()
+            for (i, time) in [0.0, 0.027, 0.043666667].enumerated() {
+                let id = UInt64(4 + i)
+                frames.append(MPVPlayer.Frame(pixelBuffer: pixels, timeSeconds: time,
+                    arrivalHostTime: time - 0.01, nominalInterval: i < 2 ? earlier : 1.0 / 60,
+                    serial: id, inputSerial: id, redraw: false, generation: 1, hasTarget: true))
+            }
+            XCTAssertEqual(frames.due(at: 0.0525, after: 4, rate: 1, interpolating: true)?.inputSerial, 6)
+        }
+    }
+
+    func testRecoveryRequiresClockedAdjacentPicturesAndSpareRefreshes() throws {
+        var frames = PlaybackFrames()
+        var prior = try frame(5)
+        var latest = try frame(6)
+        let now = latest.timeSeconds + 0.012
+        func pickup(after input: UInt64 = 4, at time: Double? = nil, hz: Int = 120,
+                    rate: Double = 1, interpolating: Bool = true) -> UInt64? {
+            frames.due(at: time ?? now, after: input, rate: rate, interpolating: interpolating,
+                       displayHz: hz)?.inputSerial
+        }
+        frames.append(prior)
+        latest.hasTarget = true
+        frames.append(latest)
+        XCTAssertEqual(pickup(), 6)
+        prior.hasTarget = true
+        frames.clear()
+        frames.append(prior)
+        frames.append(latest)
+        XCTAssertEqual(pickup(), 5)
+        XCTAssertEqual(pickup(after: 0), 6)
+        XCTAssertEqual(pickup(after: 2), 6)
+        XCTAssertEqual(pickup(at: now + 0.01), 6)
+        XCTAssertEqual(pickup(hz: 60), 6)
+        XCTAssertEqual(pickup(hz: 90), 6)
+        XCTAssertEqual(pickup(rate: 1.25), 6)
+        XCTAssertEqual(pickup(interpolating: false), 6)
+        // Adjacent sequence numbers cannot bridge an implausible timestamp.
+        var short = try frame(6, time: prior.timeSeconds + 0.003)
+        short.hasTarget = true
+        frames.clear()
+        frames.append(prior)
+        frames.append(short)
+        XCTAssertEqual(pickup(), 6)
+        latest.hasTarget = false
+        frames.append(latest)
+        XCTAssertEqual(pickup(), 6)
+        var changed = try frame(7, generation: 2)
+        changed.hasTarget = true
+        frames.append(changed)
+        XCTAssertEqual(pickup(after: 5, at: now + 1.0 / 60), 7)
+        frames.clear()
+        frames.append(prior)
+        var redraw = try frame(7, time: latest.timeSeconds, redraw: true)
+        redraw.hasTarget = true
+        frames.append(redraw)
+        XCTAssertEqual(pickup(), 6)
     }
 
     func testWindowPreservesNextDueFrameWithoutEarlyPresentationOrBacklog() throws {

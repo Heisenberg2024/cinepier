@@ -178,8 +178,16 @@ struct DisplayTiming {
     /// The lead may move its midpoint earlier, but only the real playback
     /// clock can expire the pair. Never replace the last viable midpoint
     /// with an early endpoint, or resurrect a slot after the deadline.
-    static func pairElapsed(at tick: Double, target: Double, span: Double, lead: Double) -> Double {
+    static func pairElapsed(at tick: Double, target: Double, span: Double, lead: Double,
+                            clockedFPS: Double?) -> Double {
         let elapsed = tick - target
+        // A variable-rate pair can be longer than the nominal audio
+        // offset. Once its clocked endpoint is due, a fresh cursor must
+        // show that original even on its very first draw. Only raw time
+        // can expire the pair, never the compositor lead.
+        if let fps = clockedFPS, fps.isFinite, fps > 0, elapsed >= 1 / fps {
+            return max(elapsed, span)
+        }
         guard lead.isFinite, lead > 0, span.isFinite, span > 0, elapsed < span else { return elapsed }
         return min(span.nextDown, elapsed + min(lead, maximumLead))
     }

@@ -87,7 +87,7 @@ struct PlaybackFrames {
     }
 
     mutating func due(at now: Double, after input: UInt64, rate: Double, interpolating: Bool = false,
-                      displayHz: Int = 120, scheduledSource: Bool = false,
+                      acceptEarlyPair: Bool = true, displayHz: Int = 120, scheduledSource: Bool = false,
                       lead: Double = 0) -> MPVPlayer.Frame? {
         heldInput = nil
         guard let last = frames.last(where: { $0.timeSeconds <= now }) else { return nil }
@@ -105,16 +105,30 @@ struct PlaybackFrames {
             // Losing the estimate must not rewind an already scheduled input.
             if input == upcoming.inputSerial,
                remaining <= tolerance + (trusted ? DisplayTiming.maximumLead : 0) { return upcoming }
+            // A pending midpoint can veto lookahead, but must not veto
+            // recovery when both newer pictures are already due.
             if input == last.inputSerial, remaining <= tolerance + advance,
-               interpolating || (scheduledSource && upcoming.hasTarget) { return upcoming }
+               (interpolating && acceptEarlyPair) || (scheduledSource && upcoming.hasTarget) { return upcoming }
         }
-        // Catch one missed pickup at most. After a stall, immediately
-        // resynchronize to mpv instead of replaying the queue late.
-        if input != 0, last.inputSerial == input &+ 2, let interval = last.nominalInterval,
-           let next = frames.last(where: { $0.inputSerial == input &+ 1 }),
+        // Never replay a backlog. At most, show the immediate predecessor
+        // of the newest due frame, and only with a spare refresh.
+        if input != 0, last.inputSerial > input,
+           (2...3).contains(last.inputSerial - input), let interval = last.nominalInterval,
            Double(displayHz) * interval > rate * 1.0011,
-           now - next.timeSeconds < interval * 1.5 / max(0.25, rate) {
-            return next
+           let prior = frames.last(where: { $0.inputSerial == last.inputSerial - 1 }) {
+            let span = interval / max(0.25, rate)
+            let age = now - prior.timeSeconds
+            if prior.inputSerial == input + 1, age < 1.5 * span { return prior }
+
+            // Interpolation offsets audio by one source interval. After a
+            // short stall on a fast source, trade one synthetic slot for
+            // that original, with a hard age limit of 33.3 ms. Require
+            // two refreshes per input, allowing the usual NTSC tolerance.
+            if interpolating, span <= 1.0 / 47, span * Double(displayHz) * 1.0011 >= 2,
+               age < min(2 * span, 1.0 / 30), prior.hasTarget, last.hasTarget,
+               prior.nominalInterval == interval, !prior.redraw, last.follows(prior, rate: rate) {
+                return prior
+            }
         }
         return last
     }

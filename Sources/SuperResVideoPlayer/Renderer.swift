@@ -418,7 +418,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let selection: MPVPlayer.DisplaySelection = settings.mediaID == nil ? .clear : source.frameForDisplay(
             forLoad: settings.sourceEpoch, at: tick, after: lastInputSerial,
             rate: settings.rate, playing: settings.isPlaying,
-            acceptEarlyPair: continuous && cursor.canAdvanceEarly, displayHz: hz, lead: lead)
+            acceptEarlyPair: cursor.canAdvanceEarly, displayHz: hz, lead: lead, continuous: continuous)
         // Hold the last display result while libmpv drains a color
         // transition. Never retag the previous pixels or flash a clear.
         if case .hold = selection { return }
@@ -759,7 +759,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         let span = current.itemTimeSeconds - previous.itemTimeSeconds
         let outcome = motion.opticalFlow.outcome(serial: current.serial)
         if outcome?.status == .cut { frameInterpolator.resetHistory() }
-        let elapsed = DisplayTiming.pairElapsed(at: tick, target: current.itemTimeSeconds, span: span, lead: lead)
+        let elapsed = DisplayTiming.pairElapsed(at: tick, target: current.itemTimeSeconds, span: span,
+                                                lead: lead, clockedFPS: current.frame.hasTarget ? motion.plan.sourceFPS : nil)
         let t = cursor.phase(elapsed: elapsed, span: span, plan: motion.plan,
                              ordinal: previous.frame.inputSerial, ready: outcome?.flow != nil && tick >= bypassUntil)
         guard t < 1 else { return current.texture }

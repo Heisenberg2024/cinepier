@@ -299,7 +299,8 @@ final class MPVPlayer {
     /// Select and decide whether a missing picture means "wait" or "clear"
     /// under the same lock. A future first frame is never a reason to clear.
     func frameForDisplay(forLoad epoch: UInt64, at now: Double, after input: UInt64,
-                         rate: Double, playing: Bool, acceptEarlyPair: Bool, displayHz: Int, lead: Double = 0) -> DisplaySelection {
+                         rate: Double, playing: Bool, acceptEarlyPair: Bool, displayHz: Int,
+                         lead: Double = 0, continuous: Bool = true) -> DisplaySelection {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard epoch == loadEpoch else { return .clear }
@@ -319,8 +320,8 @@ final class MPVPlayer {
         maximumLead = interval > 0 ? min(0.045, interval * 1.75) : 0.045
         timedDrawUntil = timed ? now + 0.25 : 0
         let due = frames.due(at: now, after: input, rate: rate,
-                             interpolating: acceptEarlyPair && receiver != nil && receiveUntil >= now,
-                             displayHz: displayHz, scheduledSource: timed, lead: lead)
+                             interpolating: continuous && receiver != nil && receiveUntil >= now,
+                             acceptEarlyPair: acceptEarlyPair, displayHz: displayHz, scheduledSource: timed, lead: lead)
         if let due { return .show(due) }
         return frames.latest == nil ? .clear : .hold
     }
