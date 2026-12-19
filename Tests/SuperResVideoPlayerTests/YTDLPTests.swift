@@ -13,41 +13,81 @@ final class YTDLPTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let executable = directory.appendingPathComponent("yt-dlp")
-        let marker = directory.appendingPathComponent("child")
+        let marker = executable.appendingPathExtension("child")
         let script = """
         #!/bin/sh
         /bin/sleep 60 &
-        echo "$!" > "\(marker.path)"
+        echo "$!" > "$0.child"
         wait
         """
         try script.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
         let service = YTDLPService(executable: executable)
-        let start = Date()
-        do {
-            _ = try await service.version(timeout: 0.4)
-            XCTFail("Expected a timeout")
-        } catch YTDLPService.Failure.timeout {}
-        XCTAssertLessThan(Date().timeIntervalSince(start), 3)
-        try await checkChildExited(marker)
-        try FileManager.default.removeItem(at: marker)
+        // A cold launch may take longer than the short timeout. Confirm a
+        // live helper before cancelling, then use the same executable to
+        // exercise the timeout path and require a fresh PID file there.
         let task = Task { try await service.version(timeout: 30) }
-        for _ in 0..<100 where !FileManager.default.fileExists(atPath: marker.path) {
+        defer { task.cancel() }
+        for _ in 0..<100 where childPID(marker) == nil {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
+        let child = try XCTUnwrap(childPID(marker), "Fixture never reported a child before cancellation")
+        XCTAssertEqual(kill(child, 0), 0)
         task.cancel()
         do { _ = try await task.value; XCTFail("Must cancel") } catch is CancellationError {}
+        try await checkChildExited(marker)
+        try FileManager.default.removeItem(at: marker)
+
+        let start = ProcessInfo.processInfo.systemUptime
+        do {
+            // Allow the helper to start even on a second cold launch.
+            // The separate startup case retains the 400 ms deadline.
+            _ = try await service.version(timeout: 1.5)
+            XCTFail("Expected a timeout")
+        } catch YTDLPService.Failure.timeout {}
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 3)
         try await checkChildExited(marker)
         try "#!/bin/sh\n/usr/bin/yes x\n".write(to: executable, atomically: false, encoding: .utf8)
         do { _ = try await service.version(timeout: 3); XCTFail("Unbounded stdout") }
         catch YTDLPService.Failure.oversized {}
     }
 
+    func testTimeoutDuringStartupCannotReachLateOutput() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tool = directory.appendingPathComponent("yt-dlp")
+        let script = """
+        #!/bin/sh
+        /bin/sleep 0.55
+        echo late > "$0.late"
+        echo '2026.01.01'
+        """
+        try script.write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        let start = ProcessInfo.processInfo.systemUptime
+        do {
+            _ = try await YTDLPService(executable: tool).version(timeout: 0.4)
+            XCTFail("Expected a timeout during startup")
+        } catch YTDLPService.Failure.timeout {}
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 3)
+        try await Task.sleep(nanoseconds: 650_000_000)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tool.appendingPathExtension("late").path))
+    }
+
+    private func childPID(_ marker: URL) -> pid_t? {
+        guard let raw = try? String(contentsOf: marker, encoding: .utf8),
+              let pid = pid_t(raw.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1 else { return nil }
+        return pid
+    }
+
     private func checkChildExited(_ marker: URL) async throws {
-        let raw = try String(contentsOf: marker, encoding: .utf8)
-        let child = try XCTUnwrap(Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)))
+        let child = try XCTUnwrap(childPID(marker), "Missing helper PID")
         for _ in 0..<50 where kill(child, 0) == 0 { try await Task.sleep(nanoseconds: 10_000_000) }
-        XCTAssertNotEqual(kill(child, 0), 0)
+        let status = kill(child, 0)
+        let code = errno
+        XCTAssertEqual(status, -1)
+        XCTAssertEqual(code, ESRCH)
     }
 
     func testInstalledExtractorWithSyntheticWebsite() async throws {
