@@ -1,4 +1,5 @@
 import Darwin
+import os
 import SwiftUI
 import Combine
 import MetalKit
@@ -535,8 +536,17 @@ extension NetworkPlaybackTests {
               MTLFXSpatialScalerDescriptor.supportsDevice(device) else { throw XCTSkip("Needs MetalFX") }
         let model = try makeModel()
         defer { model.closeMedia(); model.mpv.shutdown() }
-        let frames = GPUFrames()
-        let renderer = Renderer(device: device, playerViewModel: model, observeFrame: { frames.record($0) })
+        let allFrames = GPUFrames(), pqFrames = GPUFrames()
+        // This view draws only on demand. Input serials increase across loads,
+        // but GPU callbacks for the last SDR draw can arrive after nextItem().
+        let pqInputs = OSAllocatedUnfairLock(initialState: (after: UInt64.max, through: UInt64.max))
+        let renderer = Renderer(device: device, playerViewModel: model, observeFrame: { frame in
+            let range = pqInputs.withLock { $0 }
+            if frame.inputSerial > range.after && frame.inputSerial <= range.through {
+                pqFrames.record(frame)
+            }
+            allFrames.record(frame)
+        })
         let view = makeView(device, width: 1600, height: 900)
         view.delegate = renderer
         let sdr = try MediaSource(network: base + "/clip.mp4")
@@ -553,6 +563,7 @@ extension NetworkPlaybackTests {
         model.resolutionMode = .x13
         model.motionMode = .off
         func check(_ engine: PicturePlan.Engine, _ strength: Double, _ width: Int, hdr: Bool = false) async throws {
+            let frames = hdr ? pqFrames : allFrames
             let before = frames.snapshot
             try await waitFor("actual \(model.preset) output, HDR \(hdr)") {
                 renderer.sync(with: model)
@@ -565,7 +576,8 @@ extension NetworkPlaybackTests {
             }
             if hdr {
                 XCTAssertEqual(model.currentPicture?.plan, .original)
-                XCTAssertEqual(frames.snapshot.metalFX + frames.snapshot.warp, before.metalFX + before.warp)
+                let pq = pqFrames.snapshot
+                XCTAssertEqual(pq.metalFX + pq.warp, 0)
                 XCTAssertNotNil(model.videoExportRestriction)
             }
         }
@@ -583,13 +595,22 @@ extension NetworkPlaybackTests {
         XCTAssertGreaterThan(model.mpv.playbackTime, startTime)
         model.selectPreset(.balanced)
         try await check(.neural, 0.75, 1280)
+        let lastSDR = try XCTUnwrap(model.mpv.latestFrame?.inputSerial)
+        pqInputs.withLock { $0.after = lastSDR }
         model.nextItem()
         try await check(.off, 0, 640, hdr: true)
         XCTAssertEqual(model.preset, .balanced)
+        let lastPQ = try XCTUnwrap(model.mpv.latestFrame?.inputSerial)
+        XCTAssertGreaterThan(lastPQ, lastSDR)
+        pqInputs.withLock { $0.through = lastPQ }
         model.nextItem()
         try await check(.neural, 0.75, 1280)
         XCTAssertEqual(model.preset, .balanced)
-        XCTAssertEqual(frames.snapshot.errors, 0)
+        // Recheck all PQ callbacks observed by the time SDR output resumes.
+        let pq = pqFrames.snapshot
+        XCTAssertGreaterThanOrEqual(pq.inputs, 2)
+        XCTAssertEqual(pq.metalFX + pq.warp, 0)
+        XCTAssertEqual(allFrames.snapshot.errors, 0)
     }
 
     func testNetworkHDRBypassesEnhancementIncludingFirstPicture() async throws {
