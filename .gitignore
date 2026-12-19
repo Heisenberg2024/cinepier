@@ -1,4 +1,5 @@
 # Build products
+__pycache__/
 .build/
 dist/
 *.app

@@ -28,6 +28,10 @@ export PKG_CONFIG_PATH="/opt/homebrew/opt/libarchive/lib/pkgconfig${PKG_CONFIG_P
 # multi-GB build products from being uploaded to iCloud.
 SCRATCH="${TMPDIR:-/tmp}"
 SCRATCH="${SCRATCH%/}/SuperResVideoPlayer-build"   # TMPDIR ends in "/" on macOS
+if [ -L "$SCRATCH" ]; then
+  echo "Refusing to build through a linked scratch directory" >&2
+  exit 1
+fi
 mkdir -p "$SCRATCH"
 
 swift build --scratch-path "$SCRATCH" -Xswiftc -gnone "$@"
@@ -49,8 +53,9 @@ cp "$BIN" "$APP/Contents/MacOS/SuperResVideoPlayer"
 cp Info.plist "$APP/Contents/Info.plist"
 
 # Optional standalone conversion tools for local testing without Homebrew.
-# Preserve helpers from the persistent testing app on subsequent rebuilds.
-HELPERS_DIR="${SRV_HELPERS_DIR:-${SRV_APP_OUTPUT:-}/Contents/Helpers}"
+# Only accept an explicitly selected pair. Never re-sign binaries
+# discovered in a previous app or inherit unrelated release resources.
+HELPERS_DIR="${SRV_HELPERS_DIR:-}"
 if [ -n "${SRV_HELPERS_DIR:-}" ] && [ ! -d "$HELPERS_DIR" ]; then
   echo "Missing SRV_HELPERS_DIR: $HELPERS_DIR" >&2
   exit 1
@@ -58,7 +63,7 @@ fi
 if [ -d "$HELPERS_DIR" ]; then
   mkdir -p "$APP/Contents/Helpers"
   for helper in ffmpeg ffprobe; do
-    if [ ! -x "$HELPERS_DIR/$helper" ]; then
+    if [ -L "$HELPERS_DIR/$helper" ] || [ ! -f "$HELPERS_DIR/$helper" ] || [ ! -x "$HELPERS_DIR/$helper" ]; then
       echo "Missing executable helper: $HELPERS_DIR/$helper" >&2
       exit 1
     fi
@@ -88,12 +93,11 @@ fi
 # *some* stable code identity.
 codesign --force --sign - "$APP"
 
-codesign --verify --deep "$APP"
+codesign --verify --deep --strict "$APP"
 
 # Optionally publish the signed testing app to a persistent destination.
 if [ -n "${SRV_APP_OUTPUT:-}" ] && [ "$SRV_APP_OUTPUT" != "$APP" ]; then
-  mkdir -p "$(dirname "$SRV_APP_OUTPUT")"
-  ditto --norsrc "$APP" "$SRV_APP_OUTPUT"
+  python3 -B script/verify_dist.py "$APP" --stage-development "$SRV_APP_OUTPUT"
   APP="$SRV_APP_OUTPUT"
 fi
 

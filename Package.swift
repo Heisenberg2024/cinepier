@@ -13,6 +13,21 @@ let infoPlistPath = URL(fileURLWithPath: #filePath)
     .appendingPathComponent("Info.plist")
     .path
 
+// A private runtime keeps the compiler, XCTest and distribution on the
+// same libmpv build without switching any Homebrew links on this Mac.
+let runtime = ProcessInfo.processInfo.environment["SRV_PLAYBACK_PREFIX"]
+if let runtime {
+    guard runtime.hasPrefix("/"), ["include/mpv/client.h", "include/mpv/render.h", "libmpv.dylib",
+                                  "Frameworks", "Helpers/ffmpeg", "Helpers/ffprobe"].allSatisfy({
+        FileManager.default.fileExists(atPath: runtime + "/" + $0)
+    }) else { fatalError("Invalid SRV_PLAYBACK_PREFIX. Use an absolute path from script/prepare_runtime.py.") }
+}
+let mpvHeaders = runtime.map { ["-Xcc", "-I\($0)/include"] }
+    ?? ["-Xcc", "-I/opt/homebrew/include", "-Xcc", "-I/usr/local/include"]
+let mpvSearch = runtime.map { ["-L\($0)"] } ?? ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
+// The test product also inherits the executable target's runpath.
+let mpvLibraries = mpvSearch + (runtime.map { ["-Xlinker", "-rpath", "-Xlinker", "\($0)/Frameworks"] } ?? [])
+
 let package = Package(
     name: "SuperResVideoPlayer",
     platforms: [
@@ -30,7 +45,7 @@ let package = Package(
         .systemLibrary(
             name: "Cmpv",
             path: "Sources/Cmpv",
-            pkgConfig: "mpv",
+            pkgConfig: runtime == nil ? "mpv" : nil,
             providers: [.brew(["mpv"])]
         ),
         // Dependency-free library holding the pure logic (subtitle grouping,
@@ -71,17 +86,11 @@ let package = Package(
                 // Fallback header search paths for libmpv when pkg-config
                 // isn't installed (SwiftPM then can't resolve mpv.pc).
                 // Harmless if the directories don't exist.
-                .unsafeFlags([
-                    "-Xcc", "-I/opt/homebrew/include",   // Homebrew, Apple Silicon
-                    "-Xcc", "-I/usr/local/include"       // Homebrew, Intel
-                ])
+                .unsafeFlags(mpvHeaders)
             ],
             linkerSettings: [
                 // Fallback library search paths, same reason as above.
-                .unsafeFlags([
-                    "-L/opt/homebrew/lib",
-                    "-L/usr/local/lib"
-                ]),
+                .unsafeFlags(mpvLibraries),
                 // Embeds Info.plist (at the package root) into the binary's
                 // __TEXT,__info_plist section. Plain SPM executables don't
                 // get an Info.plist the way an .app bundle does, but the
@@ -108,9 +117,9 @@ let package = Package(
             // pkg-config may miss keg-only transitive deps such as libarchive.
             swiftSettings: [
                 .swiftLanguageMode(.v5),
-                .unsafeFlags(["-Xcc", "-I/opt/homebrew/include", "-Xcc", "-I/usr/local/include"])
+                .unsafeFlags(mpvHeaders)
             ],
-            linkerSettings: [.unsafeFlags(["-L/opt/homebrew/lib", "-L/usr/local/lib"])]
+            linkerSettings: [.unsafeFlags(mpvSearch)]
         )
     ]
 )

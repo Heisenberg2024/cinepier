@@ -25,10 +25,21 @@ Project and source locations:
 - Homebrew build recipes: https://github.com/Homebrew/homebrew-core
 - SuperResVideoPlayer source: https://github.com/ken8303/SuperResVideoPlayer
 
-The installed formula versions, declared licenses, source URLs, and source
-checksums or Git revisions appear in
-`Contents/Resources/Licenses/Homebrew-Formulae.tsv`. License and notice files
-installed by those formulae are included beside the manifest when available.
+The build uses installed kegs or, when selected, Homebrew's arm64 Tahoe
+bottles. The app carries these records under `Contents/Resources/Licenses/`.
+
+- `Homebrew-Formulae.tsv` records the version, declared license, homepage,
+  source URL, source checksum or revision, recipe hash and, for downloaded
+  bottles, the archive hash.
+- `Homebrew/<formula>-<version>/` contains the keg's build recipe as
+  `formula.rb.txt` and the license, notice and author files supplied at the
+  top of that keg. The primary mpv and FFmpeg license files also have
+  named copies beside the manifest.
+- `Runtime-Files.tsv` maps the relocated playback libraries, helpers,
+  recipes and accompanying notices to the exact formula version and
+  records SHA-256 for each file. `MachO-Minimums.tsv` lists the minimum
+  macOS version declared by each shipped image.
+
 Anyone publishing a binary release must also make the complete corresponding
 source for the exact distributed
 build available as required by the applicable licenses. Upstream download
@@ -38,7 +49,7 @@ state, so release source archives should be published alongside the binary.
 ## Optional website resolver
 
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) is a separately installed executable.
-It and its optional JavaScript runtime are excluded from the app and ZIP.
+It and its optional JavaScript runtime are excluded from the app, ZIP and DMG.
 The app invokes the selected executable for website playback or version
 checks. Users manage installation and updates themselves. See the
 [yt-dlp licensing information](https://github.com/yt-dlp/yt-dlp#license)
