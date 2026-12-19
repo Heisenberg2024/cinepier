@@ -138,10 +138,12 @@ struct PlaylistPanel: View {
                 Divider()
                 Button("Remove", systemImage: "minus.circle", role: .destructive) { model.removeItem(item.id) }
             } label: {
-                Image(systemName: "ellipsis").frame(width: 26, height: 26).contentShape(Rectangle())
+                Label("Manage \(item.label)", systemImage: "ellipsis")
+                    .labelStyle(.iconOnly)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
             }
             .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize()
-            .accessibilityLabel("Manage \(item.label)")
         }
         .padding(.horizontal, 9).padding(.vertical, 6)
         .background(active ? Color.accentColor.opacity(0.18) : .clear, in: .rect(cornerRadius: 10))
