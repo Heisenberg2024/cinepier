@@ -6,7 +6,7 @@ import XCTest
 /// Opt-in only. Copy a single row of the app's own drawable before
 /// presentation, and publish it only for a nonzero presentation timestamp.
 /// This measures output to the compositor, not panel luminance.
-private final class ColorProbe: @unchecked Sendable {
+final class ColorProbe: @unchecked Sendable {
     struct Sample {
         let generation: UInt64
         let snapshot: SurfaceColorState.Snapshot
@@ -232,6 +232,38 @@ extension NetworkPlaybackTests {
                 XCTAssertEqual(try XCTUnwrap(probe.sample).gray[4], 1, accuracy: 0.002)
                 XCTAssertFalse(model.isPlaying)
                 XCTAssertEqual(model.mpv.latestFrame?.inputSerial, frame.inputSerial)
+                // Use a private center. Only the manual study observes the
+                // Mac actually sleeping. Test both orders and delayed UI work.
+                let events = NotificationCenter()
+                view.observePower(using: events)
+                for systemFirst in [true, false] {
+                    let old = try XCTUnwrap(view.colorState.snapshot)
+                    events.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+                    events.post(name: NSWorkspace.willSleepNotification, object: nil)
+                    events.post(name: systemFirst ? NSWorkspace.didWakeNotification : NSWorkspace.screensDidWakeNotification,
+                                object: nil)
+                    // A SwiftUI move can temporarily take the same view out
+                    // of the window between the two wake notifications.
+                    panel.contentView = nil
+                    panel.contentView = view
+                    view.requestColorUpdate()
+                    try await Task.sleep(for: .milliseconds(150))
+                    XCTAssertNil(view.colorState.snapshot)
+                    view.didPresent(old, generation: frame.generation)
+                    XCTAssertNil(model.actualOutput)
+                    let resume = CACurrentMediaTime()
+                    events.post(name: systemFirst ? NSWorkspace.screensDidWakeNotification : NSWorkspace.didWakeNotification,
+                                object: nil)
+                    try await waitFor("new paused presentation after both wake events") {
+                        guard let sample = probe.sample else { return false }
+                        return sample.presented > resume && sample.snapshot.visibilityID != old.visibilityID &&
+                            view.colorState.isCurrent(sample.snapshot) && sample.snapshot.color == model.actualOutput
+                    }
+                    XCTAssertEqual(model.mpv.latestFrame?.inputSerial, frame.inputSerial)
+                    XCTAssertFalse(model.isPlaying)
+                    XCTAssertEqual(try XCTUnwrap(probe.sample).gray[4], 1, accuracy: 0.002)
+                }
+                view.observePower(using: NSWorkspace.shared.notificationCenter)
                 model.hdrPreference = .auto
             }
         }

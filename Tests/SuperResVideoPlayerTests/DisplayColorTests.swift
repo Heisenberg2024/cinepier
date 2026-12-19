@@ -85,6 +85,48 @@ final class DisplayColorTests: XCTestCase {
         XCTAssertNotEqual(try XCTUnwrap(state.snapshot).visibilityID, transient.visibilityID)
     }
 
+    @MainActor
+    func testPowerTransitionsImmediatelyRetireSameDisplayAndRejectLateCallbacks() throws {
+        _ = NSApplication.shared
+        let events = NotificationCenter()
+        let view = VideoSurface(frame: NSRect(x: 0, y: 0, width: 64, height: 64),
+                                device: try XCTUnwrap(MTLCreateSystemDefaultDevice()))
+        view.isPaused = true
+        let panel = NSPanel(contentRect: view.frame, styleMask: [.nonactivatingPanel],
+                            backing: .buffered, defer: true)
+        panel.isReleasedWhenClosed = false
+        panel.contentView = view
+        view.observePower(using: events)
+        defer { panel.close() }
+        let state = view.colorState
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification,
+                     NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            state.replace(.sdr, screen: 22) {}
+            let old = try XCTUnwrap(state.snapshot)
+            events.post(name: name, object: nil)
+            XCTAssertNil(state.snapshot, "\(name)")
+            XCTAssertFalse(state.record(old, generation: 4, time: 12), "\(name)")
+            state.replace(.sdr, screen: 22) {}
+            XCTAssertNotEqual(try XCTUnwrap(state.snapshot).visibilityID, old.visibilityID)
+        }
+        // While detached from the window (but still owned by SwiftUI)
+        // the view must observe the second half of a power transition.
+        events.post(name: NSWorkspace.willSleepNotification, object: nil)
+        panel.contentView = nil
+        state.replace(.sdr, screen: 22) {}
+        events.post(name: NSWorkspace.didWakeNotification, object: nil)
+        XCTAssertNil(state.snapshot)
+        panel.contentView = view
+        state.replace(.sdr, screen: 22) {}
+        events.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        XCTAssertNil(state.snapshot)
+        view.detach()
+        state.replace(.sdr, screen: 22) {}
+        let detached = state.snapshot
+        events.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        XCTAssertEqual(state.snapshot, detached)
+    }
+
     func testRetiredLayerCannotReportAnOldPresentation() throws {
         let state = SurfaceColorState()
         let a = DisplayColor.resolve(source: pq, highPrecision: true, preference: .auto, potential: 16, current: 3)

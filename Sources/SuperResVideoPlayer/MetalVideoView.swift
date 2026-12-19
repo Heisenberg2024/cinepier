@@ -84,7 +84,9 @@ final class VideoSurface: MTKView {
     private var screenHz = 0
     private var sourceSize: PixelSize?
     private var headroomTimer: Timer?
-    private var wakeObserver: NSObjectProtocol?
+    private var powerObservers: [(NotificationCenter, NSObjectProtocol)] = []
+    private var screenSleeping = false
+    private var systemSleeping = false
     weak var renderer: Renderer?
     weak var model: PlayerViewModel?
     private var previewKey = OriginalKey()
@@ -93,7 +95,7 @@ final class VideoSurface: MTKView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        removeObservers()
+        removeWindowObservers()
         guard let window else { return }
         model?.attachDisplay(colorState)
         if model != nil {
@@ -127,10 +129,44 @@ final class VideoSurface: MTKView {
                 [weak self] _ in self?.publishDisplay()
             })
         }
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.publishDisplay() }
+        // A view can be temporarily unparented between power events.
+        // Its power subscription lives until SwiftUI dismantles the view.
+        if powerObservers.isEmpty { observePower(using: NSWorkspace.shared.notificationCenter) }
         publishDisplay()
+    }
+
+    /// Screen blanking and system sleep can overlap. A pending SwiftUI
+    /// refresh must not reopen the surface between the two wake events.
+    func observePower(using center: NotificationCenter) {
+        powerObservers.forEach { $0.0.removeObserver($0.1) }
+        screenSleeping = false
+        systemSleeping = false
+        let events = [NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification,
+                      NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification]
+        powerObservers = events.map { name in
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                switch name {
+                case NSWorkspace.screensDidSleepNotification: self.screenSleeping = true
+                case NSWorkspace.screensDidWakeNotification: self.screenSleeping = false
+                case NSWorkspace.willSleepNotification: self.systemSleeping = true
+                case NSWorkspace.didWakeNotification: self.systemSleeping = false
+                default: return
+                }
+                // Invalidate synchronously, even if the same panel, format
+                // and headroom return or we missed the preceding sleep.
+                self.suspendPresentation()
+                if !self.screenSleeping && !self.systemSleeping { self.publishDisplay() }
+            }
+            return (center, token)
+        }
+    }
+
+    private func suspendPresentation() {
+        headroomTimer?.invalidate()
+        headroomTimer = nil
+        if colorState.snapshot != nil { colorState.invalidate() }
+        model?.updateOutput(nil, on: colorState)
     }
 
     /// Defer layer changes outside SwiftUI's update and AppKit's layout
@@ -151,13 +187,8 @@ final class VideoSurface: MTKView {
         // drawable. Retire its snapshot without stopping mpv's audio clock.
         // The next visibility notification re-reads the current screen,
         // precision and source before allowing draw work again.
-        guard window.occlusionState.contains(.visible) else {
-            headroomTimer?.invalidate()
-            headroomTimer = nil
-            if colorState.snapshot != nil {
-                colorState.invalidate()
-            }
-            model.updateOutput(nil, on: colorState)
+        guard !screenSleeping, !systemSleeping, window.occlusionState.contains(.visible) else {
+            suspendPresentation()
             return
         }
         let screen = window.screen
@@ -271,19 +302,15 @@ final class VideoSurface: MTKView {
     }
 
     func detach() {
-        removeObservers()
+        removeWindowObservers()
+        powerObservers.forEach { $0.0.removeObserver($0.1) }
+        powerObservers.removeAll()
         renderer = nil
         model = nil
     }
 
-    private func removeObservers() {
-        colorState.invalidate()
-        headroomTimer?.invalidate()
-        headroomTimer = nil
-        if let wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
-            self.wakeObserver = nil
-        }
+    private func removeWindowObservers() {
+        suspendPresentation()
         endPreview()
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
@@ -295,7 +322,7 @@ final class VideoSurface: MTKView {
 
     deinit {
         headroomTimer?.invalidate()
-        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        powerObservers.forEach { $0.0.removeObserver($0.1) }
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         notifications.forEach { NotificationCenter.default.removeObserver($0) }
     }
