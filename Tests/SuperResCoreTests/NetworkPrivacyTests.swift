@@ -58,6 +58,38 @@ final class NetworkPrivacyTests: XCTestCase {
         XCTAssertTrue(PlaybackHistory(store: store).entries.isEmpty)
     }
 
+    func testHistoryRecognizesMacOSFileAliasesWithoutChangingActualPaths() throws {
+        let store = try temporaryStore()
+        var history = PlaybackHistory(store: store)
+        let first = try MediaSource(file: URL(fileURLWithPath: "/private/tmp/space 100%.mp4"))
+        let second = try MediaSource(file: URL(fileURLWithPath: "/tmp/space 100%.mp4"))
+        history.opened(first)
+        history.save(first, position: 17, duration: 30)
+        XCTAssertEqual(history.resume(second, duration: 30), 17)
+        history.opened(second)
+        XCTAssertEqual(history.entries.count, 1)
+        XCTAssertEqual(history.entries.first?.source, second)
+        XCTAssertEqual(PlaybackHistory(store: store).resume(first, duration: 30), 17)
+        XCTAssertEqual(first.playbackArgument, "/private/tmp/space 100%.mp4")
+        XCTAssertEqual(second.playbackArgument, "/tmp/space 100%.mp4")
+        history.remove(first)
+        XCTAssertTrue(history.entries.isEmpty)
+
+        for path in ["/private/tmpother/a.mov", "/tmpother/a.mov", "/private/other/a.mov", "/other/a.mov"] {
+            history.opened(try MediaSource(file: URL(fileURLWithPath: path)))
+        }
+        XCTAssertEqual(history.entries.count, 4)
+    }
+
+    func testOldHistoryWithTwoFileAliasesKeepsOnlyTheNewestPosition() throws {
+        let store = try temporaryStore()
+        let data = Data(#"[{"url":"file:///tmp/example.mp4","kind":"localFile","position":8},{"url":"file:///private/tmp/example.mp4","kind":"localFile","position":15}]"#.utf8)
+        store.set(data, forKey: "recentPlayback.v1")
+        let history = PlaybackHistory(store: store)
+        XCTAssertEqual(history.entries.count, 1)
+        XCTAssertEqual(history.entries.first?.position, 8)
+    }
+
     private func temporaryStore() throws -> UserDefaults {
         let suite = "srv-history-\(UUID().uuidString)"
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))

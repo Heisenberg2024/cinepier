@@ -403,7 +403,8 @@ def main():
     elif args[:1] == ["--auto-soak"]:
         auto_height = 1080
         args[0] = "--soak"
-    player = args == ["--player-window"]
+    player = args in (["--player-window"], ["--player-window-hud"], ["--player-window-queue"])
+    overlays = args[0].removeprefix("--player-window-") if player and args[0] != "--player-window" else "off"
     if player:
         auto_height, auto_rate = 2160, 60
     fullscreen = args == ["--fullscreen"]
@@ -481,6 +482,8 @@ def main():
                 env["SRV_COLOR_DISPLAYS"] = "fullscreen" if color_fullscreen else "window"
             if displays:
                 env["SRV_WINDOW_TEST"] = "player" if player else "fullscreen" if fullscreen else "window"
+            if player:
+                env["SRV_TEST_OVERLAYS"] = overlays
             if motion_load:
                 env["SRV_MOTION_LOAD"] = "1"
             if soak:

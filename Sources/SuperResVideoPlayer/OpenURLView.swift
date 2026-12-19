@@ -41,6 +41,10 @@ struct OpenURLView: View {
         VStack(alignment: .leading, spacing: 16) {
             Label("Open URL", systemImage: "link")
                 .font(.title2.weight(.semibold))
+            if model.confirmingBrowserLink {
+                Label("An external app sent this link. Check the address before playing or adding it.", systemImage: "hand.raised")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             HStack {
                 TextField("https://example.org/video.mp4", text: $address)
                     .textFieldStyle(.roundedBorder)
@@ -128,38 +132,42 @@ struct OpenURLView: View {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
+                if model.mediaSource != nil {
+                    Button(valid?.source.kind == .websiteURL ? "Queue with yt-dlp" : "Add to Playlist") {
+                        if let valid { submit(valid, appending: true) }
+                    }
+                    .disabled(!canSubmit(valid))
+                    .help("Keep playing the current video. Websites are resolved when their turn comes.")
+                }
                 Button(valid?.source.kind == .websiteURL ? "Resolve & Play with yt-dlp" : "Play") {
-                    guard let valid else { return }
-                    dismiss()
-                    model.load(valid.source, headers: valid.headers, remember: remember,
-                               extractor: valid.source.kind == .websiteURL ? executable : nil, network: network)
+                    if let valid { submit(valid, appending: false) }
                 }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
-                .disabled(valid == nil || (valid?.source.kind == .websiteURL && executable == nil) || model.isExportingVideo)
+                .disabled(!canSubmit(valid))
             }
         }
         .padding(24)
         .frame(width: 560)
         .fixedSize(horizontal: false, vertical: true)
         .onAppear {
-            if let page = model.pendingWebsite {
+            if let page = model.pendingAddress {
                 address = page.playbackArgument
-                mode = .website
-                model.pendingWebsite = nil
+                mode = page.kind == .websiteURL ? .website : .direct
             }
             focused = true
         }
         .onChange(of: address) { old, new in
             guard old != new else { return }
             let source = try? MediaSource(network: new, mode: mode)
-            remember = source.map { candidate in
-                model.recent.contains { $0.source.originalURL == candidate.originalURL }
-            } ?? false
-            guard let previous = try? MediaSource(network: old, mode: mode) else { return }
-            let url = previous.originalURL
-            if url.host != source?.originalURL.host || url.port != source?.originalURL.port ||
-                url.scheme != source?.originalURL.scheme {
+            remember = !model.confirmingBrowserLink && model.recent.contains {
+                $0.source.originalURL == source?.originalURL
+            }
+            // Never transfer custom headers between origins, including
+            // changes passing through an empty or temporarily invalid field.
+            let url = (try? MediaSource(network: old, mode: mode))?.originalURL
+            if url == nil || url?.host != source?.originalURL.host || url?.port != source?.originalURL.port ||
+                url?.scheme != source?.originalURL.scheme {
                 userAgent = ""
                 referer = ""
                 custom = ""
@@ -172,6 +180,23 @@ struct OpenURLView: View {
             executable = url
         }
         .onDisappear { checkTask?.cancel() }
+    }
+
+    private func canSubmit(_ request: Request?) -> Bool {
+        guard let request, !model.isExportingVideo else { return false }
+        return request.source.kind != .websiteURL || executable != nil
+    }
+
+    private func submit(_ request: Request, appending: Bool) {
+        guard canSubmit(request) else { return }
+        let tool = request.source.kind == .websiteURL ? executable : nil
+        let save = remember && request.eligibleForHistory && !model.privatePlayback
+        dismiss()
+        if appending {
+            model.enqueue(request.source, headers: request.headers, remember: save, extractor: tool, network: network)
+        } else {
+            model.load(request.source, headers: request.headers, remember: save, extractor: tool, network: network)
+        }
     }
 
     private var websiteOptions: some View {

@@ -1,447 +1,233 @@
-import SwiftUI
 import AppKit
-import UniformTypeIdentifiers
+import SwiftUI
 import SuperResCore
 
-struct ContentView: View {
-    /// Owned by the App scene so the menu-bar commands can drive playback
-    /// with keyboard shortcuts.
-    @ObservedObject var playerViewModel: PlayerViewModel
+/// Only transitions between visible and hidden redraw the player. Movement
+/// updates a deadline without creating a new task for each mouse event.
+@MainActor
+final class ControlsVisibility: ObservableObject {
+    @Published private(set) var visible = true
+    private let delay: Duration
+    private var pinned = true
+    private var deadline = ContinuousClock.now
+    private var timer: Task<Void, Never>?
 
-    /// Highlights the video area while a file is dragged over it.
+    init(delay: Duration = .milliseconds(2700)) { self.delay = delay }
+
+    func reveal() {
+        if !visible { visible = true }
+        guard !pinned else { return }
+        deadline = .now + delay
+        guard timer == nil else { return }
+        timer = Task { [weak self] in
+            while let next = self?.deadline {
+                do { try await Task.sleep(until: next, clock: .continuous) } catch { return }
+                guard !Task.isCancelled, let self, !self.pinned else { return }
+                if self.deadline > .now { continue }
+                self.visible = false
+                self.timer = nil
+                return
+            }
+        }
+    }
+
+    func pin(_ value: Bool) {
+        pinned = value
+        if value { stop() }
+        reveal()
+    }
+
+    func stop() {
+        timer?.cancel()
+        timer = nil
+    }
+}
+
+struct ContentView: View {
+    @ObservedObject var playerViewModel: PlayerViewModel
+    @StateObject private var controls = ControlsVisibility()
+    @State private var overBar = false
+    @State private var panel: PlaybackPanel?
     @State private var isDropTargeted = false
 
-    // Auto-hiding controls (full screen only).
-    @State private var isFullScreen = false
-    @State private var controlsVisible = true
-    @State private var showFrameTiming = false
-    @State private var hideControlsTask: Task<Void, Never>?
+    private var model: PlayerViewModel { playerViewModel }
+    private var pinControls: Bool {
+        !model.isPlaying || overBar || panel != nil || model.showingQueue ||
+        model.showingOpenURL || model.isScrubbing || model.isExportingVideo ||
+        model.isGeneratingSubtitles || model.playbackErrorMessage != nil
+    }
 
     var body: some View {
-        // One structure for both layouts, on purpose.
-        //
-        // This used to be `if isFullScreen { ZStack } else { VStack }`, which
-        // SwiftUI treats as two unrelated view trees: toggling full screen
-        // tore down the whole video subtree and built a fresh MTKView. That
-        // meant a visible reset on every transition, the display layer losing
-        // its colour-space tag, and (before RendererStore) a duplicated set
-        // of Metal resources.
-        //
-        // Keeping `videoArea` as the first child of the same VStack inside
-        // the same ZStack preserves its identity, so the transition only
-        // changes where the controls sit — not what the video view *is*.
-        ZStack(alignment: .bottom) {
-            VStack(spacing: 0) {
-                videoArea
-                // In full screen the bar is overlaid instead, so it can fade
-                // out and leave full-frame video.
-                if !isFullScreen {
-                    controlsBar
-                }
-            }
-            if isFullScreen {
-                controlsBar
-                    .opacity(controlsVisible ? 1 : 0)
-                    .allowsHitTesting(controlsVisible)
-            }
-        }
-        .frame(minWidth: isFullScreen ? nil : 720,
-               // Keep every desktop control visible. When space gets tight,
-               // the flexible video area shrinks to its 360-point minimum;
-               // the settings panel itself is never clipped or scrolled.
-               minHeight: isFullScreen ? nil : 860)
-        .navigationTitle(playerViewModel.videoTitle)
-        .sheet(isPresented: $playerViewModel.showingOpenURL) {
-            OpenURLView(model: playerViewModel)
-        }
-        .onDisappear { playerViewModel.closeMedia() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-            playerViewModel.closeMedia()
-        }
-        // Opening a video from Finder ("Open With", or dropping it on the
-        // Dock icon) delivers the file here — without this the app would
-        // launch but never load the file, since Info.plist advertises
-        // CFBundleDocumentTypes.
-        .onOpenURL { url in
-            guard url.isFileURL else { return }
-            playerViewModel.load(url: url)
-        }
-        // Track full-screen state so the layout and auto-hide follow it.
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { _ in
-            isFullScreen = true
-            showControlsTemporarily()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in
-            isFullScreen = false
-            hideControlsTask?.cancel()
-            controlsVisible = true
-        }
-        .onChange(of: playerViewModel.translationTargetIdentifier) { _, _ in
-            playerViewModel.startSubtitleTranslation()
-        }
-        .onChange(of: playerViewModel.subtitleLanguage) { _, _ in
-            // Start the (one-time) speech model download as soon as a
-            // not-yet-installed language is picked.
-            playerViewModel.ensureSpeechModelDownloaded()
-        }
-        .onChange(of: playerViewModel.subtitleCues) { _, _ in
-            // Newly generated cues: retranslate if a target is active.
-            playerViewModel.startSubtitleTranslation()
-        }
-    }
-
-    private var videoArea: some View {
-        ZStack(alignment: .bottom) {
-            MetalVideoView(playerViewModel: playerViewModel)
-                .background(Color.black)
-                .overlay { ComparisonOverlay(model: playerViewModel) }
-                .overlay {
-                    if isDropTargeted {
-                        RoundedRectangle(cornerRadius: 8)
-                            .strokeBorder(Color.accentColor, lineWidth: 4)
-                            .background(Color.accentColor.opacity(0.12))
-                            .allowsHitTesting(false)
-                    }
-                }
-
-            SubtitleOverlayView(
-                viewModel: playerViewModel,
-                bottomPadding: isFullScreen && controlsVisible ? 140 : 24)
-        }
-        .frame(minWidth: 640, minHeight: 360)
-        // Right-click the picture for the full settings menu — the only
-        // always-reachable settings surface in full screen once the
-        // controls bar has auto-hidden.
-        .contextMenu {
-            SettingsMenuContent(viewModel: playerViewModel)
-        }
-        // Any mouse movement over the picture reveals the controls again.
-        .onContinuousHover { phase in
-            if case .active = phase { showControlsTemporarily() }
-        }
-        // Drag a video file straight onto the picture to open it.
-        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-            guard let provider = providers.first else { return false }
-            let token = playerViewModel.beginFileDrop()
-            _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                guard let url, url.isFileURL else { return }
-                Task { @MainActor in
-                    playerViewModel.finishFileDrop(url, token: token)
-                }
-            }
-            return true
-        }
-    }
-
-    private var controlsBar: some View {
-        controls
-            .frame(maxWidth: .infinity)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding()
-            .background(.regularMaterial)
-            // Keep the bar alive while the pointer is over it — otherwise
-            // the auto-hide timer fires mid-interaction (e.g. while dragging
-            // the volume slider in full screen) and the controls vanish.
+        // The Metal view keeps its identity, size and layer color space across
+        // window, fullscreen, overlay, playlist and preference transitions.
+        MetalVideoView(playerViewModel: model)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(.black)
+            .overlay { ComparisonOverlay(model: model) }
+            .contextMenu { SettingsMenuContent(viewModel: model) }
+            .overlay { overlays }
+            .frame(minWidth: 720, minHeight: 430)
             .onContinuousHover { phase in
-                switch phase {
-                case .active:
-                    hideControlsTask?.cancel()
-                    if !controlsVisible {
-                        withAnimation(.easeOut(duration: 0.2)) { controlsVisible = true }
-                    }
-                case .ended:
-                    showControlsTemporarily()   // restart the countdown on exit
+                if case .active = phase { controls.reveal() }
+            }
+            .onChange(of: pinControls, initial: true) { _, pinned in controls.pin(pinned) }
+            .onChange(of: model.mediaSource?.id) { _, _ in
+                controls.reveal()
+                if model.mediaSource == nil { overBar = false; panel = nil }
+            }
+            .onChange(of: model.showingQueue) { _, visible in
+                if visible { panel = nil; overBar = false }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { _ in
+                controls.reveal()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in
+                controls.reveal()
+            }
+            .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+                model.receiveDrop(providers, appending: model.showingQueue)
+            }
+            .overlay {
+                if isDropTargeted {
+                    RoundedRectangle(cornerRadius: 14)
+                        .strokeBorder(.tint, lineWidth: 4)
+                        .background(Color.accentColor.opacity(0.12))
+                        .allowsHitTesting(false)
                 }
             }
+            .navigationTitle(model.mediaSource == nil ? "SuperRes Video Player" : model.videoTitle)
+            .sheet(isPresented: $playerViewModel.showingOpenURL) { OpenURLView(model: model) }
+            .alert("Unable to Open", isPresented: Binding(
+                get: { model.externalError != nil }, set: { if !$0 { model.externalError = nil } }
+            )) {
+                Button("OK") { model.externalError = nil }
+            } message: { Text(model.externalError ?? "") }
+            .onDisappear {
+                controls.stop()
+                model.closeMedia()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                model.closeMedia()
+            }
+            .onChange(of: model.translationTargetIdentifier) { _, _ in model.startSubtitleTranslation() }
+            .onChange(of: model.subtitleLanguage) { _, _ in model.ensureSpeechModelDownloaded() }
+            .onChange(of: model.subtitleCues) { _, _ in model.startSubtitleTranslation() }
     }
 
-    /// Shows the controls and (in full screen) schedules them to fade out
-    /// after a few seconds of no mouse movement.
-    private func showControlsTemporarily() {
-        hideControlsTask?.cancel()
-        if !controlsVisible {
-            withAnimation(.easeOut(duration: 0.2)) { controlsVisible = true }
-        }
-        guard isFullScreen else { return }
-        hideControlsTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(3))
-            guard !Task.isCancelled, isFullScreen else { return }
-            withAnimation(.easeOut(duration: 0.4)) { controlsVisible = false }
-            NSCursor.setHiddenUntilMouseMoves(true)
-        }
-    }
-
-    private var controls: some View {
-        VStack(spacing: 10) {
-            HStack {
-                Text(playerViewModel.videoTitle)
-                    .font(.headline)
-                    .lineLimit(1)
-                Spacer()
-                if playerViewModel.isExportingVideo {
-                    Button("Cancel Export") {
-                        playerViewModel.cancelVideoExport()
-                    }
+    private var overlays: some View {
+        GeometryReader { geometry in
+            let wide = geometry.size.width >= 1080
+            let inset: CGFloat = model.showingQueue && wide ? 344 : 0
+            let showControls = controls.visible && (wide || !model.showingQueue)
+            ZStack(alignment: .bottom) {
+                if model.mediaSource == nil {
+                    WelcomeView(model: model)
+                        .padding(.trailing, inset)
                 } else {
-                    Button("Test 10s") {
-                        playerViewModel.exportEnhancedVideo(durationLimit: 10)
+                    if !model.embeddedSubtitleText.isEmpty || (model.subtitlesEnabled && !model.displayedSubtitleCues.isEmpty) {
+                        SubtitleOverlayView(viewModel: model, bottomPadding: showControls ? 156 : 26)
+                            .padding(.trailing, inset)
                     }
-                    .disabled(playerViewModel.videoExportRestriction != nil)
-                    .help(playerViewModel.videoExportRestriction ?? "Export the first 10 seconds to compare results.")
-
-                    Button("Export Video…") {
-                        playerViewModel.exportEnhancedVideo()
+                    if model.showsHUD && (!model.showingQueue || wide) {
+                        PerformanceHUD(model: model, compact: geometry.size.height < 570)
+                            .id(model.mediaSource?.id)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                            .padding(.leading, 16)
+                            .padding(.top, model.comparison.mode == .enhanced ? 16 : 48)
                     }
-                    .disabled(playerViewModel.videoExportRestriction != nil)
-                    .help(playerViewModel.videoExportRestriction ?? "Export the enhanced video.")
-                }
-                Button("Open URL…", systemImage: "link") {
-                    playerViewModel.showingOpenURL = true
-                }
-                .labelStyle(.iconOnly)
-                .keyboardShortcut("l", modifiers: .command)
-                .help("Open URL (⌘L)")
-                .disabled(playerViewModel.isExportingVideo)
-                Button("Open File…") {
-                    playerViewModel.presentOpenPanel()
-                }
-                .disabled(playerViewModel.isExportingVideo)
-            }
-
-            if playerViewModel.mediaSource != nil && !playerViewModel.localOnlyReason.isEmpty {
-                HStack {
-                    if playerViewModel.mediaSource?.isStream == true {
-                        NetworkStatus(model: playerViewModel)
-                    }
-                    if !playerViewModel.qualities.isEmpty {
-                        Picker("Quality", selection: Binding(
-                            get: { playerViewModel.quality },
-                            set: { playerViewModel.retryPlayback(quality: $0) }
-                        )) {
-                            ForEach(playerViewModel.qualities, id: \.self) { quality in
-                                Text(quality.label).tag(quality)
-                            }
-                        }
-                        .fixedSize()
-                        .disabled(!playerViewModel.isLoaded && playerViewModel.playbackState != .failed)
-                        if let cover = playerViewModel.thumbnail {
-                            Link("View Cover…", destination: cover)
-                        }
-                    }
-                    Spacer()
-                    Text(playerViewModel.localOnlyReason)
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            if let error = playerViewModel.playbackErrorMessage {
-                HStack {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if playerViewModel.mediaSource?.isStream == true && !playerViewModel.isLoaded {
-                        Button("Retry") { playerViewModel.retryPlayback() }
+                    if showControls {
+                        PlaybackControls(model: model, panel: $panel)
+                            .frame(maxWidth: 920)
+                            .onHover { overBar = $0 }
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 16)
+                            .padding(.trailing, inset)
+                            .transition(.opacity)
                     }
                 }
             }
-
-            PlaybackTransportView(viewModel: playerViewModel)
-
-            Divider()
-
-            PictureControls(model: playerViewModel)
-
-            if playerViewModel.currentMotion?.plan.enabled == true && playerViewModel.nativeFrameInterpolationUnsupported {
-                Text("MetalFX interpolation is unavailable. Warp handles supported motion phases.")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-
-            if let stats = playerViewModel.pipelineStatus {
-                HStack {
-                    Text(stats)
-                        .lineLimit(2, reservesSpace: true)
-                        .help(stats)
-                        .font(.caption2)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button("Frame timing", systemImage: "waveform.path.ecg") { showFrameTiming.toggle() }
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.borderless)
-                        .help("Frame timing, generation and presentation")
-                        .popover(isPresented: $showFrameTiming) { MotionDetails(model: playerViewModel) }
-                }
-            }
-
-            // Say whether HDR is reaching the display or being tone-mapped,
-            // rather than silently changing how the source looks.
-            if let notice = playerViewModel.hdrNotice {
-                HStack(spacing: 6) {
-                    Label(notice, systemImage: "sun.max")
-                        .foregroundStyle(.orange)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if let info = playerViewModel.colorInfo, VideoSignal(info)?.transfer.hdr == true {
-                        Picker("HDR output", selection: $playerViewModel.hdrPreference) {
-                            Text("Auto").tag(HDRPreference.auto)
-                            Text("SDR").tag(HDRPreference.sdr)
-                        }
-                        .labelsHidden()
-                        .fixedSize()
-                        .controlSize(.small)
-                        .help("Auto uses available EDR headroom on compatible displays. SDR always tone maps to standard range. Image enhancement, scaling and interpolation stay off for HDR.")
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .animation(.easeOut(duration: 0.16), value: controls.visible)
+            .overlay(alignment: .trailing) {
+                if model.showingQueue {
+                    if !wide {
+                        Color.black.opacity(0.35).onTapGesture { model.showingQueue = false }
                     }
+                    PlaylistPanel(model: model)
+                        .environment(\.colorScheme, .dark)
+                        .frame(width: 330)
+                        .padding(14)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
-                .font(.caption2)
             }
-
-            // Audio-track / embedded-subtitle pickers appear only when the
-            // file actually offers a choice (multi-language MKV, etc.).
-            if playerViewModel.audioTracks.count > 1 || !playerViewModel.subtitleTracks.isEmpty {
-                Divider()
-                trackControls
-            }
-
-            Divider()
-
-            subtitleControls
+            .animation(.easeOut(duration: 0.18), value: model.showingQueue)
         }
     }
+}
 
-    /// Selectors for the container's own audio tracks and embedded subtitle
-    /// tracks — distinct from the AI subtitle generator below.
-    private var trackControls: some View {
-        HStack {
-            if playerViewModel.audioTracks.count > 1 {
-                Text("Audio")
-                    .foregroundStyle(.secondary)
-                Picker("Audio", selection: Binding(
-                    get: { playerViewModel.currentAudioTrackID },
-                    set: { playerViewModel.selectAudioTrack($0) }
-                )) {
-                    ForEach(playerViewModel.audioTracks) { track in
-                        Text(trackLabel(for: track)).tag(track.id)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 200)
+private struct WelcomeView: View {
+    @ObservedObject var model: PlayerViewModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 12)
+            if Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") != nil {
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable().scaledToFit().frame(width: 96, height: 96)
+                    .shadow(color: .black.opacity(0.34), radius: 14, y: 8)
+                    .accessibilityHidden(true)
+            } else {
+                Image(systemName: "play.square.stack.fill")
+                    .font(.system(size: 55)).foregroundStyle(.mint, .blue.gradient)
+                    .frame(height: 96).accessibilityHidden(true)
             }
-
-            Spacer()
-
-            if !playerViewModel.subtitleTracks.isEmpty {
-                Text("Subtitle Track")
-                    .foregroundStyle(.secondary)
-                Picker("Subtitle Track", selection: Binding(
-                    get: { playerViewModel.currentSubtitleTrackID },
-                    set: { playerViewModel.selectSubtitleTrack($0) }
-                )) {
-                    Text("Off").tag(Int64(0))
-                    ForEach(playerViewModel.subtitleTracks) { track in
-                        Text(trackLabel(for: track)).tag(track.id)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 200)
-                .help("Subtitles embedded in the file, rendered by the player — separate from AI-generated subtitles below.")
+            Text("SuperRes Video Player")
+                .font(.system(size: 27, weight: .semibold, design: .rounded))
+                .padding(.top, 10)
+            Text("Drop videos here to play them in order.")
+                .font(.body).foregroundStyle(.secondary).padding(.top, 6)
+            HStack(spacing: 12) {
+                Button("Open File…", systemImage: "folder") { model.presentOpenPanel() }
+                    .buttonStyle(.glassProminent)
+                    .help("Open one or more videos (⌘O)")
+                Button("Open URL…", systemImage: "link") { model.presentAddress() }
+                    .buttonStyle(.glass)
+                    .help("Open a stream or website (⌘L)")
             }
-        }
-    }
-
-    private func trackLabel(for track: MPVPlayer.Track) -> String {
-        videoTrackLabel(for: track)
-    }
-
-
-    private var subtitleControls: some View {
-        VStack(alignment: .leading, spacing: 6) {
+            .controlSize(.large)
+            .padding(.top, 24)
+            if !model.recent.isEmpty {
+                Menu {
+                    ForEach(model.recent) { entry in
+                        Button(entry.label) { model.load(entry.source) }
+                    }
+                } label: { Label("Open Recent", systemImage: "clock.arrow.circlepath") }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .padding(.top, 18)
+            }
+            Spacer(minLength: 14)
             HStack {
-                Toggle("Subtitles", isOn: $playerViewModel.subtitlesEnabled)
-                    .disabled(playerViewModel.subtitleCues.isEmpty)
-
+                Button(model.privatePlayback ? "Private Playback On" : "Private Playback", systemImage: model.privatePlayback ? "eye.slash.fill" : "eye") {
+                    model.privatePlayback.toggle()
+                }
+                .foregroundStyle(model.privatePlayback ? Color.mint : .secondary)
+                .help("Hide recent media and stop saving history and progress.")
                 Spacer()
-
-                Picker("Language", selection: $playerViewModel.subtitleLanguage) {
-                    ForEach(playerViewModel.availableSubtitleLocales, id: \.identifier) { locale in
-                        Text(languageLabel(for: locale))
-                            .tag(locale)
-                    }
-                }
-                .frame(width: 200)
-                .disabled(playerViewModel.isGeneratingSubtitles || (playerViewModel.mediaSource != nil && !playerViewModel.canProcessLocalFile))
-
-                if playerViewModel.isGeneratingSubtitles {
-                    ProgressView(value: playerViewModel.subtitleGenerationProgress)
-                        .frame(width: 90)
-                    Button("Cancel") {
-                        playerViewModel.cancelSubtitleGeneration()
-                    }
-                } else {
-                    Button("Generate Subtitles") {
-                        playerViewModel.generateSubtitles()
-                    }
-                    .disabled(!playerViewModel.canProcessLocalFile)
-
-                    Button("Export .srt…") {
-                        playerViewModel.exportSRT()
-                    }
-                    .disabled(playerViewModel.subtitleCues.isEmpty)
-                }
+                Button("Playlist & History", systemImage: "list.bullet") { model.showingQueue.toggle() }
+                    .help("Playlist and history (⌘⇧P)")
             }
-
-            HStack {
-                Text("Translate to")
-                    .foregroundStyle(.secondary)
-
-                Spacer()
-
-                if playerViewModel.isTranslatingSubtitles {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-
-                Picker("Translate to", selection: $playerViewModel.translationTargetIdentifier) {
-                    Text("Off").tag("")
-                    Text("Traditional Chinese").tag("zh-Hant")
-                    Text("Simplified Chinese").tag("zh-Hans")
-                    Text("English").tag("en")
-                    Text("Japanese").tag("ja")
-                    Text("Korean").tag("ko")
-                    Text("Spanish").tag("es")
-                    Text("French").tag("fr")
-                    Text("German").tag("de")
-                }
-                .labelsHidden()
-                .frame(width: 200)
-                .disabled(playerViewModel.subtitleCues.isEmpty || playerViewModel.isGeneratingSubtitles)
-            }
-
-            if let status = playerViewModel.statusMessage {
-                HStack(spacing: 6) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(status)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                }
-            }
-
-            if let error = playerViewModel.subtitleErrorMessage {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            }
+            .foregroundStyle(.secondary)
+            .buttonStyle(.plain)
+            .padding(24)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            RadialGradient(colors: [Color(red: 0.10, green: 0.17, blue: 0.31), Color(red: 0.031, green: 0.044, blue: 0.07)],
+                           center: UnitPoint(x: 0.5, y: 0.32), startRadius: 0, endRadius: 490)
+        }
+        .environment(\.colorScheme, .dark)
     }
-
-    private func languageLabel(for locale: Locale) -> String {
-        let name = locale.localizedString(forIdentifier: locale.identifier) ?? locale.identifier
-        let installed = playerViewModel.installedSpeechLocaleIdentifiers
-            .contains(locale.identifier(.bcp47))
-        return installed ? "\(name) (downloaded)" : name
-    }
-
 }
 
 /// Human-readable label for an audio/subtitle track: title and/or language,
@@ -506,6 +292,7 @@ struct SettingsMenuContent: View {
         }
 
         // --- Enhancement pipeline ----------------------------------------
+        Menu("Picture Preset") { PresetActions(model: viewModel) }
         PictureOptions.image(viewModel).menu
         PictureOptions.scale(viewModel).menu
 

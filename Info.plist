@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<!--
-	This Info.plist exists solely to satisfy macOS's TCC privacy-permission
+	This Info.plist also satisfies macOS's TCC privacy-permission
 	requirement for the Speech framework (AI Subtitle Generator feature).
 	Without NSSpeechRecognitionUsageDescription present in some Info.plist
 	that ends up embedded in the built binary, calling
@@ -41,6 +41,19 @@
 	<string>4</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>io.github.ken8303.SuperResVideoPlayer.open</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>superresplayer</string>
+			</array>
+		</dict>
+	</array>
 	<!-- Lets Finder offer this app under "Open With" for video files, and
 	     lets users drop a video onto the app icon. -->
 	<key>CFBundleDocumentTypes</key>

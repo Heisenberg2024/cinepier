@@ -113,60 +113,136 @@ struct PictureSegments<Value: Hashable>: NSViewRepresentable {
     }
 }
 
+struct PresetActions: View {
+    let model: PlayerViewModel
+    // A Menu caches its content independently of the surrounding popover.
+    // Only subscribe to choices that can change its checkmarks or availability.
+    @ObservedObject private var menuState: PlayerViewModel.MenuState
+
+    init(model: PlayerViewModel) {
+        self.model = model
+        self.menuState = model.menuState
+    }
+
+    var body: some View {
+        ForEach(QualityPreset.allCases, id: \.self) { preset in
+            Button {
+                model.selectPreset(preset)
+            } label: {
+                Label(preset.title, systemImage: model.preset == preset ? "checkmark" : preset.symbol)
+            }
+            .help(preset == .custom && !model.hasCustomPreset
+                  ? "Change any picture or motion setting to save Custom." : preset.summary)
+            .disabled((preset == .custom && !model.hasCustomPreset) ||
+                      ((preset == .balanced || preset == .quality) && model.superResolutionUnsupported) ||
+                      model.colorInfo?.bypassSDREffects == true)
+        }
+    }
+}
+
 struct PictureControls: View {
     @ObservedObject var model: PlayerViewModel
 
+    private var bypass: Bool { model.colorInfo?.bypassSDREffects == true }
+    private var picture: String? {
+        guard let result = model.currentPicture else { return nil }
+        let plan = result.plan
+        let engine = plan.engine == .off ? "Off" :
+            String(format: "%@ %.0f%%", plan.engine.rawValue.capitalized, plan.strength * 100)
+        let output = result.output
+        return "\(engine) · \(output.width)×\(output.height)"
+    }
+
     var body: some View {
-        HStack(spacing: 12) {
-            Text("Image Enhancement").frame(width: 136, alignment: .leading)
-            PictureSegments(options: .image(model))
-                .frame(minWidth: 308, maxWidth: 400)
-                .help(model.maxHelp)
-            Spacer(minLength: 0)
-            HStack(spacing: 6) {
-                Text(model.imageMode == .auto ? "Limit" : "Strength")
-                    .foregroundStyle(.secondary)
-                Slider(value: $model.enhancementStrength, in: 0...1, step: 0.01)
-                    .frame(minWidth: 64, idealWidth: 106, maxWidth: 150)
-                    .accessibilityLabel(model.imageMode == .auto ? "Maximum strength" : "Enhancement strength")
-                Text(model.enhancementStrength, format: .percent.precision(.fractionLength(0)))
-                    .monospacedDigit().frame(width: 39, alignment: .trailing)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("Picture", systemImage: "wand.and.stars").font(.headline)
+                Spacer()
+                Menu(model.preset.title) { PresetActions(model: model) }
+                    .frame(width: 162)
+                    .accessibilityLabel("Picture preset")
+                    .disabled(bypass)
             }
-            .disabled(model.imageMode == .off || model.colorInfo?.bypassSDREffects == true)
-            .help(model.imageMode == .auto ? "Auto stays at or below this strength." : "Mix the enhanced image with the original.")
+            if let notice = model.hdrNotice {
+                Label(notice, systemImage: "sun.max").font(.callout).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                note(model.preset.summary)
+            }
+            Divider()
+            if let info = model.colorInfo, VideoSignal(info)?.transfer.hdr == true {
+                VStack(alignment: .leading, spacing: 7) {
+                    Picker("HDR output", selection: $model.hdrPreference) {
+                        Text("Auto").tag(HDRPreference.auto)
+                        Text("SDR Tone Mapping").tag(HDRPreference.sdr)
+                    }
+                    .pickerStyle(.segmented)
+                    note("Auto uses EDR when the display and signal allow it. HDR playback is experimental. SDR effects stay off.")
+                }
+                Divider()
+            }
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Image Enhancement").fontWeight(.medium)
+                PictureSegments(options: .image(model))
+                    .frame(maxWidth: .infinity).help(model.maxHelp)
+                HStack(spacing: 10) {
+                    Text(model.imageMode == .auto ? "Strength limit" : "Strength").foregroundStyle(.secondary)
+                    Slider(value: $model.enhancementStrength, in: 0...1, step: 0.01)
+                        .accessibilityLabel(model.imageMode == .auto ? "Maximum strength" : "Enhancement strength")
+                    Text(model.enhancementStrength, format: .percent.precision(.fractionLength(0)))
+                        .monospacedDigit().frame(width: 39, alignment: .trailing)
+                }
+                .disabled(model.imageMode == .off || bypass)
+                note(model.maxHelp)
+            }
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Super Resolution").fontWeight(.medium)
+                PictureSegments(options: .scale(model))
+                    .frame(maxWidth: .infinity)
+                    .help("Auto uses the visible video dimensions, source frame rate, GPU time and system pressure.")
+                if model.superResolutionUnsupported {
+                    note("MetalFX scaling is unavailable. Neural falls back to Classic.")
+                }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Frame Interpolation").fontWeight(.medium)
+                    Spacer()
+                    Menu(model.motionMode.title) { PictureOptions.motion(model).actions }
+                        .frame(width: 162).accessibilityLabel("AI Frame Interpolation")
+                        .disabled(bypass)
+                }
+                if model.nativeFrameInterpolationUnsupported && !bypass {
+                    note("MetalFX interpolation is unavailable. Supported phases use Warp.")
+                }
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Text("Compare").fontWeight(.medium)
+                    Spacer()
+                    Text("Hold V for original").foregroundStyle(.secondary).font(.caption)
+                }
+                PictureSegments(options: .compare(model)).frame(maxWidth: .infinity)
+                    .help("Drag the divider to compare the same frame. Motion stays in sync.")
+            }
+            HStack {
+                Button("Restore Defaults") { model.resetPresets() }
+                    .help("Select Auto and clear saved Custom settings.")
+                    .disabled(bypass)
+                Spacer()
+                if let picture {
+                    Text(picture).lineLimit(1).monospacedDigit().font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
-        HStack(spacing: 12) {
-            Text("Super Resolution").frame(width: 136, alignment: .leading)
-            PictureSegments(options: .scale(model))
-                .frame(minWidth: 308, maxWidth: 400)
-                .help("Auto uses the visible video size, frame rate, GPU time and system pressure.")
-            Spacer(minLength: 0)
-            Text("Motion").foregroundStyle(.secondary)
-            Menu(model.motionMode.title) { PictureOptions.motion(model).actions }
-                .frame(width: 149)
-                .accessibilityLabel("AI Frame Interpolation")
-                .help("Choose a multiplier or a target. The actual engine and rate appear below.")
-        }
+        .padding(20)
+        .frame(width: 408)
+        .fixedSize(horizontal: false, vertical: true)
+    }
 
-        HStack(spacing: 12) {
-            Text("Compare").frame(width: 136, alignment: .leading)
-            PictureSegments(options: .compare(model))
-                .frame(minWidth: 308, maxWidth: 400)
-                .help("Drag to compare the same frame before and after image enhancement and scaling. Motion stays in sync.")
-            Spacer(minLength: 0)
-            Text("Hold V").foregroundStyle(.secondary)
-                .help("Hold V to preview the original picture. Release to return to the selected comparison.")
-            Button("All AI Off") { model.disableAllEffects() }
-                .disabled(!model.hasEffects && model.compareMode == .enhanced)
-                .help("Turn off image enhancement, super resolution and motion interpolation.")
-        }
-
-        if model.imageMode == .max {
-            Text(model.maxHelp).font(.caption).foregroundStyle(.secondary)
-        }
-        if model.superResolutionUnsupported {
-            Text("This GPU cannot run MetalFX scaling. Neural uses Classic and Super Resolution is off.")
-                .font(.caption).foregroundStyle(.orange)
-        }
+    private func note(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }

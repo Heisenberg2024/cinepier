@@ -54,11 +54,11 @@ public struct DisplayGeometry: Equatable, Sendable {
     }
 }
 
-public enum ImageMode: String, CaseIterable, Sendable {
+public enum ImageMode: String, Codable, CaseIterable, Sendable {
     case off, auto, classic, neural, max
 }
 
-public enum ScaleMode: String, CaseIterable, Sendable {
+public enum ScaleMode: String, Codable, CaseIterable, Sendable {
     case off, auto, x13, x15, x2
 
     public var factor: Double? {

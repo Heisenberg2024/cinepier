@@ -1,15 +1,31 @@
 import Foundation
 
+extension MediaSource {
+    /// Finder and Open File can report different spellings of macOS system
+    /// links. Compare them without resolving arbitrary user or network paths
+    /// on the main thread. Always play and persist the original URL.
+    public var historyID: String {
+        guard originalURL.isFileURL else { return originalURL.absoluteString }
+        var path = originalURL.path
+        #if os(macOS)
+        if path.hasPrefix("/private/tmp/") || path.hasPrefix("/private/var/") || path.hasPrefix("/private/etc/") {
+            path.removeFirst("/private".count)
+        }
+        #endif
+        return URL(fileURLWithPath: path, isDirectory: false).absoluteString
+    }
+}
+
 /// Bounded original sources only. In particular, no resolver results, live
 /// keys, URL credentials, fragments, arbitrary queries or request headers.
 public struct PlaybackHistory {
     public struct Entry: Identifiable {
         public let source: MediaSource
-        public var id: String { source.originalURL.absoluteString }
+        public var id: String { source.historyID }
         public var label: String {
             source.isStream ? source.originalURL.absoluteString : source.displayName
         }
-        fileprivate var position: Double = 0
+        public fileprivate(set) var position: Double = 0
     }
 
     private struct Record: Codable {
@@ -25,11 +41,13 @@ public struct PlaybackHistory {
         self.store = store
         guard let data = store.data(forKey: Self.key),
               let records = try? JSONDecoder().decode([Record].self, from: data) else { return }
+        var seen = Set<String>()
         for record in records.prefix(20) {
             let source = record.url.isFileURL
                 ? try? MediaSource(file: record.url, mounted: record.kind == .networkFile)
                 : try? MediaSource(network: record.url.absoluteString, mode: record.kind == .websiteURL ? .website : .direct)
-            guard let source, source.kind == record.kind, Self.canRemember(source) else { continue }
+            guard let source, source.kind == record.kind, Self.canRemember(source),
+                  seen.insert(source.historyID).inserted else { continue }
             entries.append(Entry(source: source, position: record.position))
         }
     }
@@ -51,23 +69,32 @@ public struct PlaybackHistory {
 
     public mutating func opened(_ source: MediaSource, headers: HTTPHeaders = HTTPHeaders()) {
         guard headers.fields.isEmpty, Self.canRemember(source) else { return }
-        let previous = entries.first { $0.source.originalURL == source.originalURL }
-        entries.removeAll { $0.source.originalURL == source.originalURL }
+        let id = source.historyID
+        let previous = entries.first { $0.id == id }
+        entries.removeAll { $0.id == id }
         entries.insert(Entry(source: source, position: previous?.position ?? 0), at: 0)
         entries = Array(entries.prefix(20))
         persist()
     }
 
     public func resume(_ source: MediaSource, duration: Double) -> Double? {
-        guard let position = entries.first(where: { $0.source.originalURL == source.originalURL })?.position,
+        let id = source.historyID
+        guard let position = entries.first(where: { $0.id == id })?.position,
               duration.isFinite, position >= 5, position < duration - 5 else { return nil }
         return position
     }
 
     public mutating func save(_ source: MediaSource, position: Double, duration: Double) {
+        let id = source.historyID
         guard position.isFinite, duration.isFinite, duration > 0,
-              let i = entries.firstIndex(where: { $0.source.originalURL == source.originalURL }) else { return }
+              let i = entries.firstIndex(where: { $0.id == id }) else { return }
         entries[i].position = position >= 5 && position < duration - 5 ? position : 0
+        persist()
+    }
+
+    public mutating func remove(_ source: MediaSource) {
+        let id = source.historyID
+        entries.removeAll { $0.id == id }
         persist()
     }
 

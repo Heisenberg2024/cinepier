@@ -54,7 +54,7 @@ struct CacheOptions: View {
 
 struct NetworkStatus: View {
     @ObservedObject var model: PlayerViewModel
-    @State private var showingDetails = false
+    @Binding var showingDetails: Bool
 
     private var status: String {
         switch model.playbackState {
@@ -71,7 +71,7 @@ struct NetworkStatus: View {
         if pending { ProgressView().controlSize(.small) }
         Button(status, systemImage: "network") { showingDetails.toggle() }
             .help("Network playback statistics")
-            .popover(isPresented: $showingDetails) { details }
+            .popover(isPresented: $showingDetails) { details.playerPopover() }
         if pending {
             Button("Cancel") { model.closeMedia() }
         }

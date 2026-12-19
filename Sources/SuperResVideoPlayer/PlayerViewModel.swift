@@ -52,6 +52,10 @@ final class PlayerViewModel: ObservableObject {
     }
     @Published var videoTitle: String = "No video loaded"
     @Published var isScrubbing = false
+    // mpv auto-pauses at EOF. Keep explicit pause intent separate so a
+    // paused seek to the last frame cannot unexpectedly start another movie.
+    private var userPaused = false
+    private var endedWhileScrubbing = false
 
     /// Playback volume, 0...100 (mpv's software volume). Persisted; mute is
     /// deliberately not (a fresh launch shouldn't start silent).
@@ -102,6 +106,11 @@ final class PlayerViewModel: ObservableObject {
     }
 
     // MARK: Audio / subtitle track selection (the container's own streams)
+
+    @Published private(set) var videoCodec: String?
+    var audioCodec: String? {
+        audioTracks.first(where: { $0.id == currentAudioTrackID })?.codec
+    }
 
     /// Selectable audio tracks in the current file (languages, commentary).
     @Published private(set) var audioTracks: [MPVPlayer.Track] = [] {
@@ -197,12 +206,92 @@ final class PlayerViewModel: ObservableObject {
     }
     var hasEffects: Bool { imageEnhancementEnabled || superResolutionEnabled || frameInterpolationMultiplier > 1 }
 
+    @Published var showsHUD = false {
+        didSet { if oldValue != showsHUD { menuState.changed() } }
+    }
+
+    // Keep the existing setting keys for upgrades. Suppress intermediate
+    // Custom saves while installing a whole profile or migrating defaults.
+    @Published private(set) var preset: QualityPreset = .auto {
+        didSet { if oldValue != preset { menuState.changed() } }
+    }
+    private var installingPreset = true
+    private var lastActivePreset: QualityPreset = .auto
+    private var customPreset: QualityPreset.Settings?
+    var hasCustomPreset: Bool { customPreset != nil }
+
+    private var qualitySettings: QualityPreset.Settings {
+        .init(image: imageMode, strength: enhancementStrength, scale: resolutionMode, motion: motionMode)
+    }
+
+    private func manualQualityChange() {
+        guard !installingPreset else { return }
+        let values = qualitySettings
+        guard let encoded = try? JSONEncoder().encode(values) else { return }
+        customPreset = values
+        preferences.set(encoded, .customQuality)
+        preferences.set(QualityPreset.custom.rawValue, .qualityPreset)
+        if preset != .custom { preset = .custom }
+        if hasEffects { lastActivePreset = .custom }
+    }
+
+    func selectPreset(_ choice: QualityPreset) {
+        guard let values = choice.settings(custom: customPreset, previousStrength: enhancementStrength) else { return }
+        if hasEffects { lastActivePreset = preset }
+        installingPreset = true
+        defer { installingPreset = false }
+        if imageMode != values.image { imageMode = values.image }
+        if resolutionMode != values.scale { resolutionMode = values.scale }
+        if enhancementStrength != values.strength { enhancementStrength = values.strength }
+        if motionMode != values.motion { motionMode = values.motion }
+        if !hasEffects {
+            compareMode = .enhanced
+            previewOriginal = false
+        }
+        preferences.set(choice.rawValue, .qualityPreset)
+        preset = choice
+        if hasEffects { lastActivePreset = choice }
+    }
+
     func disableAllEffects() {
-        compareMode = .enhanced
-        previewOriginal = false
-        imageMode = .off
-        resolutionMode = .off
-        frameInterpolationMultiplier = 1
+        selectPreset(.original)
+    }
+
+    func toggleEffects() {
+        if hasEffects {
+            disableAllEffects()
+        } else {
+            selectPreset(lastActivePreset)
+            if !hasEffects { selectPreset(.auto) }
+        }
+    }
+
+    func resetPresets() {
+        customPreset = nil
+        preferences.store.removeObject(forKey: Key.customQuality.rawValue)
+        selectPreset(.auto)
+        menuState.changed()
+    }
+
+    private func restorePreset() {
+        if let data = preferences.store.data(forKey: Key.customQuality.rawValue),
+           let values = try? JSONDecoder().decode(QualityPreset.Settings.self, from: data),
+           (0...1).contains(values.strength) {
+            customPreset = values
+        }
+        installingPreset = false
+        if let choice = preferences.string(.qualityPreset).flatMap(QualityPreset.init),
+           choice.settings(custom: customPreset, previousStrength: enhancementStrength) == qualitySettings {
+            preset = choice
+            if hasEffects { lastActivePreset = choice }
+        } else if [.imageEnhancementEnabled, .enhancementEngine, .enhancementStrength,
+                    .superResolutionEnabled, .upscaleFactor, .scaleMode, .frameInterpolationMultiplier,
+                    .motionMode].contains(where: preferences.has) {
+            // In particular, an absent motion key used to mean Off.
+            manualQualityChange()
+        } else {
+            selectPreset(.auto)
+        }
     }
 
     // MARK: Video export state
@@ -226,24 +315,28 @@ final class PlayerViewModel: ObservableObject {
     @Published var imageEnhancementEnabled = true {
         didSet {
             preferences.set(imageEnhancementEnabled, .imageEnhancementEnabled)
-            if oldValue != imageEnhancementEnabled { menuState.changed() }
+            if oldValue != imageEnhancementEnabled { manualQualityChange(); menuState.changed() }
         }
     }
     @Published var enhancementEngine: ImageMode = .auto {
         didSet {
             preferences.set(enhancementEngine.rawValue, .enhancementEngine)
-            if oldValue != enhancementEngine { menuState.changed() }
+            if oldValue != enhancementEngine { manualQualityChange(); menuState.changed() }
         }
     }
     @Published var enhancementStrength: Double = 0.65 {
-        didSet { preferences.set(enhancementStrength, .enhancementStrength) }
+        didSet {
+            guard enhancementStrength != oldValue else { return }
+            preferences.set(enhancementStrength, .enhancementStrength)
+            manualQualityChange()
+        }
     }
 
     /// Toggle for enabling/disabling MetalFX Super Resolution upscaling.
     @Published var superResolutionEnabled = true {
         didSet {
             preferences.set(superResolutionEnabled, .superResolutionEnabled)
-            if oldValue != superResolutionEnabled { menuState.changed() }
+            if oldValue != superResolutionEnabled { manualQualityChange(); menuState.changed() }
         }
     }
 
@@ -258,7 +351,7 @@ final class PlayerViewModel: ObservableObject {
     @Published private var scaleWhenEnabled: ScaleMode = .auto {
         didSet {
             preferences.set(scaleWhenEnabled.rawValue, .scaleMode)
-            if oldValue != scaleWhenEnabled { menuState.changed() }
+            if oldValue != scaleWhenEnabled { manualQualityChange(); menuState.changed() }
         }
     }
 
@@ -288,7 +381,7 @@ final class PlayerViewModel: ObservableObject {
     @Published var motionMode: MotionMode = .off {
         didSet {
             preferences.set(motionMode.rawValue, .motionMode)
-            if oldValue != motionMode { menuState.changed() }
+            if oldValue != motionMode { manualQualityChange(); menuState.changed() }
         }
     }
 
@@ -374,33 +467,53 @@ final class PlayerViewModel: ObservableObject {
     /// audio track pulled out first — the video stream is never touched).
     private let mediaImporter = MediaImporter()
 
+    let fileIntake = FileIntake()
+    @Published var externalError: String?
+    private(set) var pendingAddress: MediaSource?
+    private(set) var confirmingBrowserLink = false
     @Published var showingOpenURL = false {
+        didSet {
+            if !showingOpenURL { pendingAddress = nil; confirmingBrowserLink = false }
+            menuState.changed()
+        }
+    }
+    @Published var showingQueue = false {
+        didSet {
+            if showingQueue && !privatePlayback { recent = history.entries }
+            menuState.changed()
+        }
+    }
+    @Published private(set) var playlist = Playlist() {
         didSet { menuState.changed() }
     }
     @Published var privatePlayback = false {
         didSet {
-            if privatePlayback { rememberSession = false }
+            guard oldValue != privatePlayback else { return }
+            preferences.set(privatePlayback, .privatePlayback)
+            if privatePlayback {
+                rememberSession = false
+                fileIntake.forget()
+                playlist.forget()
+            }
+            recent = privatePlayback ? [] : history.entries
             menuState.changed()
         }
     }
     @Published private(set) var recent: [PlaybackHistory.Entry] = [] {
-        didSet { menuState.changed() }
+        // A five-second position update shouldn't close an open menu.
+        didSet { if oldValue.map(\.source) != recent.map(\.source) { menuState.changed() } }
     }
     private var history: PlaybackHistory
     private var rememberSession = false
     private var lastSavedTime = 0.0
-    private var sessionHeaders = HTTPHeaders()
-    private var extractor: URL?
     private var preparationTask: Task<Void, Never>?
     private var requestID = UUID()
-    private var fileDropID: UUID?
     private var restorePosition: Double?
     private var restorePaused = false
     @Published private(set) var qualities: [WebsiteMedia.Quality] = []
     @Published private(set) var quality = WebsiteMedia.Quality.auto
     @Published private(set) var thumbnail: URL?
     @Published private(set) var resolvedLive = false
-    var pendingWebsite: MediaSource?
     deinit {
         preparationTask?.cancel()
         retryTask?.cancel()
@@ -428,7 +541,7 @@ final class PlayerViewModel: ObservableObject {
     private enum Key: String {
         case imageEnhancementEnabled, enhancementEngine, enhancementStrength
         case superResolutionEnabled, upscaleFactor, scaleMode, frameInterpolationMultiplier, motionMode
-        case volume, subtitleLanguage, hdrPreference
+        case volume, subtitleLanguage, hdrPreference, qualityPreset, customQuality, privatePlayback
     }
 
     private struct Preferences {
@@ -503,8 +616,10 @@ final class PlayerViewModel: ObservableObject {
             ?? supported.first
             ?? current
 
-        recent = history.entries
+        privatePlayback = preferences.bool(.privatePlayback)
+        recent = privatePlayback ? [] : history.entries
         restoreSettings()
+        restorePreset()
         // Observers don't fire during init — push the restored volume through.
         mpv.setVolume(volume)
         wirePlayerCallbacks()
@@ -529,7 +644,7 @@ final class PlayerViewModel: ObservableObject {
             guard let self, let source = self.mediaSource else { return }
             self.playback.loaded()
             if self.rememberSession && !self.privatePlayback {
-                self.history.opened(source, headers: self.sessionHeaders)
+                self.history.opened(source)
                 self.recent = self.history.entries
                 if self.restorePosition == nil {
                     self.restorePosition = self.history.resume(source, duration: self.duration)
@@ -561,6 +676,10 @@ final class PlayerViewModel: ObservableObject {
         mpv.onBufferingChanged = { [weak self] in self?.playback.setBuffering($0) }
         mpv.onPlaybackEnded = { [weak self] in
             guard let self, self.isLoaded, self.playbackState != .finished else { return }
+            if self.isScrubbing {
+                self.endedWhileScrubbing = true
+                return
+            }
             let position = max(self.currentTime, self.mpv.playbackTime)
             if self.mediaSource?.isStream == true,
                PlaybackStateMachine.interrupted(position: position, duration: self.duration, live: self.isLive) {
@@ -569,6 +688,9 @@ final class PlayerViewModel: ObservableObject {
             }
             self.saveProgress(finished: true)
             self.playback.transition(.finished)
+            guard !self.userPaused, !self.isGeneratingSubtitles, !self.isTranslatingSubtitles,
+                  !self.isExportingVideo, let next = self.playlist.afterEnd, self.playlist.select(next) else { return }
+            self.startCurrent()
         }
         mpv.onPauseChanged = { [weak self] paused in
             guard let self, self.isLoaded else { return }
@@ -590,6 +712,7 @@ final class PlayerViewModel: ObservableObject {
         mpv.onTracksChanged = { [weak self] tracks in
             guard let self else { return }
             self.embeddedSubtitleText = ""
+            self.videoCodec = tracks.first { $0.kind == .video && $0.isSelected }?.codec
             self.audioTracks = tracks.filter { $0.kind == .audio }
             self.subtitleTracks = tracks.filter { $0.kind == .sub }
             // Reflect whatever mpv auto-selected so the pickers open on the
@@ -683,101 +806,146 @@ final class PlayerViewModel: ObservableObject {
         }
     }
 
-    // MARK: File loading
+    // MARK: Ordered playback and recent items
 
-    /// Presents an NSOpenPanel and loads the chosen file into mpv.
-    func presentOpenPanel() {
-        let panel = NSOpenPanel()
-        panel.title = "Choose a Video"
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        var types: [UTType] = [.movie, .video, .mpeg4Movie, .quickTimeMovie, .avi, .mpeg2TransportStream]
-        // mpv plays these natively (no conversion) even though AVFoundation can't.
-        types += ["mkv", "webm", "flv", "wmv", "m2ts", "ts", "ogm", "vob", "rm", "rmvb"]
-            .compactMap { UTType(filenameExtension: $0) }
-        panel.allowedContentTypes = types
-
-        panel.begin { [weak self] response in
-            guard response == .OK, let url = panel.url else { return }
-            self?.load(url: url)
-        }
-    }
-
-    // NSItemProvider is asynchronous. A later open, drop, or close wins.
-    func beginFileDrop() -> UUID {
-        let token = UUID()
-        fileDropID = token
-        return token
-    }
-
-    func finishFileDrop(_ url: URL, token: UUID) {
-        guard token == fileDropID, url.isFileURL else { return }
-        fileDropID = nil
-        load(url: url)
+    func presentAddress(_ source: MediaSource? = nil, fromBrowser: Bool = false) {
+        guard !isExportingVideo, !showingOpenURL else { return }
+        fileIntake.cancel()
+        pendingAddress = source
+        confirmingBrowserLink = fromBrowser
+        showingOpenURL = true
     }
 
     func load(url: URL) {
         do {
-            let source: MediaSource
-            if url.isFileURL {
-                source = try MediaSource(file: url)
-            } else {
-                source = try MediaSource(network: url.absoluteString)
-            }
-            load(source)
+            try load(url.isFileURL ? MediaSource(file: url) : MediaSource(network: url.absoluteString))
         } catch {
             playbackErrorMessage = error.localizedDescription
         }
     }
 
+    func openFiles(_ urls: [URL], appending: Bool = false, remember: Bool = true, external: Bool = false) {
+        guard !isExportingVideo, !showingOpenURL else { return }
+        let files = urls.compactMap { try? MediaSource(file: $0) }
+        guard !files.isEmpty else {
+            externalError = "No readable file URLs were provided. Choose a movie with Open File."
+            return
+        }
+        let items = files.map { Playlist.Item($0, remember: remember && !privatePlayback, externalFile: external) }
+        accept(items, appending: appending)
+    }
+
     func clearHistory() {
         history.clear()
+        fileIntake.forget()
         recent = []
         rememberSession = false
+        playlist.forget()
+    }
+
+    func removeRecent(_ source: MediaSource) {
+        history.remove(source)
+        fileIntake.forget()
+        if source.historyID == mediaSource?.historyID { rememberSession = false }
+        playlist.forget(source)
+        recent = privatePlayback ? [] : history.entries
     }
 
     private func saveProgress(finished: Bool = false) {
         lastSavedTime = currentTime
         guard let mediaSource, rememberSession, !privatePlayback, canSeek else { return }
-        history.save(mediaSource, position: finished ? 0 : currentTime, duration: duration)
+        let position = finished || playbackState == .finished ? 0 : currentTime
+        history.save(mediaSource, position: position, duration: duration)
+        if showingQueue && recent.first?.position != history.entries.first?.position {
+            recent = history.entries
+        }
     }
 
     func load(_ source: MediaSource, headers: HTTPHeaders = HTTPHeaders(), remember: Bool = true,
               extractor: URL? = nil, quality: WebsiteMedia.Quality = .auto,
               network: NetworkConfiguration = NetworkConfiguration(),
               resumeAt: Double? = nil, startPaused: Bool = false) {
-        guard !isExportingVideo else { return }
-        if source.kind == .websiteURL && extractor == nil {
-            pendingWebsite = source
-            showingOpenURL = true
+        let item = Playlist.Item(source, headers: headers, remember: remember && !privatePlayback,
+                                 extractor: extractor, quality: quality, network: network)
+        accept([item], appending: false, resumeAt: resumeAt, startPaused: startPaused)
+    }
+
+    func enqueue(_ source: MediaSource, headers: HTTPHeaders = HTTPHeaders(), remember: Bool = false,
+                 extractor: URL? = nil, network: NetworkConfiguration = NetworkConfiguration()) {
+        let item = Playlist.Item(source, headers: headers, remember: remember && !privatePlayback,
+                                 extractor: extractor, network: network)
+        accept([item], appending: true)
+    }
+
+    private func accept(_ items: [Playlist.Item], appending: Bool,
+                        resumeAt: Double? = nil, startPaused: Bool = false) {
+        guard !isExportingVideo, !items.isEmpty else { return }
+        if let page = items.first(where: { $0.source.kind == .websiteURL && $0.extractor == nil }) {
+            presentAddress(page.source)
             return
         }
+        fileIntake.cancel()
+        if appending && !playlist.items.isEmpty {
+            playlist.append(items)
+            return
+        }
+        if !appending && showingQueue { showingQueue = false }
+        var replacement = Playlist()
+        replacement.repeatMode = playlist.repeatMode
+        replacement.append(items)
+        playlist = replacement
+        startCurrent(resumeAt: resumeAt, startPaused: startPaused)
+    }
+
+    func setRepeat(_ mode: Playlist.RepeatMode) {
+        if playlist.repeatMode != mode { playlist.repeatMode = mode }
+    }
+
+    func playItem(_ id: UUID) {
+        guard !isExportingVideo, playlist.select(id) else { return }
+        fileIntake.cancel()
+        startCurrent()
+    }
+
+    func previousItem() { if let id = playlist.previous { playItem(id) } }
+    func nextItem() { if let id = playlist.next { playItem(id) } }
+
+    func moveItem(_ id: UUID, by step: Int) { playlist.move(id, by: step) }
+
+    func removeItem(_ id: UUID) {
+        guard !isExportingVideo else { return }
+        let current = playlist.currentID
+        playlist.remove(id)
+        guard current != playlist.currentID else { return }
+        if playlist.currentID == nil { closeMedia() }
+        else { startCurrent() }
+    }
+
+    private func startCurrent(resumeAt: Double? = nil, startPaused: Bool = false) {
+        guard let item = playlist.current else { return }
+        let source = item.source
         resetMedia()
         playback.transition(.preparing)
-        self.network = network
+        network = item.network
         restorePosition = resumeAt
         restorePaused = startPaused
+        userPaused = startPaused
         videoTitle = source.displayName
         mediaSource = source
-        sessionHeaders = headers
-        rememberSession = remember && !privatePlayback && headers.fields.isEmpty && PlaybackHistory.canRemember(source)
+        rememberSession = item.remember && !privatePlayback
         if source.originalURL.isFileURL {
-            prepareFile(source)
-        } else if source.kind == .websiteURL, let extractor {
-            self.extractor = extractor
-            self.quality = quality
-            resolveWebsite(source, extractor: extractor, headers: headers)
+            prepareFile(source, external: item.externalFile)
+        } else if source.kind == .websiteURL, let extractor = item.extractor {
+            quality = item.quality
+            resolveWebsite(source, extractor: extractor, headers: item.headers)
         } else {
-            if source.isStream {
-                playback.transition(.connecting)
-                watchConnection()
-            }
-            mpv.load(source, headers: headers, network: network, startPaused: startPaused)
+            playback.transition(.connecting)
+            watchConnection()
+            mpv.load(source, headers: item.headers, network: network, startPaused: startPaused)
         }
     }
 
-    private func prepareFile(_ source: MediaSource) {
+    private func prepareFile(_ source: MediaSource, external: Bool) {
         // A Finder URL might refer to a sleeping NAS. Never stat it from
         // an AppKit handler. Recheck the volume even for a recent item.
         mpv.stop()
@@ -786,7 +954,8 @@ final class PlayerViewModel: ObservableObject {
             let file: MediaSource? = await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     let url = source.originalURL
-                    guard FileManager.default.isReadableFile(atPath: url.path) else {
+                    guard !external || FileIntake.checkedMovie(url)?.path == url.path,
+                          FileManager.default.isReadableFile(atPath: url.path) else {
                         continuation.resume(returning: nil)
                         return
                     }
@@ -896,17 +1065,23 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func retryPlayback(quality newQuality: WebsiteMedia.Quality? = nil) {
-        guard let source = mediaSource, !isExportingVideo else { return }
+        guard mediaSource != nil, !isExportingVideo else { return }
+        if let newQuality { playlist.setQuality(newQuality) }
         let position = restorePosition ?? currentTime
         let paused = restorePaused || (isLoaded && !wantsPlayback && playbackState != .finished)
-        load(source, headers: sessionHeaders, remember: rememberSession, extractor: extractor,
-             quality: newQuality ?? quality, network: network, resumeAt: position, startPaused: paused)
+        startCurrent(resumeAt: position, startPaused: paused)
     }
 
     func closeMedia() {
         if isExportingVideo { cancelVideoExport() }
+        fileIntake.cancel()
         mpv.stop()
         resetMedia()
+        playlist = Playlist()
+        recent = privatePlayback ? [] : history.entries
+        showingQueue = false
+        showingOpenURL = false
+        externalError = nil
     }
 
     private func resetMedia() {
@@ -915,7 +1090,6 @@ final class PlayerViewModel: ObservableObject {
         dividerPosition = 0.5
         saveProgress()
         requestID = UUID()
-        fileDropID = nil
         preparationTask?.cancel()
         preparationTask = nil
         retryTask?.cancel()
@@ -925,7 +1099,6 @@ final class PlayerViewModel: ObservableObject {
         retryAttempt = 0
         metrics = PlaybackMetrics()
         playback.transition(.idle)
-        extractor = nil
         qualities = []
         thumbnail = nil
         quality = .auto
@@ -934,11 +1107,12 @@ final class PlayerViewModel: ObservableObject {
         restorePaused = false
         rememberSession = false
         lastSavedTime = 0
-        sessionHeaders = HTTPHeaders()
         mediaSource = nil
         videoTitle = "No video loaded"
         seekable = false
         isScrubbing = false
+        endedWhileScrubbing = false
+        userPaused = false
         embeddedSubtitleText = ""
         pipelineStatus = nil
         currentPicture = nil
@@ -950,6 +1124,7 @@ final class PlayerViewModel: ObservableObject {
 
         // Track lists belong to the previous file; repopulated when mpv
         // reports the new file's streams (onTracksChanged).
+        videoCodec = nil
         audioTracks = []
         subtitleTracks = []
         currentAudioTrackID = 0
@@ -977,6 +1152,7 @@ final class PlayerViewModel: ObservableObject {
 
     func togglePlayPause() {
         guard canPlayPause else { return }
+        userPaused = wantsPlayback
         if wantsPlayback {
             mpv.setPaused(true)
             playback.setPaused(true)
@@ -993,6 +1169,22 @@ final class PlayerViewModel: ObservableObject {
             mpv.setPaused(false)
             playback.setPaused(false)
         }
+    }
+
+    func editTimeline(_ editing: Bool, for item: UUID?) {
+        guard item == playlist.currentID else { return }
+        if editing {
+            isScrubbing = canSeek
+            return
+        }
+        guard isScrubbing else { return }
+        isScrubbing = false
+        seek(toSeconds: currentTime)
+        if endedWhileScrubbing && !userPaused && currentTime < duration {
+            mpv.setPaused(false)
+            playback.setPaused(false)
+        }
+        endedWhileScrubbing = false
     }
 
     func seek(toSeconds seconds: Double) {
@@ -1424,6 +1616,9 @@ final class PlayerViewModel: ObservableObject {
     func exportSRT() {
         guard !subtitleCues.isEmpty else { return }
 
+        // Keep the title and content from the same movie even when the
+        // playlist advances while the save panel is open.
+        let content = SubtitleExporter.srt(from: displayedSubtitleCues)
         let panel = NSSavePanel()
         panel.title = "Export Subtitles"
         let baseName = (videoTitle as NSString).deletingPathExtension
@@ -1432,7 +1627,6 @@ final class PlayerViewModel: ObservableObject {
 
         panel.begin { [weak self] response in
             guard let self, response == .OK, let url = panel.url else { return }
-            let content = SubtitleExporter.srt(from: self.displayedSubtitleCues)
             do {
                 try content.write(to: url, atomically: true, encoding: .utf8)
             } catch {

@@ -23,7 +23,7 @@ public enum MotionClock {
     }
 }
 
-public enum MotionMode: String, Sendable, CaseIterable {
+public enum MotionMode: String, Codable, Sendable, CaseIterable {
     case off, auto, x2, x3, fps48, fps60, fps90, fps120
 
     public var fps: Int? {

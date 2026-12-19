@@ -1,8 +1,37 @@
 import SwiftUI
 import AppKit
 
+/// macOS routes the first URL to the player's SwiftUI scene. AppKit
+/// delivers remaining Finder selections to the delegate in the same event.
+/// Defer delivery one main-queue turn so a batch is handled exactly once.
+@MainActor
+final class MediaOpenDelegate: NSObject, NSApplicationDelegate {
+    private let player: PlayerViewModel
+
+    override convenience init() { self.init(player: SuperResVideoPlayerApp.sharedViewModel) }
+
+    init(player: PlayerViewModel) {
+        self.player = player
+        super.init()
+    }
+
+    func receive(_ urls: [URL]) {
+        guard !player.showingOpenURL, !urls.isEmpty else { return }
+        guard !player.isExportingVideo else { player.openExternal(urls); return }
+        player.fileIntake.collect(urls, remember: !player.privatePlayback) { [weak player] selection, remember in
+            player?.openExternal(selection, remember: remember)
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        receive(urls)
+    }
+}
+
 @main
 struct SuperResVideoPlayerApp: App {
+    @NSApplicationDelegateAdaptor(MediaOpenDelegate.self) private var openDelegate
+
     /// Owned here (rather than in ContentView) so the menu-bar commands
     /// below can drive playback too — that's what gives us real keyboard
     /// shortcuts (Space, arrows) instead of mouse-only controls.
@@ -15,7 +44,7 @@ struct SuperResVideoPlayerApp: App {
     /// themselves; menus observe the narrow `menuState` instead.
     /// `static` guarantees a single instance even if SwiftUI re-creates the
     /// App struct.
-    private static let sharedViewModel = PlayerViewModel()
+    fileprivate static let sharedViewModel = PlayerViewModel()
     private var playerViewModel: PlayerViewModel { Self.sharedViewModel }
 
     init() {
@@ -30,10 +59,12 @@ struct SuperResVideoPlayerApp: App {
     }
 
     var body: some Scene {
-        WindowGroup {
+        Window("SuperRes Video Player", id: "player") {
             ContentView(playerViewModel: playerViewModel)
+                .onOpenURL { openDelegate.receive([$0]) }
+                .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         }
-        .defaultSize(width: 1100, height: 900)
+        .defaultSize(width: 1100, height: 640)
         .windowResizability(.contentSize)
         .commands {
             PlaybackCommands(viewModel: playerViewModel)
@@ -65,7 +96,7 @@ struct PlaybackCommands: Commands {
             }
             .keyboardShortcut("o", modifiers: .command)
             .disabled(viewModel.isExportingVideo || viewModel.showingOpenURL)
-            Button("Open URL…") { viewModel.showingOpenURL = true }
+            Button("Open URL…") { viewModel.presentAddress() }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
                 .disabled(viewModel.isExportingVideo || viewModel.showingOpenURL)
             Menu("Open Recent") {
@@ -86,6 +117,10 @@ struct PlaybackCommands: Commands {
         }
 
         CommandMenu("Playback") {
+            Button("Open Location…") { viewModel.presentAddress() }
+                .keyboardShortcut("l", modifiers: .command)
+                .disabled(viewModel.isExportingVideo || viewModel.showingOpenURL)
+            Divider()
             Button(viewModel.wantsPlayback ? "Pause" : "Play") {
                 viewModel.togglePlayPause()
             }
@@ -94,6 +129,12 @@ struct PlaybackCommands: Commands {
 
             Divider()
 
+            Button("Previous Item") { viewModel.previousItem() }
+                .keyboardShortcut("[", modifiers: .command)
+                .disabled(viewModel.playlist.previous == nil || viewModel.isExportingVideo || viewModel.showingOpenURL)
+            Button("Next Item") { viewModel.nextItem() }
+                .keyboardShortcut("]", modifiers: .command)
+                .disabled(viewModel.playlist.next == nil || viewModel.isExportingVideo || viewModel.showingOpenURL)
             Button("Back 10 Seconds") { viewModel.step(by: -10) }
                 .keyboardShortcut(.leftArrow, modifiers: [])
                 .disabled(!viewModel.canSeek)
@@ -112,6 +153,18 @@ struct PlaybackCommands: Commands {
 
             Divider()
 
+            Toggle("Playlist & History", isOn: Binding(
+                get: { viewModel.showingQueue }, set: { viewModel.showingQueue = $0 }
+            ))
+            .keyboardShortcut("p", modifiers: [.command, .shift])
+            Button("Add Files to Playlist…") { viewModel.presentOpenPanel(appending: true) }
+                .disabled(viewModel.isExportingVideo || viewModel.showingOpenURL)
+            RepeatPicker(model: viewModel)
+            Toggle("Performance HUD", isOn: Binding(
+                get: { viewModel.showsHUD }, set: { viewModel.showsHUD = $0 }
+            ))
+            .keyboardShortcut("i", modifiers: .command)
+            Divider()
             Button("Toggle Full Screen") { WindowControl.toggleFullScreen() }
                 .keyboardShortcut("f", modifiers: [])
         }

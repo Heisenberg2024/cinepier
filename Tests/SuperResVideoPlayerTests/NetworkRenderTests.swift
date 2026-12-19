@@ -529,6 +529,69 @@ extension NetworkPlaybackTests {
         print("RECOVER seek retiredMiB=\(retired >> 20)")
     }
 
+    func testPresetChangesReachLiveRendererAndReturnAfterQueuedHDR() async throws {
+        let base = try server()
+        guard let device = MTLCreateSystemDefaultDevice(),
+              MTLFXSpatialScalerDescriptor.supportsDevice(device) else { throw XCTSkip("Needs MetalFX") }
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        let frames = GPUFrames()
+        let renderer = Renderer(device: device, playerViewModel: model, observeFrame: { frames.record($0) })
+        let view = makeView(device, width: 1600, height: 900)
+        view.delegate = renderer
+        let sdr = try MediaSource(network: base + "/clip.mp4")
+        model.load(sdr, remember: false)
+        model.enqueue(try MediaSource(network: base + "/pq.mp4"))
+        model.enqueue(sdr)
+        model.showsHUD = true
+        model.showingQueue = true
+        try await waitFor("playing") { model.isPlaying && model.mpv.latestFrame != nil }
+        let generation = model.mpv.latestFrame?.generation
+        let startTime = model.mpv.playbackTime
+        model.imageMode = .classic
+        model.enhancementStrength = 0.41
+        model.resolutionMode = .x13
+        model.motionMode = .off
+        func check(_ engine: PicturePlan.Engine, _ strength: Double, _ width: Int, hdr: Bool = false) async throws {
+            let before = frames.snapshot
+            try await waitFor("actual \(model.preset) output, HDR \(hdr)") {
+                renderer.sync(with: model)
+                view.draw()
+                let after = frames.snapshot
+                guard model.isPlaying, after.inputs > before.inputs + 1, after.width == width,
+                      model.colorInfo?.isHDR == hdr, let picture = model.currentPicture else { return false }
+                return picture.plan.engine == engine && abs(picture.plan.strength - strength) < 0.001 &&
+                    picture.output.width == width
+            }
+            if hdr {
+                XCTAssertEqual(model.currentPicture?.plan, .original)
+                XCTAssertEqual(frames.snapshot.metalFX + frames.snapshot.warp, before.metalFX + before.warp)
+                XCTAssertNotNil(model.videoExportRestriction)
+            }
+        }
+        let choices: [(QualityPreset, PicturePlan.Engine, Double, Int)] = [
+            (.original, .off, 0, 640), (.balanced, .neural, 0.75, 1280),
+            (.quality, .neural, 0.9, 1280), (.lowPower, .classic, 0.3, 640),
+            (.smoothMotion, .classic, 0.45, 640), (.custom, .classic, 0.41, 832)
+        ]
+        for (preset, engine, strength, width) in choices {
+            model.selectPreset(preset)
+            try await check(engine, strength, width)
+            XCTAssertEqual(model.mpv.latestFrame?.generation, generation)
+            XCTAssertEqual(model.mediaSource, sdr)
+        }
+        XCTAssertGreaterThan(model.mpv.playbackTime, startTime)
+        model.selectPreset(.balanced)
+        try await check(.neural, 0.75, 1280)
+        model.nextItem()
+        try await check(.off, 0, 640, hdr: true)
+        XCTAssertEqual(model.preset, .balanced)
+        model.nextItem()
+        try await check(.neural, 0.75, 1280)
+        XCTAssertEqual(model.preset, .balanced)
+        XCTAssertEqual(frames.snapshot.errors, 0)
+    }
+
     func testNetworkHDRBypassesEnhancementIncludingFirstPicture() async throws {
         let base = try server()
         let model = try makeModel()
@@ -1067,8 +1130,7 @@ final class DisplayTransitions: NSObject, NSWindowDelegate {
 }
 
 extension NetworkPlaybackTests {
-    /// By default use a non-activating panel. The fullscreen and player
-    /// variants temporarily activate a native window on each display.
+    /// Use a non-activating panel except when testing native fullscreen.
     func testWindowAcrossDisplays() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let modeName = env["SRV_WINDOW_TEST"], ["window", "fullscreen", "player"].contains(modeName) else {
@@ -1076,12 +1138,11 @@ extension NetworkPlaybackTests {
         }
         let base = try server()
         let fullscreen = modeName == "fullscreen"
-        let interactive = fullscreen || modeName == "player"
         let autoHeight = env["SRV_AUTO_HEIGHT"].flatMap(Int.init)
         let automatic = autoHeight != nil
         let app = NSApplication.shared
         let originalPolicy = app.activationPolicy()
-        if interactive {
+        if fullscreen {
             guard app.setActivationPolicy(.regular) else { throw XCTSkip("No interactive login session") }
         }
         // SwiftPM runs XCTest without an AppKit event loop. Both panels
@@ -1089,7 +1150,7 @@ extension NetworkPlaybackTests {
         let transitions = DisplayTransitions()
         var events: Task<Void, Never>?
         if !app.isRunning {
-            if interactive { app.finishLaunching() }
+            if fullscreen { app.finishLaunching() }
             events = Task { @MainActor in
                 while !Task.isCancelled {
                     while let event = app.nextEvent(matching: .any, until: .distantPast, inMode: .default, dequeue: true) {
@@ -1102,7 +1163,7 @@ extension NetworkPlaybackTests {
         }
         defer {
             events?.cancel()
-            if interactive { _ = app.setActivationPolicy(originalPolicy) }
+            if fullscreen { _ = app.setActivationPolicy(originalPolicy) }
         }
         let screens = NSScreen.screens
         guard let first = screens.first else { throw XCTSkip("No active window server") }
@@ -1399,13 +1460,20 @@ extension NetworkPlaybackTests {
     /// An MTKView-only window cannot detect redraw storms caused by
     /// publishing unchanged mpv state to the entire SwiftUI control tree.
     private func verifyPlayerWindow(_ model: PlayerViewModel, base: String, screens: [NSScreen]) async throws {
-        let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 900),
-                             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        // Keep the full SwiftUI hierarchy visible on the selected display
+        // without moving keyboard focus or following the active app's Space.
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 900),
+                             styleMask: [.nonactivatingPanel, .titled, .closable, .resizable], backing: .buffered, defer: false)
+        panel.hidesOnDeactivate = false
+        panel.ignoresMouseEvents = true
         panel.isReleasedWhenClosed = false
         panel.title = "SuperResVideoPlayer — Controls test"
+        panel.level = .floating
+        let overlays = ProcessInfo.processInfo.environment["SRV_TEST_OVERLAYS"] ?? "off"
+        model.showsHUD = overlays != "off"
         // The test owns a fixed content rect. A bare NSHostingView otherwise
         // asks for window size extrema on every slider tick, unlike the
-        // window managed by SwiftUI's WindowGroup. Keep all controls live.
+        // window managed by SwiftUI. Exercise the actual overlay hierarchy.
         let host = NSHostingView(rootView: ContentView(playerViewModel: model))
         host.sizingOptions = []
         panel.contentView = host
@@ -1421,14 +1489,14 @@ extension NetworkPlaybackTests {
         let file = URL(fileURLWithPath: path).deletingLastPathComponent().appendingPathComponent("continuous.mp4")
         for source in [try MediaSource(file: file), try MediaSource(network: base + "/continuous.mp4")] {
             model.load(source, remember: false)
+            model.showingQueue = overlays == "queue"
             for screen in screens {
                 let number = try XCTUnwrap(screen.deviceDescription[.init("NSScreenNumber")] as? NSNumber)
                 let role = CGDisplayIsBuiltin(number.uint32Value) != 0 ? "internal" : "external"
                 let bounds = screen.visibleFrame
                 panel.setFrameOrigin(NSPoint(x: bounds.midX - panel.frame.width / 2,
                                              y: bounds.midY - panel.frame.height / 2))
-                NSApplication.shared.activate(ignoringOtherApps: true)
-                panel.makeKeyAndOrderFront(nil)
+                panel.orderFrontRegardless()
                 let id = "\(source.kind.rawValue) \(role)"
                 let warm = CACurrentMediaTime() + 3
                 try await waitFor("visible controls on \(id)", timeout: 12) {
@@ -1457,12 +1525,21 @@ extension NetworkPlaybackTests {
                 let repeats = sum { $0.frames.presented - $0.frames.presentedReal - $0.frames.presentedSynth }
                 let lastSample = try XCTUnwrap(samples.last)
                 let hz = lastSample.screenHz
+                func meanMS(_ measure: (MotionReadout) -> Double?) -> String {
+                    let times = samples.compactMap(measure)
+                    return times.isEmpty ? "N/A" : String(format: "%.3f", times.reduce(0, +) * 1000 / Double(times.count))
+                }
+                let gpu = meanMS { $0.frames.gpu.mean }
+                let present = meanMS { $0.frames.submitToPresent.mean }
+                XCTAssertEqual(model.showsHUD, overlays != "off")
+                XCTAssertEqual(model.showingQueue, overlays == "queue")
                 print("PLAYER \(id) hz=\(hz) seconds=\(duration) subtitleChanges=\(subtitleChanges) " +
                       "shownInputs=\(rate(real)) shownGenerated=\(rate(generated)) shownRepeats=\(rate(repeats)) " +
                       "metalFXFrames=\(sum { $0.frames.metalFX }) warpFrames=\(sum { $0.frames.warp }) " +
                       "missed=\(sum { $0.missed }) mpvDrops=\(sum { $0.mpvDrops }) " +
                       "expired=\(sum { $0.flow.expired }) zeroCount=\(sum { $0.frames.notPresented }) " +
-                      "uploadBytes=\(sum { $0.timing.uploadBytes }) poolDrops=\(lastSample.timing.surfaceDrops.map(String.init) ?? "N/A")")
+                      "uploadBytes=\(sum { $0.timing.uploadBytes }) poolDrops=\(lastSample.timing.surfaceDrops.map(String.init) ?? "N/A") " +
+                      "overlays=\(overlays) gpuMS=\(gpu) presentMS=\(present)")
                 XCTAssertEqual(model.currentPicture?.input, PixelSize(3840, 2160), id)
                 XCTAssertTrue(panel.screen == screen && panel.occlusionState.contains(.visible), id)
                 XCTAssertEqual(lastSample.mode, .auto, id)

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Exercise the actual SwiftUI WindowGroup on a visible external 5K display.
+"""Exercise the actual SwiftUI player window on a visible external 5K display.
 
 Run sequentially with other graphics tests. One ACT record per published
 window, with durations in ms except t, media, sec, seen and flowSec (s).
 """
 import argparse
+from contextlib import contextmanager
+from http.server import ThreadingHTTPServer
 import os
 from pathlib import Path
 import runpy
@@ -69,10 +71,39 @@ def build(temp, env):
     return bundle / "Contents/MacOS" / NAME
 
 
+@contextmanager
+def media_server(enabled, temp, handler):
+    """Expose only the generated silent clip, never the temporary build tree."""
+    if not enabled:
+        yield None
+        return
+
+    class Clip(handler):
+        def serve(self, send_body):
+            if self.path != "/continuous.mp4":
+                return self.send_error(404)
+            super().serve(send_body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Clip) as server:
+        server.directory = temp
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield server.server_port
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("seconds", type=int, help="12 to 1800 seconds. Allow 8 GiB for 30 minutes.")
-    duration = parser.parse_args().seconds
+    parser.add_argument("--hud", action="store_true", help="Show the performance HUD throughout playback")
+    parser.add_argument("--http", action="store_true", help="Stream the clip from a private loopback HTTP server")
+    parser.add_argument("--across-spaces", action="store_true",
+                        help="Keep the study window visible across Spaces, with mouse clicks passing through")
+    options = parser.parse_args()
+    duration = options.seconds
     if not 12 <= duration <= 1800:
         parser.error("Choose a duration from 12 through 1800 seconds")
     with tempfile.TemporaryDirectory(prefix="srv-window-") as folder:
@@ -82,29 +113,39 @@ def main():
                    SRV_LOCAL_SAMPLE=str(temp / "continuous.mp4"))
         binary = build(temp, env)
         # The same moving 4K60 pattern and silent AAC as --motion-soak.
-        fixtures = runpy.run_path(str(SCRIPT / "test-network.py"))["fixtures"]
-        fixtures(temp, soak=duration + 30, auto_height=2160, auto_rate=60)
+        support = runpy.run_path(str(SCRIPT / "test-network.py"))
+        support["fixtures"](temp, soak=duration + 30, auto_height=2160, auto_rate=60)
+        if options.across_spaces:
+            env["SRV_STUDY_SPACES"] = "1"
+        if options.hud:
+            env["SRV_WINDOW_HUD"] = "1"
         args = [binary, "-ApplePersistenceIgnoreState", "YES", "-NSQuitAlwaysKeepsWindows", "NO"]
         rows = []
         finished = False
-        with subprocess.Popen(args, env=env, cwd=temp, stdout=subprocess.PIPE, text=True) as app:
-            # A stalled main thread cannot honor the in-app watchdog.
-            timeout = threading.Timer(duration + 60, app.kill)
-            timeout.start()
-            try:
-                for line in app.stdout:
-                    if line.startswith(("ACT ", "VIS ", "FINISHED ", "FAILED ")):
-                        print(line, end="", flush=True)
-                    if line.startswith("ACT "):
-                        rows.append(dict(item.split("=", 1) for item in line.split()[1:]))
-                    if line.startswith("FINISHED "):
-                        finished = True
-                if app.wait() != 0 or not finished:
-                    raise RuntimeError("The study exited before completion")
-            finally:
-                timeout.cancel()
-                if app.poll() is None:
-                    app.kill()
+        with media_server(options.http, temp, support["Handler"]) as port:
+            if port:
+                env["SRV_LOOP_PORT"] = str(port)
+            with subprocess.Popen(args, env=env, cwd=temp, stdout=subprocess.PIPE, text=True) as app:
+                # A stalled main thread cannot honor the in-app watchdog.
+                timeout = threading.Timer(duration + 60, app.kill)
+                timeout.start()
+                try:
+                    for line in app.stdout:
+                        if line.startswith(("ACT ", "VIS ", "FINISHED ", "FAILED ")):
+                            print(line, end="", flush=True)
+                        if line.startswith("ACT "):
+                            rows.append(dict(item.split("=", 1) for item in line.split()[1:]))
+                        if line.startswith("FINISHED "):
+                            finished = True
+                    if app.wait() != 0 or not finished:
+                        raise RuntimeError("The study exited before completion")
+                finally:
+                    timeout.cancel()
+                    if app.poll() is None:
+                        app.kill()
+        expected = "http" if options.http else "local"
+        if any(row["sourceType"] != expected or row["hud"] != str(options.hud).lower() for row in rows):
+            raise ValueError("Unexpected media source or HUD state")
         check(rows, duration)
 
 

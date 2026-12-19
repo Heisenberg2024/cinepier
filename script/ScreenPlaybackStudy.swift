@@ -57,13 +57,25 @@ enum ScreenPlaybackStudy {
             NSApp.terminate(nil)
             return
         }
+        // A regular window can end up behind a fullscreen Space on the
+        // second display. Keep this opt-in behavior out of the shipped app.
+        let acrossSpaces = env["SRV_STUDY_SPACES"] == "1"
+        if acrossSpaces {
+            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            window.ignoresMouseEvents = true
+            window.level = .floating
+        }
         let r = screen.visibleFrame
         window.setFrameOrigin(CGPoint(x: r.maxX - window.frame.width - 28, y: r.minY + 28))
-        window.makeKeyAndOrderFront(nil)
+        if acrossSpaces {
+            window.orderFrontRegardless()
+            NSApp.deactivate()
+        } else {
+            window.makeKeyAndOrderFront(nil)
+        }
         model.privatePlayback = true
-        model.imageMode = .auto
-        model.resolutionMode = .auto
-        model.motionMode = .auto
+        model.selectPreset(.auto)
+        model.showsHUD = env["SRV_WINDOW_HUD"] == "1"
         start = CACurrentMediaTime()
         visibleToken = NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
@@ -114,6 +126,8 @@ enum ScreenPlaybackStudy {
                 " sw=\(ms(t.softwareRender.mean)) deferred=\(t.deferredDraws) poolDrops=\(num(t.surfaceDrops)) uploadBytes=\(t.uploadBytes) intermediateBytes=\(num(t.intermediateBytes))"
             p +=
                 " av=\(ms(m.avSync)) dec=\(num(m.decoderDrops)) out=\(num(m.outputDrops)) pressure=\(ProcessInfo.processInfo.thermalState.rawValue) physical=\(physicalMiB()) metal=\(metal)"
+            let source = model.mediaSource?.isStream == true ? "http" : "local"
+            p += " sourceType=\(source) hud=\(model.showsHUD) buffer=\(num(m.bufferSeconds)) cache=\(num(m.totalBytes))"
             note(p)
             if dt >= dur && pos >= dur && total >= dur {
                 finished = true
@@ -126,7 +140,12 @@ enum ScreenPlaybackStudy {
                 }
             }
         }
-        model.load(file, remember: false)
+        if let port = env["SRV_LOOP_PORT"].flatMap(UInt16.init), port > 0,
+           let stream = try? MediaSource(network: "http://127.0.0.1:\(port)/continuous.mp4") {
+            model.load(stream, remember: false)
+        } else {
+            model.load(file, remember: false)
+        }
         // An occluded window can stop producing readouts altogether.
         DispatchQueue.main.asyncAfter(deadline: .now() + dur + 26) {
             if !finished {
