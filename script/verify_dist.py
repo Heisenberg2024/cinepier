@@ -187,8 +187,13 @@ def verify_app(app, minimum):
         raise SystemExit("Bundle minimum exceeds requested macOS")
     for name in ("AppIcon.icns", NAME + " License.txt", "Third-Party Notices.md"):
         required(resources / name)
-    for name in ("Shaders.metal", "CinePier.svg", "en.lproj/Welcome.strings", "zh-Hans.lproj/Welcome.strings"):
-        required(resources / BUNDLE / "Contents/Resources" / name)
+    required(resources / "zh-Hans.lproj/InfoPlist.strings")
+    module = resources / BUNDLE / "Contents/Resources"
+    for name in ("Shaders.metal", "CinePier.svg"):
+        required(module / name)
+    for language in ("en", "zh-Hans"):
+        for name in ("Welcome.strings", "Localizable.strings"):
+            required(module / f"{language}.lproj" / name)
     roots = [main, helpers / "ffmpeg", helpers / "ffprobe"]
     if set(helpers.iterdir()) != set(roots[1:]) or set(main.parent.iterdir()) != {main}:
         raise SystemExit("Unexpected helper or executable")

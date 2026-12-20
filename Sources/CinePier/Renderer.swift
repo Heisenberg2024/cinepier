@@ -361,8 +361,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     // MARK: MTKViewDelegate
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-        // Auto evaluates the actual drawable in draw(in:) and waits for a
-        // stable discrete scale before replacing a scaler.
+        // Auto waits for a stable target in draw(in:) before replacing a scaler.
     }
 
     func draw(in view: MTKView) {
@@ -419,8 +418,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             forLoad: settings.sourceEpoch, at: tick, after: lastInputSerial,
             rate: settings.rate, playing: settings.isPlaying,
             acceptEarlyPair: cursor.canAdvanceEarly, displayHz: hz, lead: lead, continuous: continuous)
-        // Hold the last display result while libmpv drains a color
-        // transition. Never retag the previous pixels or flash a clear.
+        // Hold the last presentation during seeks and color transitions.
+        // Never retag the previous pixels or flash a clear.
         if case .hold = selection { return }
         let frame = selection.frame
         let inputColor = SurfaceColorState.Input(frame?.color, highPrecision: frame?.metalFormat == PipelineFormat.metal)
@@ -930,7 +929,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             sr = "unsupported"
         } else if output.width > input.width {
             sr = String(format: "MetalFX %.1fx", Double(output.width) / Double(input.width))
-        } else if settings.picture.scale == .auto {
+        } else if settings.picture.scale.factor == nil {
             sr = "native"
         } else {
             sr = settings.picture.scale == .off || settings.hdrSource ? "off" : "unavailable"

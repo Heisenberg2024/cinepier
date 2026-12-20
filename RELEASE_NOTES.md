@@ -1,14 +1,40 @@
-# CinePier · Unreleased
+# CinePier 1.4
 
 **Every Frame, Enhanced.** · **每一帧，皆不凡。**
 
 Native AI Video Player for macOS<br>
 专为 Apple Silicon 打造的原生 AI 视频播放器
 
-Local builds produce `CinePier.app` and `CinePier.zip`, with an optional
-`CinePier.dmg`. The new bundle identifier is `com.heisenberg2024.cinepier`.
-Settings, history and permissions are separate from the earlier app. Update
-[browser bookmarks](README.md#open-from-a-browser) to use `cinepier://open`.
+**[Download CinePier.dmg · 下载磁盘映像](https://github.com/Heisenberg2024/cinepier/releases/download/v1.4/CinePier.dmg)** · Apple Silicon · macOS 26+
+
+Open the DMG and drag CinePier into Applications. This build uses an
+ad-hoc signature and has not been notarized by Apple. It bundles libmpv,
+FFmpeg and FFprobe. Website resolution requires a separate yt-dlp installation.
+The [release page](https://github.com/Heisenberg2024/cinepier/releases/tag/v1.4)
+provides SHA-256 checksums and a separate source archive with the playback
+dependencies and Homebrew recipes.
+
+- Press **⌘,** to switch between English and Simplified Chinese or change
+  the appearance. Both settings follow macOS by default.
+- Choose 4K or 5K for playback and export. Auto follows the window or
+  display up to 5K and adapts to the playback load.
+- When you seek, the last frame stays visible until the new one is ready.
+
+打开 DMG，将 CinePier 拖入“应用程序”。此版本使用本地临时签名，未经 Apple 公证。
+已内置 libmpv、FFmpeg 和 FFprobe。解析网站视频需另行安装 yt-dlp。
+
+- 按 **⌘,** 切换简体中文、English 和浅色、深色外观。两项设置默认跟随系统。
+- 播放和导出可手动选择 4K、5K 超分。播放时自动模式会根据窗口、屏幕和负载调整，最高 5K。
+- 拖动进度条或快进快退时保留上一帧，直到新画面就绪。
+
+**Upgrading from SuperResVideoPlayer** — The bundle identifier is now
+`com.heisenberg2024.cinepier`. Settings, history and permissions are
+separate from the earlier app. If you use Private Playback, enable it before
+opening a video. Update [browser bookmarks](README.md#open-from-a-browser)
+to use `cinepier://open`.
+
+从旧版 SuperResVideoPlayer 升级时，偏好、历史记录和系统权限不会迁移。
+如需无痕播放，请在打开视频前重新开启。浏览器书签请改用 `cinepier://open`。
 
 See the [changelog](CHANGELOG.md) and [local build guide](README.md#local-builds)
 for current behavior and packaging instructions.

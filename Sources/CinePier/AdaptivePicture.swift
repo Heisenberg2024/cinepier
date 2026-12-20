@@ -139,7 +139,7 @@ final class AdaptivePicture {
         }
         let fps = (nominalInterval.map { 1 / $0 } ?? observedFPS) * settings.rate
         var plan = PicturePlan.resolve(request, source: source, canvas: settings.display.canvas(drawable: drawable),
-                                       fullScreen: settings.display.fullScreen, fps: fps, load: level,
+                                       fps: fps, load: level,
                                        motionLoad: motionLevel, metalFX: metalFX, hdr: settings.hdrSource, lineArt: lineArt)
         plan.scale = stabilizer.choose(plan.scale, at: now, immediate: request.scale != .auto ||
                                        level >= 2 || !metalFX || settings.hdrSource)

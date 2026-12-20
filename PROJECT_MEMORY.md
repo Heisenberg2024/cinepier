@@ -4,7 +4,7 @@
 
 - 品牌 CinePier，专为 Apple Silicon 打造的原生 AI 视频播放器。GitHub 仓库 [Heisenberg2024/cinepier](https://github.com/Heisenberg2024/cinepier)，简介为 `Native AI Video Player for macOS`。本地 `origin` 使用 `https://github.com/Heisenberg2024/cinepier.git`。
 - Swift 包、可执行程序和本地发行文件用 `CinePier`。应用标识 `com.heisenberg2024.cinepier`，只注册 `cinepier://`。偏好、历史和系统授权独立，Max 模型优先从 `Application Support/CinePier` 读取，缺失时只读兼容旧位置。
-- `script/package-resources.sh` 从 1024 像素 `AppIcon.png` 生成开发和发行用的 AppIcon.icns，在副本中固定资源包标识为主应用标识加 `.resources` 并重新签名。欢迎页载入 `Sources/CinePier/CinePier.svg`，中英文欢迎页和关于文案在 `Sources/CinePier/Localization/`，与着色器同在 `CinePier_CinePier.bundle`。构建和测试保留 `SRV_*` 参数，早期验收归档保留当时的产物名和哈希。
+- `script/package-resources.sh` 从 1024 像素 `AppIcon.png` 生成开发和发行用的 AppIcon.icns，在副本中固定资源包标识为主应用标识加 `.resources` 并重新签名。欢迎页载入 `Sources/CinePier/CinePier.svg`，中英文界面资源在 `Sources/CinePier/Localization/`，与着色器同在 `CinePier_CinePier.bundle`。构建和测试保留 `SRV_*` 参数，早期验收归档保留当时的产物名和哈希。
 - GPL-3.0-or-later。SwiftPM tools 6.4，Swift 5 模式，macOS 26+。开发机 macOS 27.0.1 arm64、M3 Max、36 GiB。2026-12-18 从干净的 `2599bca` 开始。最初缺少 mpv 开发头文件，`bash run-tests.sh` 在 Cmpv 编译时报错。
 - 应用是 SwiftUI / AppKit，入口 `CinePierApp` 共享 `PlayerViewModel`。播放时钟独立刷新，菜单订阅 MenuState。纯逻辑和测试分别在 CinePierCore 和 CinePierCoreTests，播放器集成测试在 CinePierTests。
 - 基线仅处理本地路径。libmpv 用 vo=libmpv、hwdec=auto-copy，事件线程通知主队列，独立 renderQueue 将软件 RGB 写入 IOSurface 像素缓冲池。16 位 rgba64le 失败回退 bgr0；这一步需要 CPU 可见内存，非解码表面直出。基线用 CVMetalTextureCache 包装，命令完成前保留源缓冲。
@@ -12,10 +12,29 @@
 - 开发前的 HDR 仅识别元数据，图层为 SDR。第四阶段的播放变化见下文。Max 的 Real-ESRGAN 只用于离线导出，播放预览 Neural。MediaImporter 调用 FFmpeg，字幕用 Speech 和 FoundationModels，VideoExporter 独立走 AVFoundation、Metal、HEVC，禁止 HDR 导出。
 - 开发用 `bash run-tests.sh`、`SRV_BUILD_ONLY=1 bash make-app.sh`，构建缓存放在系统临时目录。`bash make-dist.sh` 用 Homebrew 依赖打包、附许可证、本地签名并生成 zip。不自动发布。
 
+## 界面偏好
+
+- 2026-12-20，`CinePierApp` 的 SwiftUI `Settings` 场景注册 ⌘,，播放中也可从“更多”进入。自定义 `.appSettings` 命令放在同一场景，放在播放器场景会出现两个入口。空格、方向键、M 和 F 只在播放器获得焦点且未打开网址表单时生效。
+- `PlayerViewModel.interface` 单独发布 `appAppearance` 和 `interfaceLanguage`，默认均为 `system`。外观通过 `NSApp.appearance` 在跟随系统、浅色、深色间切换。设置与现有播放器共享音量、画质预设、超分辨率、HDR 输出和无痕状态，切换外观或语言不重建 Metal 视图。
+- `PlayerStrings` 按 macOS 语言优先级从 SwiftPM 资源包选 `zh-Hans` 或 `en`，缺省回退英文。应用界面与字幕识别、翻译语言独立。进度和错误在显示时本地化。打包时另将简体中文 `InfoPlist.strings` 放入主包。`InterfacePreferencesTests` 核验偏好、语言匹配、文案与格式参数，`PlayerInterfaceTests` 核验切换时的画面身份与尺寸。
+- `MenuBarLocalization` 在语言切换、窗口聚焦和菜单重建时更新“文件、编辑、显示、窗口、帮助”等标题与已知命令，保留原响应链和快捷键。AppKit 按启动语言识别“显示”，改名后原生全屏命令可能移到“窗口”，此时由 SwiftUI 在“显示”补上 ⌃⌘F。帮助搜索框、第三方服务和系统对话框仍由 macOS 管理。`MenuBarLocalizationTests` 覆盖双向切换、原生命令、动态菜单与用户内容隔离。
+- `PlayerAbout` 和打开、保存面板的应用文案订阅同一语言设置，面板打开后不重写文件名。轨道语言、性能数据、mpv 已知错误按界面语言显示，媒体标题和外部诊断保留原文。对比控件、警告及错误使用 `InterfacePreferences.swift` 的动态颜色，视频和字幕样式独立。`InterfacePreferencesTests` 还检查两套配色的文字对比度、轨道名与导出建议名。
+
+## 跳转与超分辨率（2026-12-20）
+
+- 同一条目拖动进度条或前后跳转时，`MPVPlayer.seek` 立即作废旧帧和插帧历史。已有画面时 `holdForSeek` 让 `frameForDisplay` 返回 `.hold`，Metal 图层保留已呈现的画面。连续跳转沿用此状态，当前代次发布首帧或换片、关闭时解除。不能只等 `PLAYBACK_RESTART`，新帧可能还在渲染。
+- `VideoSurface` 在主线程按屏幕缓存 Core Graphics 原生模式像素，屏幕参数变化时更新，缺少原生标志则用当前模式。播放 Auto 全屏用面板像素，窗口还受 drawable 和窗口 backing 尺寸限制。按片源比例适配，最高 5120×2880。保留高帧率和负载降档，1440p60 上限 1.5×，4K60 默认原尺寸。HDR 继续旁路。
+- `ScaleMode` 增加 4K、5K，设置、画质面板、视频菜单与 Custom 共用。手动目标独立于窗口和自动降档，竖片交换宽高，超过目标不缩小。原有 1.3×、1.5×、2× 固定倍率保留。`VideoExporter.Configuration` 按首帧解析同一选项，手动可选 5K，离线 Auto 仍在 4K 内选固定倍率。用 `python3 script/test-network.py --filter 'testScrubAndStepsHold|testFiveKAndFourKReach|testManualFiveKExport|PicturePolicyTests|PictureSettingsTests'` 回归。
+
 ## TODO
 
 1. 待验证 macOS 26 实机、真实广域网播放、物理显示器热拔插和整机睡眠。公开站点仅获元数据查询授权。数字声画测试不涵盖扬声器和面板的物理延迟。
-2. 公开发行前另行准备完整对应源码、依赖许可复核与正式签名公证。不要自动推送或发布。
+2. 后续正式签名需可用的 Developer ID Application 身份与 Apple 公证。仅在用户明确授权时推送和发布。
+
+## GitHub 发行
+
+- CinePier 1.4（构建 5）对应 `v1.4`，目标为 Apple Silicon / macOS 26+。本地 ad-hoc 签名，未经 Apple 公证。主包和二进制内嵌版本由同一份 `Info.plist` 提供。更新版本时同步检查 README、CHANGELOG 和 RELEASE_NOTES。
+- 在物理绝对路径下运行 `python3 -B script/prepare_runtime.py --tahoe <新目录>`，用同一 `SRV_PLAYBACK_PREFIX` 执行 `python3 -B script/test-network.py --release` 和 `bash make-dist.sh --require-macos 26 --dmg`。发布资产包括 `CinePier.dmg`、`SHA256SUMS` 和含应用源码、依赖源码、配方及补丁的源码包。依赖版本和摘要以该构建的 `Homebrew-Formulae.tsv` 为准。公开前核对标签、安装包版本、签名、校验和以及草稿附件。
 
 ## 复现基线
 
@@ -55,7 +74,7 @@ Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原�
 - 对比用 `VideoPresentation` 的同一视口与片元着色器，对比插帧之后、图像处理之前和处理之后的纹理。左右或上下分屏支持拖动；按住 V 临时查看原画，失焦释放；一键关闭同时停用插帧。对比状态不持久化、不参与缓存键和离线导出。
 - `MPVPlayer.FrameSequence` 独立统计真实输入和纹理发布，避免将重复帧和字幕重绘视为漏帧。画面只接纳与渲染设置同一加载代次的图像。暂停时也观察 GPU 处理失败，下一次绘制丢弃插帧深度与缓存并短暂回到原图。关闭插帧释放光流与中间纹理。`RendererStore` 弱持有协调器，末个画面销毁后无需再等绘制。
 - `PictureOptions` 同时为菜单和 `NSSegmentedControl` 提供可用性快照。已复现 SwiftUI 分段选择器无法对 Max 单独禁用且仅传模型引用会显示过时值。拖动、菜单跟踪、切换窗口及弹窗都会退出临时原画。
-- M3 Max 的 1440p30 纹理样片在 2× 插帧下，首级降档优先从 Neural 切到 Classic，保留当前超分。在 5K 外屏实际从 3328×1872 提升至 5120×2880；HTTP 三秒采样分别生成 29.94、29.98 帧/秒。压力继续增加可旁路自动缩放。离线 Auto 禁用窗口边缘容差，避免非标准片源放大超过 4K。
+- M3 Max 的 1440p30 纹理样片在 2× 插帧下，首级降档优先从 Neural 切到 Classic，保留当前超分。在 5K 外屏实际从 3328×1872 提升至 5120×2880；HTTP 三秒采样分别生成 29.94、29.98 帧/秒。压力继续增加可旁路自动缩放。
 
 ## 第二阶段验收
 

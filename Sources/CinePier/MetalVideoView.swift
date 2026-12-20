@@ -1,6 +1,7 @@
 import SwiftUI
 import CinePierCore
 import MetalKit
+import IOKit.graphics
 
 /// Bridges an MTKView (driven by `Renderer`) into SwiftUI.
 struct MetalVideoView: NSViewRepresentable {
@@ -82,6 +83,7 @@ final class VideoSurface: MTKView {
     nonisolated let colorState = SurfaceColorState()
     private var updatePending = false
     private var screenHz = 0
+    private var panel: (display: CGDirectDisplayID, size: PixelSize)?
     private var sourceSize: PixelSize?
     private var headroomTimer: Timer?
     private var powerObservers: [(NotificationCenter, NSObjectProtocol)] = []
@@ -96,6 +98,7 @@ final class VideoSurface: MTKView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         removeWindowObservers()
+        panel = nil
         guard let window else { return }
         model?.attachDisplay(colorState)
         if model != nil {
@@ -126,7 +129,9 @@ final class VideoSurface: MTKView {
         for name in names {
             let owner = name == NSApplication.didChangeScreenParametersNotification ? nil : window
             notifications.append(NotificationCenter.default.addObserver(forName: name, object: owner, queue: .main) {
-                [weak self] _ in self?.publishDisplay()
+                [weak self] _ in
+                if name == NSApplication.didChangeScreenParametersNotification { self?.panel = nil }
+                self?.publishDisplay()
             })
         }
         // A view can be temporarily unparented between power events.
@@ -264,6 +269,21 @@ final class VideoSurface: MTKView {
         publishDisplay()
     }
 
+    /// A scaled desktop can render above or below panel resolution. The
+    /// largest advertised mode can also be a virtual supersampled mode.
+    static func nativePixels(for display: CGDirectDisplayID, active: CGDisplayMode) -> PixelSize {
+        let current = PixelSize(active.pixelWidth, active.pixelHeight)
+        let native = UInt32(kDisplayModeNativeFlag)
+        guard active.ioFlags & native == 0 else { return current }
+        let options = [kCGDisplayShowDuplicateLowResolutionModes as String: true] as CFDictionary
+        guard let modes = CGDisplayCopyAllDisplayModes(display, options) as? [CGDisplayMode],
+              let mode = modes.first(where: { $0.ioFlags & native != 0 && $0.pixelWidth > 0 && $0.pixelHeight > 0 })
+        else { return current }
+        let size = PixelSize(mode.pixelWidth, mode.pixelHeight)
+        return (size.width > size.height) == (current.width > current.height)
+            ? size : PixelSize(size.height, size.width)
+    }
+
     private func publishDisplay() {
         requestColorUpdate()
         guard let window, let screen = window.screen else { return }
@@ -271,7 +291,11 @@ final class VideoSurface: MTKView {
         var maximumFPS = screen.maximumFramesPerSecond
         if let number = screen.deviceDescription[.init("NSScreenNumber")] as? NSNumber,
            let mode = CGDisplayCopyDisplayMode(number.uint32Value) {
-            pixels = PixelSize(mode.pixelWidth, mode.pixelHeight)
+            let display = number.uint32Value
+            if panel?.display != display {
+                panel = (display, Self.nativePixels(for: display, active: mode))
+            }
+            pixels = panel?.size
             if mode.refreshRate.isFinite, (1...1000).contains(mode.refreshRate) {
                 let active = Int(mode.refreshRate.rounded())
                 maximumFPS = maximumFPS > 0 ? min(maximumFPS, active) : active

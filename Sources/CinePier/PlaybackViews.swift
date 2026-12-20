@@ -4,6 +4,7 @@ import SwiftUI
 /// clock. The larger settings/export/subtitle controls tree stays untouched
 /// while the video position advances.
 struct PlaybackTransportView: View {
+    @Environment(\.playerStrings) private var l10n
     @ObservedObject var viewModel: PlayerViewModel
     @ObservedObject private var clock: PlaybackClock
 
@@ -32,16 +33,16 @@ struct PlaybackTransportView: View {
                 }
             )
             .disabled(!viewModel.canSeek)
-            .help(viewModel.canSeek ? "Seek" : "This stream has no seekable timeline.")
-            .accessibilityLabel("Playback position")
-            Text(viewModel.isLive ? "LIVE" : viewModel.duration > 0 ? timeString(viewModel.duration) : "—")
+            .help(l10n(viewModel.canSeek ? "Seek" : "This stream has no seekable timeline."))
+            .accessibilityLabel(l10n("Playback position"))
+            Text(viewModel.isLive ? l10n("LIVE") : viewModel.duration > 0 ? timeString(viewModel.duration) : "—")
                 .frame(minWidth: 43, alignment: .trailing)
         }
         .font(.system(size: 11, weight: .medium))
         .monospacedDigit()
-        .foregroundStyle(.secondary)
+        .foregroundStyle(.primary.opacity(0.76))
         .controlSize(.small)
-        .tint(.white)
+        .tint(.primary)
     }
 }
 

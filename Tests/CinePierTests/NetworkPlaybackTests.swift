@@ -688,6 +688,58 @@ final class NetworkPlaybackTests: XCTestCase {
         XCTAssertFalse(model.canProcessLocalFile)
     }
 
+    func testScrubAndStepsHoldTheLayerUntilTheNewPictureIsReady() async throws {
+        let base = try server()
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        let player = model.mpv
+        model.load(try MediaSource(network: base + "/colors.mp4"), remember: false, startPaused: true)
+        try await waitFor("paused red frame") { model.canSeek && player.latestFrame != nil }
+        let epoch = player.renderSource.epoch
+        func select(_ playing: Bool) -> MPVPlayer.DisplaySelection {
+            player.frameForDisplay(forLoad: epoch, at: CACurrentMediaTime(), after: 0, rate: 1,
+                                   playing: playing, acceptEarlyPair: false, displayHz: 60)
+        }
+        let red = try XCTUnwrap(select(false).frame)
+        try checkSeekPixels(red.pixelBuffer, blue: false, "Expected red before scrubbing")
+        func checkHandoff(from old: MPVPlayer.Frame, blue: Bool, playing: Bool) async throws {
+            XCTAssertFalse(player.isCurrent(old, forLoad: epoch, playing: playing))
+            var result: MPVPlayer.Frame?
+            try await waitFor("first replacement picture") {
+                switch select(playing) {
+                case .clear:
+                    XCTFail("A same-file seek would present black")
+                    return true
+                case .hold: return false
+                case .show(let next):
+                    result = next
+                    return true
+                }
+            }
+            let next = try XCTUnwrap(result)
+            XCTAssertNotEqual(next.generation, old.generation)
+            try checkSeekPixels(next.pixelBuffer, blue: blue, "Expected the new seek target")
+        }
+        let item = model.playlist.currentID
+        model.editTimeline(true, for: item)
+        model.currentTime = 4.5
+        model.editTimeline(false, for: item)
+        try await checkHandoff(from: red, blue: true, playing: false)
+        model.togglePlayPause()
+        try await waitFor("playing blue") { model.isPlaying }
+        let blue = try XCTUnwrap(select(true).frame)
+        model.step(by: -3)
+        try await checkHandoff(from: blue, blue: false, playing: true)
+        let previous = try XCTUnwrap(select(true).frame)
+        model.step(by: 2)
+        model.step(by: -1)
+        model.step(by: 2)
+        try await checkHandoff(from: previous, blue: true, playing: true)
+        model.step(by: -3)
+        model.closeMedia()
+        guard case .clear = select(false) else { return XCTFail("Closing must clear the old layer") }
+    }
+
     func testRapidPausedSeeksAndLoadDoNotCarryFrameHistory() async throws {
         let base = try server()
         let model = try makeModel()

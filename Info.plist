@@ -25,6 +25,13 @@
 	<string>CinePier</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>zh-Hans</string>
+	</array>
 	<key>CFBundleAllowMixedLocalizations</key>
 	<true/>
 	<key>CFBundlePackageType</key>
@@ -38,9 +45,9 @@
 	<key>NSHumanReadableCopyright</key>
 	<string>Bundles mpv/libmpv and FFmpeg (LGPL/GPL). See the project README for license details.</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.3</string>
+	<string>1.4</string>
 	<key>CFBundleVersion</key>
-	<string>4</string>
+	<string>5</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
 	<key>CFBundleURLTypes</key>

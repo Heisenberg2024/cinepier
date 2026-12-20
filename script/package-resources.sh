@@ -7,6 +7,11 @@ RESOURCES="$APP/Contents/Resources"
 BUNDLE="$RESOURCES/CinePier_CinePier.bundle"
 cp -R "$BIN_DIR/CinePier_CinePier.bundle" "$RESOURCES/"
 
+# macOS reads permission prompts from the main bundle, separately from
+# SwiftUI strings in the SwiftPM target. English is in the main Info.plist.
+mkdir -p "$RESOURCES/zh-Hans.lproj"
+cp "$BUNDLE/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" "$RESOURCES/zh-Hans.lproj/"
+
 # SwiftPM derives the resource identifier from the checkout directory.
 # Only edit the staged copy, and renew its signature before signing the app.
 if [ -f "$BUNDLE/Contents/Info.plist" ]; then

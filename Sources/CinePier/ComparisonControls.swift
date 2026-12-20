@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct ComparisonOverlay: View {
+    @Environment(\.playerStrings) private var l10n
     @ObservedObject var model: PlayerViewModel
 
     var body: some View {
@@ -24,16 +25,20 @@ struct ComparisonOverlay: View {
         let x = vertical ? fit.minX + fit.width * comparison.position : fit.midX
         let y = vertical ? fit.midY : fit.minY + fit.height * comparison.position
         return ZStack {
+            // Two contrasting edges stay visible over both bright and dark scenes.
             Rectangle()
+                .fill(.primary)
                 .frame(width: vertical ? 1 : fit.width, height: vertical ? fit.height : 1)
+                .padding(vertical ? .horizontal : .vertical, 1)
+                .background(Color.playerSurface.opacity(0.85))
             Image(systemName: vertical ? "arrow.left.and.right" : "arrow.up.and.down")
                 .font(.caption.bold())
                 .frame(width: vertical ? 24 : 40, height: vertical ? 40 : 24)
-                .background(.black.opacity(0.68), in: Capsule())
-                .overlay(Capsule().stroke(.white.opacity(0.85)))
+                .background(Color.playerSurface, in: Capsule())
+                .overlay(Capsule().stroke(.primary.opacity(0.30)))
         }
-        .foregroundStyle(.white)
-        .shadow(color: .black.opacity(0.8), radius: 2)
+        .foregroundStyle(.primary)
+        .shadow(color: .black.opacity(0.25), radius: 2)
         .frame(width: vertical ? 30 : fit.width, height: vertical ? fit.height : 30)
         .contentShape(Rectangle())
         .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("Video comparison"))
@@ -41,7 +46,7 @@ struct ComparisonOverlay: View {
                 model.dividerPosition = PictureComparison.position(at: value.location, in: fit, mode: comparison.mode)
             })
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Original picture share")
+        .accessibilityLabel(l10n("Original picture share"))
         .accessibilityValue(Text(comparison.position, format: .percent.precision(.fractionLength(0))))
         .accessibilityAdjustableAction { direction in
             let step = direction == .increment ? 0.05 : -0.05
@@ -56,10 +61,10 @@ struct ComparisonOverlay: View {
         let length = vertical ? fit.width : fit.height
         return ZStack {
             if !comparison.mode.isSplit || length * comparison.position > minimum {
-                badge("Original").frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                badge(l10n("Original")).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
             if comparison.mode.isSplit && length * (1 - comparison.position) > minimum {
-                badge("Enhanced").frame(maxWidth: .infinity, maxHeight: .infinity,
+                badge(l10n("Enhanced")).frame(maxWidth: .infinity, maxHeight: .infinity,
                                          alignment: vertical ? .topTrailing : .bottomLeading)
             }
         }
@@ -69,9 +74,10 @@ struct ComparisonOverlay: View {
         .allowsHitTesting(false)
     }
 
-    private func badge(_ name: LocalizedStringKey) -> some View {
-        Text(name).font(.caption.weight(.medium)).foregroundStyle(.white)
+    private func badge(_ name: String) -> some View {
+        Text(name).font(.caption.weight(.medium)).foregroundStyle(.primary)
             .padding(.horizontal, 9).padding(.vertical, 4)
-            .background(.black.opacity(0.62), in: Capsule())
+            .background(Color.playerSurface.opacity(0.96), in: Capsule())
+            .overlay(Capsule().strokeBorder(.primary.opacity(0.18)))
     }
 }

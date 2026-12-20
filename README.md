@@ -11,6 +11,16 @@
 CinePier plays local files and streams on Apple Silicon. Its on-device Metal
 pipeline can clean up detail, upscale a picture and smooth motion during playback.
 
+**[Download CinePier 1.4 · 下载 DMG](https://github.com/Heisenberg2024/cinepier/releases/download/v1.4/CinePier.dmg)** · Apple Silicon · macOS 26+
+
+Open the disk image and drag CinePier to Applications. This build is ad-hoc
+signed and has not been notarized by Apple. Check the
+[release notes, checksums and source](https://github.com/Heisenberg2024/cinepier/releases/tag/v1.4)
+before installing.
+
+打开磁盘映像，将 CinePier 拖入“应用程序”。此版本使用本地临时签名，未经 Apple 公证。
+安装前请查看[发布说明、校验和与源码](https://github.com/Heisenberg2024/cinepier/releases/tag/v1.4)。
+
 ## Features
 
 - **Local and network playback** uses libmpv for demuxing, decoding,
@@ -28,8 +38,9 @@ pipeline can clean up detail, upscale a picture and smooth motion during playbac
   - **Max** — Real-ESRGAN (`realesr-animevideov3`) via Core ML, **export
     only**. To install the model, run
     `bash convert-model.sh`.
-- **Super Resolution** uses Apple's **MetalFX Spatial Scaler** at 1.3×,
-  1.5× or 2×. Auto follows the window and display, including Retina pixels.
+- **Super Resolution** uses Apple's **MetalFX Spatial Scaler**. Auto follows
+  the window and native display resolution up to 5K. Manual choices include
+  4K, 5K, 1.3×, 1.5× and 2×.
 - **Compare** the original and enhanced picture with the **V** key or a
   draggable horizontal or vertical divider. See [Picture controls](#picture-controls).
 - **AI Frame Interpolation** supports Auto, 2×, 3× and target rates of
@@ -59,15 +70,44 @@ pipeline can clean up detail, upscale a picture and smooth motion during playbac
 - **Performance HUD** (⌘I) shows what the GPU generated and which frames
   reached the display. **More → Frame timing** has the detailed counters.
 
+## Settings
+
+Open **CinePier → Settings…** with **⌘,** (Command–Comma). Appearance and
+interface language follow macOS by default. Choose **Light** or **Dark** and
+**简体中文** or **English** independently. Changes take effect immediately
+and persist across launches. Choose **System** to follow macOS again.
+If none of the preferred languages is supported, CinePier uses English.
+
+Settings shares volume, picture preset, super resolution, HDR output and private playback
+with the player controls. The theme applies to the controls and comparison labels.
+Video colors and subtitle styling stay the same.
+
+Changing the language updates **File**, **Edit**, **View**, **Window**, **Help**,
+the performance HUD, **About CinePier** and the player’s labels in open and save
+panels. It preserves filenames, track titles and subtitle language choices.
+macOS controls the Help search field, third-party services and built-in dialog text.
+
+按 **⌘,**（Command 加英文逗号）打开 **CinePier → 设置…**。外观和界面语言默认跟随系统，
+也可以分别选择浅色或深色、简体中文或 English。更改立即生效，重启后保留。
+设置中的音量、画质预设、超分辨率、HDR 输出和无痕播放与播放器同步。更改界面语言不会改变字幕识别或翻译语言。
+在“超分辨率”中选择“自动”，全屏时会匹配显示器原生像素，最高 5K。也可手动选择 4K、5K 或固定倍率。按 **⌘I** 可查看实际处理尺寸。
+切换外观会更新播放控件和画面对比标签，视频色彩和字幕样式保持不变。
+
+切换语言时，顶部的“文件”“编辑”“显示”“窗口”“帮助”等菜单、性能监视器、“关于 CinePier”及打开和保存面板中的播放器文案会同步更新。
+文件名和媒体自带的轨道标题会保留原文。帮助搜索框、第三方服务和系统对话框的内置文案仍由 macOS 决定语言。
+
 ## Player and playlist
 
 Move the pointer to reveal the floating controls. They stay available while
 paused, scrubbing or adjusting a setting. Use **Audio & Subtitles** for tracks
 and local subtitle tools, **Picture Settings** for detailed controls and
 **More** for export. Website quality appears when the resolver finds choices.
+When you drag the timeline or skip within a video, CinePier keeps the last
+picture visible until the new position is ready.
 
 | Shortcut | Action |
 | --- | --- |
+| ⌘, | Settings |
 | ⌘O / ⌘L | Open files / Open URL |
 | Space / ← / → | Play or pause / seek 10 seconds |
 | ↑ / ↓ / M | Change volume / mute |
@@ -141,11 +181,18 @@ Auto. Use the sparkles button to switch all effects off and back on.
   lighter Classic settings on line drawings. This is a texture heuristic.
   UHD normally skips image cleanup. The readout shows the active engine,
   actual strength and processed size.
-- Auto scaling uses the video area in drawable pixels, the current display
-  mode, backing scale, window or fullscreen layout, source rate, playback
-  speed and load. It waits for a stable size before replacing a scaler.
+- **Super Resolution → Auto** fits the video to the window in backing pixels,
+  capped at the display's native resolution. Fullscreen targets the native
+  panel directly. If macOS reports no native mode, CinePier uses the active
+  mode's pixel size. Auto waits for a stable size when moving or resizing
+  the window. Processing targets also depend on source rate and playback speed.
   Sustained missed input frames, slow GPU commands and thermal or memory
   pressure reduce automatic processing. Recovery requires sustained headroom.
+- Choose **4K** (3840×2160) or **5K** (5120×2880) for a fixed processing
+  target independent of window size. Both preserve the aspect ratio, rotate
+  the target for portrait video and leave larger sources at their original
+  size. Manual targets also apply to exports. **⌘I** shows the actual input
+  and processed dimensions. The visible detail still depends on the display.
 - **Max (Export)** uses the optional Core ML model for local exports. Playback
   previews Neural, with Classic fallback. Offline Auto freezes its choice for
   the whole export. Automatic upscale targets fit within 3840×2160 or the
@@ -157,11 +204,11 @@ processed image to fit the screen.
 
 | Source | Auto super resolution | Processed pixels |
 | --- | --- | --- |
-| 720p | 2× | 2560×1440 |
-| 1080p | 2× | 3840×2160 |
+| 720p | 4× | 5120×2880 |
+| 1080p | 2⅔× | 5120×2880 |
 | 1440p30 | 2× | 5120×2880 |
 | 1440p60 | 1.5× | 3840×2160 |
-| 2160p24 / 30 | 1.3× | 4992×2808 |
+| 2160p24 / 30 | 1⅓× | 5120×2880 |
 | 2160p60 | Native | 3840×2160 |
 
 ### Compare the same frame
@@ -497,8 +544,9 @@ libmpv (demux + decode + audio + A/V sync)
   process the selected picture. A fully covered window suspends drawing
   and starts fresh timing samples when visible again. The playback clock
   continues. Closing or replacing media retires old textures even if
-  drawing stays suspended. Seeking clears motion history
-  and depth targets while keeping compatible spatial scalers. The renderer
+  drawing stays suspended. During seeks, the layer holds its last presentation
+  until a replacement is ready. The new generation starts with fresh motion
+  history and depth targets while keeping compatible spatial scalers. The renderer
   checks the media load before accepting a frame. Redraws and new inputs
   have separate counters.
 - Auto measures GPU command duration for new work, skips cached draws
@@ -574,7 +622,11 @@ Sources/CinePier/
   NetworkViews.swift           — cache options and playback metrics
   YTDLPService.swift           — bounded, cancellable website lookup
   CinePierApp.swift            — app entry, About panel, commands and Open With events
-  Localization/                — English and Simplified Chinese welcome and About strings
+  InterfacePreferences.swift   — appearance, interface language and SwiftPM string lookup
+  MenuBarLocalization.swift    — standard menu titles and commands, including items added by macOS
+  PlayerSettings.swift         — Settings, About CinePier and shared HDR output picker
+  PlayerMessages.swift         — localizable playback, subtitle and export messages
+  Localization/                — English and Simplified Chinese interface resources
   CinePier.svg                 — scalable welcome mark in the SwiftPM resource bundle
   MediaIntake.swift            — batched Finder files, drops and external links
   ContentView.swift            — player surface and auto-hiding overlays

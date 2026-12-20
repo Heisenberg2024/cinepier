@@ -89,7 +89,10 @@ public enum VideoMath {
         guard factor > 1 else { return (inputWidth, inputHeight) }
 
         func dimension(_ input: Int) -> Int {
-            var output = min(maxDimension, max(input, Int(Double(input) * factor)))
+            // A fitted ratio can multiply back to one ULP below an integer
+            // (854 × (3840 / 854)). Restore it before even-pixel alignment.
+            let scaled = (Double(input) * factor).nextUp
+            var output = min(maxDimension, max(input, Int(scaled)))
             if alignment > 1, output >= alignment {
                 let aligned = output - output % alignment
                 if aligned >= input { output = aligned }

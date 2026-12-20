@@ -1,6 +1,22 @@
 # Changelog
 
-## Unreleased
+## 1.4
+
+### Settings, language and appearance
+
+- Open Settings with ⌘, to choose English or Simplified Chinese and Light
+  or Dark appearance. Both follow macOS by default. The menu bar, About
+  panel, player controls and performance readouts update during playback.
+- Adjust volume, picture preset, super resolution, HDR output and private
+  playback in Settings or from the player. Language changes preserve media
+  titles, edited filenames and subtitle language choices.
+
+### Resolution and seeking
+
+- Auto fits the picture to the window or native display up to 5K, subject
+  to playback load. Select 4K or 5K manually for playback or video export.
+- Keep the last displayed frame visible during a seek until a replacement
+  arrives. Discard stale frames and motion history across consecutive seeks.
 
 ### CinePier
 

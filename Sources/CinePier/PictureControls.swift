@@ -37,10 +37,11 @@ struct PictureOptions<Value: Hashable> {
 
 extension PictureOptions where Value == ImageMode {
     static func image(_ model: PlayerViewModel) -> Self {
-        Self(title: "AI Image Enhancer", selection: model.imageMode, enabled: model.colorInfo?.bypassSDREffects != true,
-             choices: [.init("Off", .off), .init("Auto", .auto), .init("Classic", .classic),
-                       .init("Neural", .neural, enabled: !model.superResolutionUnsupported),
-                       .init("Max (Export)", .max, enabled: model.maxAvailable, help: model.maxHelp)]) {
+        let l10n = model.interface.strings
+        return Self(title: l10n("AI Image Enhancer"), selection: model.imageMode, enabled: model.colorInfo?.bypassSDREffects != true,
+             choices: [.init(l10n("Off"), .off), .init(l10n("Auto"), .auto), .init(l10n("Classic"), .classic),
+                       .init(l10n("Neural"), .neural, enabled: !model.superResolutionUnsupported),
+                       .init(l10n("Max (Export)"), .max, enabled: model.maxAvailable, help: l10n(model.maxHelp))]) {
             guard $0 != .max || model.maxAvailable,
                   $0 != .neural || !model.superResolutionUnsupported else { return }
             model.imageMode = $0
@@ -50,18 +51,23 @@ extension PictureOptions where Value == ImageMode {
 
 extension PictureOptions where Value == ScaleMode {
     static func scale(_ model: PlayerViewModel) -> Self {
-        Self(title: "Super Resolution", selection: model.resolutionMode,
+        let l10n = model.interface.strings
+        return Self(title: l10n("Super Resolution"), selection: model.resolutionMode,
              enabled: !model.superResolutionUnsupported && model.colorInfo?.bypassSDREffects != true,
-             choices: [.init("Off", .off), .init("Auto", .auto), .init("1.3×", .x13),
-                       .init("1.5×", .x15), .init("2.0×", .x2)]) { model.resolutionMode = $0 }
+             choices: [.init(l10n("Off"), .off), .init(l10n("Auto"), .auto), .init("1.3×", .x13),
+                       .init("1.5×", .x15), .init("2.0×", .x2),
+                       .init("4K", .fourK, help: "3840 × 2160"), .init("5K", .fiveK, help: "5120 × 2880")]) {
+            model.resolutionMode = $0
+        }
     }
 }
 
 extension PictureOptions where Value == ComparisonMode {
     static func compare(_ model: PlayerViewModel) -> Self {
-        Self(title: "Compare", selection: model.compareMode, enabled: model.isLoaded,
-             choices: [.init("Enhanced", .enhanced), .init("Original", .original),
-                       .init("Left / Right", .leftRight), .init("Top / Bottom", .topBottom)]) {
+        let l10n = model.interface.strings
+        return Self(title: l10n("Compare"), selection: model.compareMode, enabled: model.isLoaded,
+             choices: [.init(l10n("Enhanced"), .enhanced), .init(l10n("Original"), .original),
+                       .init(l10n("Left / Right"), .leftRight), .init(l10n("Top / Bottom"), .topBottom)]) {
             model.compareMode = $0
         }
     }
@@ -94,7 +100,6 @@ struct PictureSegments<Value: Hashable>: NSViewRepresentable {
         control.segmentDistribution = .fillProportionally
         control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         control.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        control.setAccessibilityLabel(options.title)
         return control
     }
 
@@ -104,7 +109,11 @@ struct PictureSegments<Value: Hashable>: NSViewRepresentable {
     }
 
     func apply(to control: NSSegmentedControl) {
+        control.setAccessibilityLabel(options.title)
         for (index, choice) in options.choices.enumerated() {
+            if control.label(forSegment: index) != choice.title {
+                control.setLabel(choice.title, forSegment: index)
+            }
             control.setEnabled(options.enabled && choice.enabled, forSegment: index)
             control.setToolTip(choice.help, forSegment: index)
         }
@@ -114,6 +123,7 @@ struct PictureSegments<Value: Hashable>: NSViewRepresentable {
 }
 
 struct PresetActions: View {
+    @Environment(\.playerStrings) private var l10n
     let model: PlayerViewModel
     // A Menu caches its content independently of the surrounding popover.
     // Only subscribe to choices that can change its checkmarks or availability.
@@ -129,10 +139,10 @@ struct PresetActions: View {
             Button {
                 model.selectPreset(preset)
             } label: {
-                Label(preset.title, systemImage: model.preset == preset ? "checkmark" : preset.symbol)
+                Label(l10n(preset.title), systemImage: model.preset == preset ? "checkmark" : preset.symbol)
             }
-            .help(preset == .custom && !model.hasCustomPreset
-                  ? "Change any picture or motion setting to save Custom." : preset.summary)
+            .help(l10n(preset == .custom && !model.hasCustomPreset
+                  ? "Change any picture or motion setting to save Custom." : preset.summary))
             .disabled((preset == .custom && !model.hasCustomPreset) ||
                       ((preset == .balanced || preset == .quality) && model.superResolutionUnsupported) ||
                       model.colorInfo?.bypassSDREffects == true)
@@ -141,14 +151,15 @@ struct PresetActions: View {
 }
 
 struct PictureControls: View {
+    @Environment(\.playerStrings) private var l10n
     @ObservedObject var model: PlayerViewModel
 
     private var bypass: Bool { model.colorInfo?.bypassSDREffects == true }
     private var picture: String? {
         guard let result = model.currentPicture else { return nil }
         let plan = result.plan
-        let engine = plan.engine == .off ? "Off" :
-            String(format: "%@ %.0f%%", plan.engine.rawValue.capitalized, plan.strength * 100)
+        let engine = plan.engine == .off ? l10n("Off") :
+            String(format: "%@ %.0f%%", l10n(plan.engine.rawValue.capitalized), plan.strength * 100)
         let output = result.output
         return "\(engine) · \(output.width)×\(output.height)"
     }
@@ -156,79 +167,80 @@ struct PictureControls: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("Picture", systemImage: "wand.and.stars").font(.headline)
+                Label(l10n("Picture"), systemImage: "wand.and.stars").font(.headline)
                 Spacer()
-                Menu(model.preset.title) { PresetActions(model: model) }
+                Menu(l10n(model.preset.title)) { PresetActions(model: model) }
                     .frame(width: 162)
-                    .accessibilityLabel("Picture preset")
+                    .accessibilityLabel(l10n("Picture preset"))
                     .disabled(bypass)
             }
             if let notice = model.hdrNotice {
-                Label(notice, systemImage: "sun.max").font(.callout).foregroundStyle(.orange)
+                Label(notice, systemImage: "sun.max").font(.callout).foregroundStyle(Color.playerWarning)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                note(model.preset.summary)
+                note(l10n(model.preset.summary))
             }
             Divider()
             if let info = model.colorInfo, VideoSignal(info)?.transfer.hdr == true {
                 VStack(alignment: .leading, spacing: 7) {
-                    Picker("HDR output", selection: $model.hdrPreference) {
-                        Text("Auto").tag(HDRPreference.auto)
-                        Text("SDR Tone Mapping").tag(HDRPreference.sdr)
-                    }
-                    .pickerStyle(.segmented)
-                    note("Auto uses EDR when the display and signal allow it. HDR playback is experimental. SDR effects stay off.")
+                    HDROutputPicker(model: model)
+                    note(l10n("Auto uses EDR when the display and signal allow it. HDR playback is experimental. SDR effects stay off."))
                 }
                 Divider()
             }
             VStack(alignment: .leading, spacing: 7) {
-                Text("Image Enhancement").fontWeight(.medium)
+                Text(l10n("Image Enhancement")).fontWeight(.medium)
                 PictureSegments(options: .image(model))
-                    .frame(maxWidth: .infinity).help(model.maxHelp)
+                    .frame(maxWidth: .infinity).help(l10n(model.maxHelp))
                 HStack(spacing: 10) {
-                    Text(model.imageMode == .auto ? "Strength limit" : "Strength").foregroundStyle(.secondary)
+                    Text(l10n(model.imageMode == .auto ? "Strength limit" : "Strength")).foregroundStyle(.secondary)
                     Slider(value: $model.enhancementStrength, in: 0...1, step: 0.01)
-                        .accessibilityLabel(model.imageMode == .auto ? "Maximum strength" : "Enhancement strength")
+                        .accessibilityLabel(l10n(model.imageMode == .auto ? "Maximum strength" : "Enhancement strength"))
                     Text(model.enhancementStrength, format: .percent.precision(.fractionLength(0)))
                         .monospacedDigit().frame(width: 39, alignment: .trailing)
                 }
                 .disabled(model.imageMode == .off || bypass)
-                note(model.maxHelp)
+                note(l10n(model.maxHelp))
             }
             VStack(alignment: .leading, spacing: 7) {
-                Text("Super Resolution").fontWeight(.medium)
+                Text(l10n("Super Resolution")).fontWeight(.medium)
                 PictureSegments(options: .scale(model))
                     .frame(maxWidth: .infinity)
-                    .help("Auto uses the visible video dimensions, source frame rate, GPU time and system pressure.")
                 if model.superResolutionUnsupported {
-                    note("MetalFX scaling is unavailable. Neural falls back to Classic.")
+                    note(l10n("MetalFX scaling is unavailable. Neural falls back to Classic."))
+                } else if !bypass {
+                    if model.resolutionMode == .auto {
+                        note(l10n("Auto fits the window and native display resolution up to 5K. High frame rates or heavy load may reduce the target."))
+                    } else if model.resolutionMode.target != nil {
+                        note(l10n("4K and 5K preserve the aspect ratio and never shrink larger videos. The selection also applies to exports."))
+                    }
                 }
             }
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("Frame Interpolation").fontWeight(.medium)
+                    Text(l10n("Frame Interpolation")).fontWeight(.medium)
                     Spacer()
-                    Menu(model.motionMode.title) { PictureOptions.motion(model).actions }
-                        .frame(width: 162).accessibilityLabel("AI Frame Interpolation")
+                    Menu(model.motionMode.title(in: l10n)) { PictureOptions.motion(model).actions }
+                        .frame(width: 162).accessibilityLabel(l10n("AI Frame Interpolation"))
                         .disabled(bypass)
                 }
                 if model.nativeFrameInterpolationUnsupported && !bypass {
-                    note("MetalFX interpolation is unavailable. Supported phases use Warp.")
+                    note(l10n("MetalFX interpolation is unavailable. Supported phases use Warp."))
                 }
             }
             Divider()
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
-                    Text("Compare").fontWeight(.medium)
+                    Text(l10n("Compare")).fontWeight(.medium)
                     Spacer()
-                    Text("Hold V for original").foregroundStyle(.secondary).font(.caption)
+                    Text(l10n("Hold V for original")).foregroundStyle(.secondary).font(.caption)
                 }
                 PictureSegments(options: .compare(model)).frame(maxWidth: .infinity)
-                    .help("Drag the divider to compare the same frame. Motion stays in sync.")
+                    .help(l10n("Drag the divider to compare the same frame. Motion stays in sync."))
             }
             HStack {
-                Button("Restore Defaults") { model.resetPresets() }
-                    .help("Select Auto and clear saved Custom settings.")
+                Button(l10n("Restore Defaults")) { model.resetPresets() }
+                    .help(l10n("Select Auto and clear saved Custom settings."))
                     .disabled(bypass)
                 Spacer()
                 if let picture {

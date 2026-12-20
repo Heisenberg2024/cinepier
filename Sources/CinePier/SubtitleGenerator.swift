@@ -117,11 +117,10 @@ final class SubtitleGenerator {
         if cancelled { handler?() }
     }
 
-    /// Optional UI hook: called (on the main queue) with human-readable
-    /// descriptions of long-running internal phases.
-    var onStatus: ((String) -> Void)?
+    /// Report a phase on the main queue. The view chooses the display language.
+    var onStatus: ((PlayerActivity) -> Void)?
 
-    private func reportStatus(_ status: String) {
+    private func reportStatus(_ status: PlayerActivity) {
         Task { @MainActor in self.onStatus?(status) }
     }
 
@@ -209,10 +208,10 @@ final class SubtitleGenerator {
         // isn't installed yet (one-time, may take a moment on first use).
         if let installation = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
             print("CinePier: downloading speech model for \(locale.identifier)…")
-            reportStatus("Downloading speech model for \(locale.localizedString(forIdentifier: locale.identifier) ?? locale.identifier)… (one-time)")
+            reportStatus(.downloading(locale))
             try await installation.downloadAndInstall()
             print("CinePier: speech model installed.")
-            reportStatus("Transcribing audio…")
+            reportStatus(.transcribing)
         } else {
             print("CinePier: speech model already installed.")
         }

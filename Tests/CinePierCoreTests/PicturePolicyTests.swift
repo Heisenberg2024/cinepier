@@ -6,12 +6,40 @@ final class PicturePolicyTests: XCTestCase {
     private let fiveK = PixelSize(5120, 2880)
     private let automatic = PictureRequest(image: .auto, scale: .auto, strength: 1)
 
+    func testPlaybackFitsNativePixelsEvenBetweenOrBeyondFixedFactors() {
+        func output(_ source: PixelSize, _ canvas: PixelSize) -> PixelSize {
+            PicturePlan.resolve(automatic, source: source, canvas: canvas, fps: 30).output(for: source)
+        }
+        XCTAssertEqual(output(hd, fiveK), fiveK)
+        XCTAssertEqual(output(PixelSize(3840, 2160), fiveK), fiveK)
+        XCTAssertEqual(output(hd, PixelSize(3456, 2234)), PixelSize(3456, 1944))
+        XCTAssertEqual(output(hd, PixelSize(6016, 3384)), fiveK)
+        XCTAssertEqual(output(PixelSize(1920, 800), fiveK), PixelSize(5120, 2132))
+        XCTAssertEqual(output(PixelSize(1080, 1920), PixelSize(2880, 5120)), PixelSize(2880, 5120))
+        XCTAssertEqual(output(fiveK, hd), fiveK)
+    }
+
+    func testFixedTargetsFitTheSourceAndRespectEffectRestrictions() {
+        let small = PixelSize(854, 480)
+        let fourK = PictureRequest(image: .off, scale: .fourK, strength: 0)
+        let plan = PicturePlan.resolve(fourK, source: small, canvas: fiveK)
+        XCTAssertEqual(plan.output(for: small), PixelSize(3840, 2158))
+        let target = PictureRequest(image: .off, scale: .fiveK, strength: 0)
+        let uhd = PixelSize(3840, 2160)
+        let manual = PicturePlan.resolve(target, source: uhd, canvas: hd, fps: 60, load: 3, motionLoad: 3)
+        XCTAssertEqual(manual.output(for: uhd), fiveK)
+        XCTAssertEqual(PicturePlan.resolve(target, source: hd, canvas: fiveK, hdr: true), .original)
+        XCTAssertEqual(PicturePlan.resolve(target, source: hd, canvas: fiveK, metalFX: false), .original)
+        XCTAssertEqual(PicturePlan.resolve(target, source: fiveK, canvas: fiveK), .original)
+        XCTAssertEqual(PicturePlan.resolve(target, source: PixelSize(1, 1), canvas: fiveK), .original)
+    }
+
     func testMotionLoadTrimsAutoScaleBeforeTheAutomaticEngine() {
         func plan(_ motion: Int, picture: Int = 0) -> PicturePlan {
             PicturePlan.resolve(automatic, source: hd, canvas: fiveK, fps: 60, load: picture, motionLoad: motion)
         }
-        XCTAssertEqual(plan(1).scale, 2)
-        XCTAssertEqual(plan(2).scale, 1.5)
+        XCTAssertEqual(plan(1).output(for: hd), fiveK)
+        XCTAssertEqual(plan(2).scale, 2)
         XCTAssertEqual(plan(2).engine, .neural)
         XCTAssertEqual(plan(2, picture: 1).engine, .classic)
         XCTAssertEqual(plan(3).scale, 1)
@@ -35,23 +63,22 @@ final class PicturePolicyTests: XCTestCase {
 
     func testFiveKAutoAndHighRateHeadroom() {
         func plan(_ w: Int, _ h: Int, fps: Double = 24) -> PicturePlan {
-            PicturePlan.resolve(automatic, source: PixelSize(w,h), canvas: fiveK,
-                                fullScreen: true, fps: fps)
+            PicturePlan.resolve(automatic, source: PixelSize(w,h), canvas: fiveK, fps: fps)
         }
         let low = plan(1280,720)
-        XCTAssertEqual(low.scale, 2)
+        XCTAssertEqual(low.scale, 4)
         XCTAssertEqual(low.engine, .classic)
         let normal = plan(1920,1080)
         XCTAssertEqual(normal.engine, .neural)
         XCTAssertGreaterThan(normal.strength, 0.3)
         XCTAssertLessThan(normal.strength, 0.8)
-        XCTAssertEqual(normal.scale, 2)
+        XCTAssertEqual(normal.output(for: hd), fiveK)
         XCTAssertEqual(plan(2560,1440, fps: 30).scale, 2)
         XCTAssertLessThan(plan(2560,1440, fps: 60).scale, 2)
         let uhd = plan(3840,2160, fps: 30)
         XCTAssertEqual(uhd.engine, .off)
-        XCTAssertEqual(uhd.scale, 1.3)
-        XCTAssertEqual(uhd.output(for: PixelSize(3840,2160)), PixelSize(4992,2808))
+        XCTAssertEqual(uhd.scale, 4.0 / 3)
+        XCTAssertEqual(uhd.output(for: PixelSize(3840,2160)), fiveK)
         XCTAssertEqual(plan(3840,2160, fps: 60).scale, 1)
         XCTAssertEqual(plan(7680,4320).scale, 1)
     }
@@ -64,12 +91,15 @@ final class PicturePolicyTests: XCTestCase {
         let sdr = DisplayGeometry(screen: hd, points: CGSize(width: 2048, height: 1440),
                                   backing: 2, fullScreen: true, maximumFPS: 60)
         XCTAssertEqual(sdr.canvas(drawable: fiveK), hd)
+        let scaled = DisplayGeometry(screen: fiveK, points: CGSize(width: 1920, height: 1080),
+                                     backing: 2, fullScreen: true)
+        XCTAssertEqual(scaled.canvas(drawable: PixelSize(3840, 2160)), fiveK)
         func scale(_ canvas: PixelSize) -> Double {
             PicturePlan.resolve(automatic, source: hd, canvas: canvas).scale
         }
         XCTAssertEqual(scale(PixelSize(5120,960)), 1)
         XCTAssertEqual(scale(PixelSize(1400,2400)), 1)
-        XCTAssertEqual(scale(PixelSize(2560,1440)), 1.3)
+        XCTAssertEqual(scale(PixelSize(2560,1440)), 4.0 / 3)
         XCTAssertEqual(scale(PixelSize(2880,1620)), 1.5)
         XCTAssertEqual(scale(PixelSize(0,0)), 1)
         let portrait = PicturePlan.resolve(automatic, source: PixelSize(1080,1920), canvas: fiveK)
@@ -105,7 +135,7 @@ final class PicturePolicyTests: XCTestCase {
     func testFirstReductionPreservesFullScreenSpatialDetailWhenDroppingNeural() {
         let source = PixelSize(2560, 1440)
         func reduced(_ request: PictureRequest, load: Int, fps: Double = 30) -> PicturePlan {
-            PicturePlan.resolve(request, source: source, canvas: fiveK, fullScreen: true, fps: fps, load: load)
+            PicturePlan.resolve(request, source: source, canvas: fiveK, fps: fps, load: load)
         }
         let first = reduced(automatic, load: 1)
         XCTAssertEqual(first.engine, .classic)
@@ -126,7 +156,8 @@ final class PicturePolicyTests: XCTestCase {
         XCTAssertEqual(PicturePlan.resolve(manual, source: PixelSize(Int.max,64), canvas: fiveK), .original)
         XCTAssertEqual(PicturePlan.resolve(manual, source: PixelSize(7680,4320), canvas: fiveK).scale, 1)
         XCTAssertEqual(PicturePlan.resolve(manual, source: hd, canvas: fiveK).strength, 1)
-        for factor in [1.0, 0, -1, 2.1, .infinity, .nan] {
+        XCTAssertEqual(hd.upscaled(by: 2.1), PixelSize(4032, 2268))
+        for factor in [1.0, 0, -1, 2.7, .infinity, .nan] {
             XCTAssertNil(hd.upscaled(by: factor))
         }
         XCTAssertEqual(PixelSize(853,479).upscaled(by: 1.3), PixelSize(1108,622))

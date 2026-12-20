@@ -55,8 +55,8 @@ final class VideoExporter: @unchecked Sendable {
     }
 
     struct Configuration {
-        var superResolutionEnabled: Bool
-        var upscaleFactor: Double
+        var scaleMode: ScaleMode
+        private(set) var upscaleFactor = 1.0
         var frameInterpolationMultiplier: Int
         var imageEnhancementEnabled: Bool
         var enhancementEngine: ImageMode
@@ -69,7 +69,6 @@ final class VideoExporter: @unchecked Sendable {
         /// the source has already been remuxed/transcoded down to a single
         /// audio track.
         var audioTrackIndex: Int = 0
-        var automaticScale = false
         var motionMode: MotionMode?
 
         /// Freeze Auto once, before creating the writer. Moving a window
@@ -77,17 +76,20 @@ final class VideoExporter: @unchecked Sendable {
         func resolved(for source: PixelSize) -> Self {
             var result = self
             let target = source.width >= source.height ? PixelSize(3840, 2160) : PixelSize(2160, 3840)
-            let request = PictureRequest(image: enhancementEngine, scale: .auto, strength: enhancementStrength)
-            let plan = PicturePlan.resolve(request, source: source, canvas: target, allowOverscan: false)
+            let request = PictureRequest(image: enhancementEngine, scale: scaleMode, strength: enhancementStrength)
+            let plan = PicturePlan.resolve(request, source: source, canvas: target)
             if imageEnhancementEnabled, enhancementEngine == .auto {
                 result.imageEnhancementEnabled = plan.engine != .off
                 result.enhancementEngine = plan.engine == .neural ? .neural : .classic
                 result.enhancementStrength = plan.strength
             }
-            if superResolutionEnabled, automaticScale {
-                result.superResolutionEnabled = plan.scale > 1
-                result.upscaleFactor = plan.scale
-                result.automaticScale = false
+            if scaleMode == .auto {
+                // Keep the original fixed export tiers within the 4K writer budget.
+                result.upscaleFactor = [2.0, 1.5, 1.3].first { $0 <= plan.scale } ?? 1
+            } else {
+                // Explicit factors keep their existing allocation error
+                // handling. Resolution targets depend on the first sample.
+                result.upscaleFactor = scaleMode.factor ?? plan.scale
             }
             return result
         }
@@ -352,7 +354,7 @@ final class VideoExporter: @unchecked Sendable {
             maxEnhancer = try NeuralEnhancer(device: device)
         }
 
-        if configuration.superResolutionEnabled {
+        if configuration.upscaleFactor > 1 {
             spatialScaler = SpatialPass(device: device, input: PixelSize(inputWidth, inputHeight),
                                         factor: configuration.upscaleFactor, format: .bgra8Unorm, hdr: false)
             guard spatialScaler != nil else {

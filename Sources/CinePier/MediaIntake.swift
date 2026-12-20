@@ -103,12 +103,13 @@ extension PlayerViewModel {
         guard !isExportingVideo, !showingOpenURL else { return }
         let token = beginFileDrop()
         let panel = NSOpenPanel()
-        panel.title = appending ? "Add to Playlist" : "Choose Videos"
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         panel.allowedContentTypes = FileIntake.movieTypes
-        panel.begin { [weak self] response in
+        panel.begin(interface: interface, prompt: appending ? "Add" : "Open", title: {
+            $0(appending ? "Add to Playlist" : "Choose Videos")
+        }) { [weak self] response in
             guard response == .OK else { return }
             self?.finishFileDrop(panel.urls, token: token, appending: appending)
         }

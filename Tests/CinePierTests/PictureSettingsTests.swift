@@ -1,4 +1,5 @@
 import AppKit
+import IOKit.graphics
 import XCTest
 import CinePierCore
 @testable import CinePier
@@ -10,6 +11,32 @@ final class PictureSettingsTests: XCTestCase {
         let store = try XCTUnwrap(UserDefaults(suiteName: key))
         addTeardownBlock { store.removePersistentDomain(forName: key) }
         return store
+    }
+
+    func testNativePixelsIgnoreScaledDesktopModes() throws {
+        var checked = 0
+        for screen in NSScreen.screens {
+            guard let id = (screen.deviceDescription[.init("NSScreenNumber")] as? NSNumber)?.uint32Value,
+                  let active = CGDisplayCopyDisplayMode(id) else { continue }
+            let options = [kCGDisplayShowDuplicateLowResolutionModes as String: true] as CFDictionary
+            let modes = try XCTUnwrap(CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode])
+            let native = modes.filter { $0.ioFlags & UInt32(kDisplayModeNativeFlag) != 0 }
+            let result = VideoSurface.nativePixels(for: id, active: active)
+            print("DISPLAY active=\(active.pixelWidth)x\(active.pixelHeight) native=\(result.width)x\(result.height)")
+            if native.isEmpty {
+                XCTAssertEqual(result, PixelSize(active.pixelWidth, active.pixelHeight))
+                continue
+            }
+            let sizes = native.map { [$0.pixelWidth, $0.pixelHeight].sorted() }
+            XCTAssertTrue(sizes.contains([result.width, result.height].sorted()))
+            // Check a different virtual resolution without changing the desktop.
+            if let scaled = modes.first(where: { !sizes.contains([$0.pixelWidth, $0.pixelHeight].sorted()) }) {
+                let panel = VideoSurface.nativePixels(for: id, active: scaled)
+                XCTAssertTrue(sizes.contains([panel.width, panel.height].sorted()))
+                checked += 1
+            }
+        }
+        if checked == 0 { throw XCTSkip("No display advertises both native and scaled modes") }
     }
 
     func testHDRPolicyPersistsButPresentedSurfaceIsTransient() async throws {
@@ -74,6 +101,30 @@ final class PictureSettingsTests: XCTestCase {
         XCTAssertEqual(model.resolutionMode, .off)
     }
 
+    func testResolutionTargetsShareTheMenuAndCustomPresetAcrossLaunches() throws {
+        let store = try defaults()
+        let hd = PixelSize(1920, 1080)
+        do {
+            let model = PlayerViewModel(store: store)
+            defer { model.mpv.shutdown() }
+            for (label, output) in [("4K", PixelSize(3840, 2160)), ("5K", PixelSize(5120, 2880))] {
+                let options = PictureOptions.scale(model)
+                let choice = try XCTUnwrap(options.choices.first { $0.title == label })
+                options.select(choice.value)
+                let plan = PicturePlan.resolve(model.pictureRequest, source: hd, canvas: hd, fps: 60, load: 3)
+                XCTAssertEqual(plan.output(for: hd), output)
+                XCTAssertEqual(model.preset, .custom)
+                XCTAssertEqual(PictureOptions.scale(model).selection, choice.value)
+            }
+            model.selectPreset(.auto)
+        }
+        let restored = PlayerViewModel(store: store)
+        defer { restored.mpv.shutdown() }
+        restored.selectPreset(.custom)
+        let plan = PicturePlan.resolve(restored.pictureRequest, source: hd, canvas: hd)
+        XCTAssertEqual(plan.output(for: hd), PixelSize(5120, 2880))
+    }
+
     func testMotionMigrationTargetPersistenceAndDisabledChoices() async throws {
         let store = try defaults()
         store.set(3, forKey: "frameInterpolationMultiplier")
@@ -126,9 +177,9 @@ final class PictureSettingsTests: XCTestCase {
     }
 
     func testAutomaticExportFreezesAtSourceBasedSize() {
-        var config = VideoExporter.Configuration(superResolutionEnabled: true, upscaleFactor: 1,
+        var config = VideoExporter.Configuration(scaleMode: .auto,
                                                  frameInterpolationMultiplier: 1, imageEnhancementEnabled: true,
-                                                 enhancementEngine: .auto, enhancementStrength: 1, automaticScale: true)
+                                                 enhancementEngine: .auto, enhancementStrength: 1)
         let small = config.resolved(for: PixelSize(1280,720))
         XCTAssertEqual(small.upscaleFactor, 2)
         XCTAssertEqual(small.enhancementEngine, .classic)
@@ -145,13 +196,16 @@ final class PictureSettingsTests: XCTestCase {
             XCTAssertNotNil(output)
         }
         let fourK = config.resolved(for: PixelSize(3840,2160))
-        XCTAssertFalse(fourK.superResolutionEnabled)
+        XCTAssertEqual(fourK.upscaleFactor, 1)
         XCTAssertFalse(fourK.imageEnhancementEnabled)
         config.enhancementEngine = .max
-        config.automaticScale = false
-        config.upscaleFactor = 1.5
+        config.scaleMode = .x15
         let manual = config.resolved(for: PixelSize(3840,2160))
         XCTAssertEqual(manual.enhancementEngine, .max)
         XCTAssertEqual(manual.upscaleFactor, 1.5)
+        config.scaleMode = .fiveK
+        XCTAssertEqual(config.resolved(for: PixelSize(1080, 1920)).upscaleFactor, 8.0 / 3)
+        XCTAssertEqual(config.resolved(for: PixelSize(3840, 2160)).upscaleFactor, 4.0 / 3)
+        XCTAssertEqual(config.resolved(for: PixelSize(7680, 4320)).upscaleFactor, 1)
     }
 }

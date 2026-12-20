@@ -371,7 +371,7 @@ final class RegressionTests: XCTestCase {
     }
 
     private var exportConfiguration: VideoExporter.Configuration {
-        .init(superResolutionEnabled: false, upscaleFactor: 1,
+        .init(scaleMode: .off,
               frameInterpolationMultiplier: 1, imageEnhancementEnabled: false,
               enhancementEngine: .classic, enhancementStrength: 0,
               durationLimitSeconds: nil)
@@ -624,7 +624,7 @@ final class RegressionTests: XCTestCase {
             XCTAssertThrowsError(try VideoExporter.requireSDR(format: sdr, image: image))
             CVBufferRemoveAttachment(image, kCVImageBufferTransferFunctionKey)
             try VideoExporter.requireSDR(format: sdr, image: image)
-            let config = VideoExporter.Configuration(superResolutionEnabled: false, upscaleFactor: 1,
+            let config = VideoExporter.Configuration(scaleMode: .off,
                 frameInterpolationMultiplier: 1, imageEnhancementEnabled: false, enhancementEngine: .off,
                 enhancementStrength: 0, durationLimitSeconds: nil)
             do {
@@ -722,8 +722,7 @@ final class RegressionTests: XCTestCase {
         let folder = try temporaryDirectory()
         let output = folder.appendingPathComponent("auto.mp4")
         var config = exportConfiguration
-        config.superResolutionEnabled = true
-        config.automaticScale = true
+        config.scaleMode = .auto
         config.imageEnhancementEnabled = true
         config.enhancementEngine = .auto
         config.enhancementStrength = 0.65
@@ -737,6 +736,23 @@ final class RegressionTests: XCTestCase {
         let size = try await track.load(.naturalSize)
         XCTAssertEqual(size, CGSize(width: 1280, height: 720))
         XCTAssertEqual(audio.count, 1)
+    }
+
+    func testManualFiveKExportWritesTheSelectedSize() async throws {
+        guard let file = ProcessInfo.processInfo.environment["SRV_TEST_PLAYBACK_FILE"],
+              ProcessInfo.processInfo.environment["SRV_TEST_HTTP"] != nil,
+              let device = MTLCreateSystemDefaultDevice(), MTLFXSpatialScalerDescriptor.supportsDevice(device)
+        else { throw XCTSkip("Requires the synthetic network fixtures and MetalFX") }
+        let destination = try temporaryDirectory().appendingPathComponent("fiveK.mp4")
+        var config = exportConfiguration
+        config.scaleMode = .fiveK
+        config.durationLimitSeconds = 0.25
+        try await VideoExporter().export(source: URL(fileURLWithPath: file), to: destination,
+                                         configuration: config) { _ in }
+        let asset = AVURLAsset(url: destination)
+        let video = try await asset.loadTracks(withMediaType: .video)
+        let size = try await XCTUnwrap(video.first).load(.naturalSize)
+        XCTAssertEqual(size, CGSize(width: 5120, height: 2880))
     }
 
     func testLocalInterpolationExportKeepsAudioAndFrameTimes() async throws {

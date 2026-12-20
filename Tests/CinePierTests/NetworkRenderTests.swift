@@ -94,6 +94,43 @@ private extension MotionReadout {
 }
 
 extension NetworkPlaybackTests {
+    func testFiveKAndFourKReachTheGPUWithoutReloadingAPausedMovie() async throws {
+        let base = try server()
+        guard let device = MTLCreateSystemDefaultDevice(),
+              MTLFXSpatialScalerDescriptor.supportsDevice(device) else { throw XCTSkip("Needs MetalFX") }
+        let model = try makeModel()
+        defer { model.closeMedia(); model.mpv.shutdown() }
+        let frames = GPUFrames()
+        let renderer = Renderer(device: device, playerViewModel: model, observeFrame: { frames.record($0) })
+        let view = makeView(device, width: 1600, height: 900)
+        view.delegate = renderer
+        model.imageMode = .off
+        model.load(try MediaSource(network: base + "/high.mp4"), remember: false, startPaused: true)
+        try await waitFor("paused 720p") { model.playbackState == .paused && model.mpv.latestFrame != nil }
+        let generation = try XCTUnwrap(model.mpv.latestFrame).generation
+        let panel = PixelSize(5120, 2880)
+        func verify(_ mode: ScaleMode, fullScreen: Bool, expected: PixelSize) async throws {
+            renderer.setDisplay(DisplayGeometry(screen: panel, fullScreen: fullScreen))
+            model.resolutionMode = mode
+            renderer.sync(with: model)
+            let before = frames.snapshot.completed
+            try await waitFor("GPU output \(expected)") {
+                view.draw()
+                let done = frames.snapshot
+                return done.completed > before && PixelSize(done.width, done.height) == expected
+                    && model.currentPicture?.output == expected
+            }
+            XCTAssertEqual(model.mpv.latestFrame?.generation, generation)
+            XCTAssertEqual(model.playbackState, .paused)
+            XCTAssertEqual(frames.snapshot.errors, 0)
+        }
+        try await verify(.auto, fullScreen: true, expected: panel)
+        try await verify(.auto, fullScreen: false, expected: PixelSize(1600, 900))
+        try await verify(.fourK, fullScreen: false, expected: PixelSize(3840, 2160))
+        try await verify(.fiveK, fullScreen: false, expected: panel)
+        try await verify(.off, fullScreen: true, expected: PixelSize(1280, 720))
+    }
+
     func testAutomaticScaleFollowsScreensWithoutReloadingOrRebuildingForEveryResize() async throws {
         let base = try server()
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -133,7 +170,7 @@ extension NetworkPlaybackTests {
                 return model.currentPicture?.output.width == width
             }
         }
-        try await waitForSize(1280)
+        try await waitForSize(1600)
         let first = try XCTUnwrap(model.currentPicture)
         XCTAssertEqual(first.plan.engine, .classic)
         XCTAssertEqual(first.scalerCreations, 1)
@@ -582,8 +619,8 @@ extension NetworkPlaybackTests {
             }
         }
         let choices: [(QualityPreset, PicturePlan.Engine, Double, Int)] = [
-            (.original, .off, 0, 640), (.balanced, .neural, 0.75, 1280),
-            (.quality, .neural, 0.9, 1280), (.lowPower, .classic, 0.3, 640),
+            (.original, .off, 0, 640), (.balanced, .neural, 0.75, 1600),
+            (.quality, .neural, 0.9, 1600), (.lowPower, .classic, 0.3, 640),
             (.smoothMotion, .classic, 0.45, 640), (.custom, .classic, 0.41, 832)
         ]
         for (preset, engine, strength, width) in choices {
@@ -594,7 +631,7 @@ extension NetworkPlaybackTests {
         }
         XCTAssertGreaterThan(model.mpv.playbackTime, startTime)
         model.selectPreset(.balanced)
-        try await check(.neural, 0.75, 1280)
+        try await check(.neural, 0.75, 1600)
         let lastSDR = try XCTUnwrap(model.mpv.latestFrame?.inputSerial)
         pqInputs.withLock { $0.after = lastSDR }
         model.nextItem()
@@ -604,7 +641,7 @@ extension NetworkPlaybackTests {
         XCTAssertGreaterThan(lastPQ, lastSDR)
         pqInputs.withLock { $0.through = lastPQ }
         model.nextItem()
-        try await check(.neural, 0.75, 1280)
+        try await check(.neural, 0.75, 1600)
         XCTAssertEqual(model.preset, .balanced)
         // Recheck all PQ callbacks observed by the time SDR output resumes.
         let pq = pqFrames.snapshot
@@ -901,11 +938,11 @@ extension NetworkPlaybackTests {
             XCTAssertEqual(picture.input, PixelSize(1920, 1080))
             XCTAssertEqual(PixelSize(sample.width, sample.height), picture.output)
             XCTAssertEqual(picture.plan.output(for: picture.input), picture.output)
-            XCTAssertLessThanOrEqual(sample.width, 3840)
-            XCTAssertLessThanOrEqual(sample.height, 2160)
+            XCTAssertLessThanOrEqual(sample.width, 5120)
+            XCTAssertLessThanOrEqual(sample.height, 2880)
             if picture.load == 0 && MTLFXSpatialScalerDescriptor.supportsDevice(device) {
                 XCTAssertEqual(picture.plan.engine, .neural)
-                XCTAssertEqual(picture.plan.scale, 2)
+                XCTAssertEqual(picture.output, PixelSize(5120, 2880))
             }
             XCTAssertLessThan(maxSync, 0.1)
         } else {
@@ -1102,7 +1139,7 @@ extension NetworkPlaybackTests {
                         XCTAssertNotNil(peakAV, id)
                         if descriptor[0] == 2160 {
                             XCTAssertEqual(picture.plan.engine, .off, id)
-                            XCTAssertLessThanOrEqual(picture.plan.scale, descriptor[1] == 60 ? 1 : 1.3, id)
+                            XCTAssertLessThanOrEqual(picture.plan.scale, descriptor[1] == 60 ? 1 : 4.0 / 3, id)
                         } else if picture.load < 2 && MTLFXSpatialScalerDescriptor.supportsDevice(device) {
                             XCTAssertGreaterThan(picture.plan.scale, 1, id)
                             XCTAssertNotEqual(picture.plan.engine, .off, id)
@@ -1386,11 +1423,13 @@ extension NetworkPlaybackTests {
                 XCTAssertEqual(final.errors, 0)
                 if let autoHeight {
                     XCTAssertEqual(picture.input, PixelSize(autoHeight * 16 / 9, autoHeight))
-                    let canvas = PixelSize(min(Int(size.width), mode.pixelWidth), min(Int(size.height), mode.pixelHeight))
+                    let native = VideoSurface.nativePixels(for: display, active: mode)
+                    let canvas = fullscreen ? native : PixelSize(min(Int(size.width), native.width),
+                                                                min(Int(size.height), native.height))
                     let requestedFPS = env["SRV_AUTO_RATE"].flatMap(Double.init) ?? (autoHeight == 720 ? 24 : 30)
                     XCTAssertEqual(sourceFPS, requestedFPS, accuracy: 0.01)
                     let expected = PicturePlan.resolve(model.pictureRequest, source: picture.input, canvas: canvas,
-                                                       fullScreen: fullscreen, fps: sourceFPS,
+                                                       fps: sourceFPS,
                                                        load: picture.load, motionLoad: motion.level, metalFX: MTLFXSpatialScalerDescriptor.supportsDevice(device),
                                                        lineArt: picture.plan.lineArt)
                     XCTAssertEqual(picture.plan, expected)

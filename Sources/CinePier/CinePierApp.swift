@@ -3,21 +3,34 @@ import AppKit
 
 enum CinePierBrand {
     static let name = "CinePier"
-    static func text(_ key: String) -> String {
-        Bundle.module.localizedString(forKey: key, value: nil, table: "Welcome")
+    static func text(_ key: String, in strings: PlayerStrings = InterfaceLanguage.system.resolve()) -> String {
+        strings(key, table: "Welcome")
     }
 
     @MainActor static let mark = Bundle.module.url(forResource: name, withExtension: "svg")
         .flatMap(NSImage.init(contentsOf:))
 
-    @MainActor static func showAboutPanel() {
-        let style = NSMutableParagraphStyle()
-        style.alignment = .center
-        let credits = NSAttributedString(string: text("description"), attributes: [
-            .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
-            .foregroundColor: NSColor.labelColor, .paragraphStyle: style
-        ])
-        NSApp.orderFrontStandardAboutPanel(options: [.applicationName: name, .credits: credits])
+    // The standard About panel formats its version in the launch language
+    // and caches its credits. Keep the panel bound to the same preferences
+    // as Settings, including while both windows are open.
+    @MainActor fileprivate static private(set) var aboutPanel: NSPanel?
+
+    @MainActor static func showAboutPanel(interface: InterfacePreferences) {
+        if let aboutPanel {
+            aboutPanel.makeKeyAndOrderFront(nil)
+            return
+        }
+        let content = NSHostingView(rootView: PlayerAbout(interface: interface))
+        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: content.fittingSize),
+                            styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
+        panel.title = text("about", in: interface.strings)
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+        panel.isReleasedWhenClosed = false
+        panel.contentView = content
+        panel.center()
+        panel.makeKeyAndOrderFront(nil)
+        aboutPanel = panel
     }
 }
 
@@ -27,6 +40,7 @@ enum CinePierBrand {
 @MainActor
 final class MediaOpenDelegate: NSObject, NSApplicationDelegate {
     private let player: PlayerViewModel
+    let menuBar = MenuBarLocalization()
 
     override convenience init() { self.init(player: CinePierApp.sharedViewModel) }
 
@@ -65,6 +79,7 @@ struct CinePierApp: App {
     /// `static` guarantees a single instance even if SwiftUI re-creates the
     /// App struct.
     fileprivate static let sharedViewModel = PlayerViewModel()
+    @StateObject private var interface = sharedViewModel.interface
     private var playerViewModel: PlayerViewModel { Self.sharedViewModel }
 
     init() {
@@ -79,21 +94,49 @@ struct CinePierApp: App {
     }
 
     var body: some Scene {
+        let l10n = interface.strings
         Window(CinePierBrand.name, id: "player") {
             ContentView(playerViewModel: playerViewModel)
+                .playerLanguage(l10n)
+                .onReceive(NotificationCenter.default.publisher(for: NSLocale.currentLocaleDidChangeNotification)) { _ in
+                    interface.refreshLanguage()
+                }
                 .onOpenURL { openDelegate.receive([$0]) }
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         }
         .defaultSize(width: 1100, height: 640)
         .windowResizability(.contentSize)
+        .onChange(of: l10n, initial: true) { _, strings in
+            openDelegate.menuBar.use(strings)
+            CinePierBrand.aboutPanel?.title = CinePierBrand.text("about", in: strings)
+        }
+        .onChange(of: interface.appearance, initial: true) { _, choice in
+            NSApp.appearance = choice.appKitAppearance
+        }
         .commands {
             CommandGroup(replacing: .appInfo) {
-                Button(CinePierBrand.text("about")) { CinePierBrand.showAboutPanel() }
+                Button(CinePierBrand.text("about", in: l10n)) { CinePierBrand.showAboutPanel(interface: interface) }
             }
-            PlaybackCommands(viewModel: playerViewModel)
-            VideoSettingsCommands(viewModel: playerViewModel)
+            PlaybackCommands(viewModel: playerViewModel, l10n: l10n)
+            VideoSettingsCommands(viewModel: playerViewModel, l10n: l10n)
+        }
+
+        Settings {
+            PlayerSettings(model: playerViewModel, interface: interface)
+                .playerLanguage(l10n)
+        }
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                SettingsLink { Text(l10n("Settings…")) }
+                    .keyboardShortcut(",", modifiers: .command)
+            }
         }
     }
+}
+
+extension FocusedValues {
+    // Bare keys belong to the player only while its window owns focus.
+    @Entry var playerShortcuts: Bool?
 }
 
 /// Menu-bar commands — these are what register the keyboard shortcuts.
@@ -105,108 +148,119 @@ struct CinePierApp: App {
 /// loaded, whether an export is running.
 struct PlaybackCommands: Commands {
     let viewModel: PlayerViewModel
+    let l10n: PlayerStrings
+    @FocusedValue(\.playerShortcuts) private var playerShortcuts
     @ObservedObject private var menuState: PlayerViewModel.MenuState
 
-    init(viewModel: PlayerViewModel) {
+    init(viewModel: PlayerViewModel, l10n: PlayerStrings) {
+        self.l10n = l10n
         self.viewModel = viewModel
         self.menuState = viewModel.menuState
     }
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
-            Button("Open File…") {
+            Button(l10n("Open File…")) {
                 viewModel.presentOpenPanel()
             }
             .keyboardShortcut("o", modifiers: .command)
             .disabled(viewModel.isExportingVideo || viewModel.showingOpenURL)
-            Button("Open URL…") { viewModel.presentAddress() }
+            Button(l10n("Open URL…")) { viewModel.presentAddress() }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
                 .disabled(viewModel.isExportingVideo || viewModel.showingOpenURL)
-            Menu("Open Recent") {
-                if viewModel.recent.isEmpty { Text("No Recent Media") }
+            Menu(l10n("Open Recent")) {
+                if viewModel.recent.isEmpty { Text(l10n("No Recent Media")) }
                 ForEach(viewModel.recent) { entry in
                     Button(entry.label) { viewModel.load(entry.source) }
                 }
                 Divider()
-                Button("Clear All History") { viewModel.clearHistory() }
+                Button(l10n("Clear All History")) { viewModel.clearHistory() }
                     .disabled(viewModel.recent.isEmpty)
             }
             .disabled(viewModel.isExportingVideo || viewModel.showingOpenURL)
-            Toggle("Private Playback", isOn: Binding(
+            Toggle(l10n("Private Playback"), isOn: Binding(
                 get: { viewModel.privatePlayback }, set: { viewModel.privatePlayback = $0 }
             ))
-            Button("Close Media") { viewModel.closeMedia() }
+            Button(l10n("Close Media")) { viewModel.closeMedia() }
                 .disabled(viewModel.mediaSource == nil || viewModel.isExportingVideo)
         }
 
-        CommandMenu("Playback") {
-            Button("Open Location…") { viewModel.presentAddress() }
+        // Keep View usable when AppKit assigns its system shortcut to Window.
+        CommandGroup(after: .toolbar) {
+            if l10n("View") != MenuBarTitles.systemViewTitle {
+                Button(l10n("Toggle Full Screen")) { WindowControl.toggleFullScreen() }
+                    .keyboardShortcut("f", modifiers: [.control, .command])
+                    .disabled(playerShortcuts != true)
+            }
+        }
+
+        CommandMenu(l10n("Playback")) {
+            Button(l10n("Open Location…")) { viewModel.presentAddress() }
                 .keyboardShortcut("l", modifiers: .command)
                 .disabled(viewModel.isExportingVideo || viewModel.showingOpenURL)
             Divider()
-            Button(viewModel.wantsPlayback ? "Pause" : "Play") {
+            Button(l10n(viewModel.wantsPlayback ? "Pause" : "Play")) {
                 viewModel.togglePlayPause()
             }
             .keyboardShortcut(.space, modifiers: [])
-            .disabled(!viewModel.canPlayPause)
+            .disabled(playerShortcuts != true || !viewModel.canPlayPause)
 
             Divider()
 
-            Button("Previous Item") { viewModel.previousItem() }
+            Button(l10n("Previous Item")) { viewModel.previousItem() }
                 .keyboardShortcut("[", modifiers: .command)
                 .disabled(viewModel.playlist.previous == nil || viewModel.isExportingVideo || viewModel.showingOpenURL)
-            Button("Next Item") { viewModel.nextItem() }
+            Button(l10n("Next Item")) { viewModel.nextItem() }
                 .keyboardShortcut("]", modifiers: .command)
                 .disabled(viewModel.playlist.next == nil || viewModel.isExportingVideo || viewModel.showingOpenURL)
-            Button("Back 10 Seconds") { viewModel.step(by: -10) }
+            Button(l10n("Back 10 Seconds")) { viewModel.step(by: -10) }
                 .keyboardShortcut(.leftArrow, modifiers: [])
-                .disabled(!viewModel.canSeek)
-            Button("Forward 10 Seconds") { viewModel.step(by: 10) }
+                .disabled(playerShortcuts != true || !viewModel.canSeek)
+            Button(l10n("Forward 10 Seconds")) { viewModel.step(by: 10) }
                 .keyboardShortcut(.rightArrow, modifiers: [])
-                .disabled(!viewModel.canSeek)
+                .disabled(playerShortcuts != true || !viewModel.canSeek)
 
             Divider()
 
-            Button("Volume Up") { viewModel.adjustVolume(by: 5) }
+            Button(l10n("Volume Up")) { viewModel.adjustVolume(by: 5) }
                 .keyboardShortcut(.upArrow, modifiers: [])
-            Button("Volume Down") { viewModel.adjustVolume(by: -5) }
+                .disabled(playerShortcuts != true)
+            Button(l10n("Volume Down")) { viewModel.adjustVolume(by: -5) }
                 .keyboardShortcut(.downArrow, modifiers: [])
-            Button(viewModel.isMuted ? "Unmute" : "Mute") { viewModel.toggleMute() }
+                .disabled(playerShortcuts != true)
+            Button(l10n(viewModel.isMuted ? "Unmute" : "Mute")) { viewModel.toggleMute() }
                 .keyboardShortcut("m", modifiers: [])
+                .disabled(playerShortcuts != true)
 
             Divider()
 
-            Toggle("Playlist & History", isOn: Binding(
+            Toggle(l10n("Playlist & History"), isOn: Binding(
                 get: { viewModel.showingQueue }, set: { viewModel.showingQueue = $0 }
             ))
             .keyboardShortcut("p", modifiers: [.command, .shift])
-            Button("Add Files to Playlist…") { viewModel.presentOpenPanel(appending: true) }
+            Button(l10n("Add Files to Playlist…")) { viewModel.presentOpenPanel(appending: true) }
                 .disabled(viewModel.isExportingVideo || viewModel.showingOpenURL)
-            RepeatPicker(model: viewModel)
-            Toggle("Performance HUD", isOn: Binding(
+            RepeatPicker(model: viewModel).playerLanguage(l10n)
+            Toggle(l10n("Performance HUD"), isOn: Binding(
                 get: { viewModel.showsHUD }, set: { viewModel.showsHUD = $0 }
             ))
             .keyboardShortcut("i", modifiers: .command)
             Divider()
-            Button("Toggle Full Screen") { WindowControl.toggleFullScreen() }
+            Button(l10n("Toggle Full Screen")) { WindowControl.toggleFullScreen() }
                 .keyboardShortcut("f", modifiers: [])
+                .disabled(playerShortcuts != true)
         }
     }
 }
 
-/// The "Video" settings menu — same items as the video's right-click menu
-/// (in full screen: move the pointer to the top of the screen to reveal the
-/// menu bar). Kept OUT of `PlaybackCommands` on purpose: that struct
-/// observes the whole view model (it needs the Play/Pause label), so it
-/// re-evaluates on every time-position tick — nesting this menu there made
-/// it flash and un-clickable during playback. Here the view model is a plain
-/// reference and `SettingsMenuContent` subscribes only to `menuState`.
+/// Keep rapidly changing playback metrics out of the menu hierarchy.
 struct VideoSettingsCommands: Commands {
     let viewModel: PlayerViewModel
+    let l10n: PlayerStrings
 
     var body: some Commands {
-        CommandMenu("Video") {
-            SettingsMenuContent(viewModel: viewModel)
+        CommandMenu(l10n("Video")) {
+            SettingsMenuContent(viewModel: viewModel).playerLanguage(l10n)
         }
     }
 }

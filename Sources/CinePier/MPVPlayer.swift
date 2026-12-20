@@ -110,20 +110,19 @@ final class MPVPlayer {
             return isHDR || !["bt.1886", "srgb", "gamma2.2", "gamma2.4"].contains(gamma)
         }
 
-        /// Short human-readable summary for the UI.
-        var description: String {
-            guard isHDR else {
-                return bitDepth > 8 ? "SDR \(bitDepth)-bit" : "SDR"
-            }
-            let flavour: String
+        // mpv can infer 10,000 / 1,000 from PQ / HLG without mastering
+        // metadata. Do not present those defaults as measured brightness.
+        var signalName: String {
+            guard isHDR else { return "SDR" }
             switch gamma?.lowercased() {
-            case "pq", "st2084", "smpte-st2084": flavour = "PQ"
-            case "hlg", "arib-std-b67": flavour = "HLG"
-            default: flavour = "HDR"
+            case "pq", "st2084", "smpte-st2084": return "PQ"
+            case "hlg", "arib-std-b67": return "HLG"
+            default: return "HDR"
             }
-            // mpv can infer 10,000 / 1,000 from PQ / HLG without mastering
-            // metadata. Do not present those defaults as measured brightness.
-            return "\(flavour) \(bitDepth)-bit"
+        }
+
+        var description: String {
+            isHDR || bitDepth > 8 ? "\(signalName) \(bitDepth)-bit" : signalName
         }
     }
 
@@ -156,11 +155,16 @@ final class MPVPlayer {
     var onPlaybackEnded: (() -> Void)?
     struct Failure {
         enum Reason { case permanent, transient, expired }
-        let message: String
+        let issue: PlayerIssue
+        var message: String { issue.label(in: .english) }
         let reason: Reason
         init(_ message: String, reason: Reason = .permanent) {
-            self.message = message
+            self.issue = .message(message)
             self.reason = reason
+        }
+        init(missingNetworkOption option: String) {
+            issue = .explanation("This mpv version lacks the required network option %@.", option)
+            reason = .permanent
         }
     }
     var onError: ((Failure) -> Void)?
@@ -225,6 +229,9 @@ final class MPVPlayer {
     private var pendingSeek: SeekRequest?
     private var submittedSeek: SeekRequest?
     private var seeking: Bool { pendingSeek != nil || submittedSeek != nil }
+    // PLAYBACK_RESTART can precede the first usable frame. Keep the layer's
+    // last presentation across that gap, without retaining a decoded image.
+    private var holdForSeek = false // stateLock
     // VO reconfiguration retires image history, but must not cancel a
     // completed transport operation waiting for delivery to the UI.
     private var lastSeekGeneration: UInt64 = 0
@@ -304,6 +311,7 @@ final class MPVPlayer {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard epoch == loadEpoch else { return .clear }
+        if holdForSeek && fileReady { return .hold }
         if let transitionImage {
             timedDrawUntil = 0
             return pauseRequested ? .show(transitionImage) : .hold
@@ -897,6 +905,7 @@ final class MPVPlayer {
         requestDelayLocked(0, renew: true)
         pendingSeek = nil
         submittedSeek = nil
+        holdForSeek = false
         frames.clear()
         transitionImage = nil
         timedDrawUntil = 0
@@ -953,7 +962,7 @@ final class MPVPlayer {
             options["autoload-files"] = "no"
             for name in options.keys where getPropertyString("option-info/\(name)/name") == nil {
                 command(["stop"])
-                deliver(epoch) { $0.onError?(Failure("This mpv version lacks the required network option \(name).")) }
+                deliver(epoch) { $0.onError?(Failure(missingNetworkOption: name)) }
                 return
             }
             options.merge(headers.playbackOptions) { _, value in value }
@@ -1031,6 +1040,7 @@ final class MPVPlayer {
         lastSeekGeneration = mediaGeneration
         pendingSeek = SeekRequest(epoch: loadEpoch, generation: lastSeekGeneration, seconds: max(0, seconds))
         _pendingTimePos = nil
+        holdForSeek = holdForSeek || frames.latest != nil || transitionImage != nil
         frames.clear()
         transitionImage = nil
         timedDrawUntil = 0
@@ -1530,6 +1540,7 @@ final class MPVPlayer {
                           hasTarget: !repeated && targetHostTime != nil,
                           color: color, surfaceDrops: surfaceDrops, boundarySkips: boundarySkips)
         frames.append(frame)
+        holdForSeek = false
         // A seek can supersede the hold and resume in the same pending
         // encoding. Re-confirm metadata on every generation's first frame.
         let publish = oldFrame == nil

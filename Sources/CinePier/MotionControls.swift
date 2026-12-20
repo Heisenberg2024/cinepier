@@ -2,19 +2,20 @@ import SwiftUI
 import CinePierCore
 
 extension MotionMode {
-    var title: String {
+    func title(in l10n: PlayerStrings) -> String {
         switch self {
-        case .off: return "Off"
-        case .auto: return "Auto"
+        case .off: return l10n("Off")
+        case .auto: return l10n("Auto")
         case .x2: return "2×"
         case .x3: return "3×"
-        default: return "Target \(fps ?? 0) FPS"
+        default: return l10n.format("Target %lld FPS", fps ?? 0)
         }
     }
 }
 
 extension PictureOptions where Value == MotionMode {
     static func motion(_ model: PlayerViewModel, sourceFPS: Double? = nil, displayHz: Int? = nil) -> Self {
+        let l10n = model.interface.strings
         let source = sourceFPS ?? model.currentMotion?.nominalFPS ?? 0
         let hz = displayHz ?? model.currentMotion?.screenHz ?? 0
         let hdr = model.colorInfo?.bypassSDREffects == true
@@ -24,22 +25,22 @@ extension PictureOptions where Value == MotionMode {
             if mode == .off {
                 reason = nil
             } else if hdr {
-                reason = "Interpolation requires a recognized SDR transfer function."
+                reason = l10n("Interpolation requires a recognized SDR transfer function.")
             } else if source <= 0 || hz <= 0 {
-                reason = mode == .auto ? nil : "Waiting for a video frame rate and display."
+                reason = mode == .auto ? nil : l10n("Waiting for a video frame rate and display.")
             } else if plan.sourceFPS <= 2 {
-                reason = "The playback speed leaves too much time between frames for estimation."
+                reason = l10n("The playback speed leaves too much time between frames for estimation.")
             } else if !plan.supported {
                 let cap = min(plan.sourceFPS * 3, Double(plan.displayHz))
-                reason = cap <= plan.sourceFPS ? "The source already reaches the display or renderer limit." :
-                    String(format: "Targets must exceed %.2f fps and fit within %.2f fps (3×, display and renderer limits).",
+                reason = cap <= plan.sourceFPS ? l10n("The source already reaches the display or renderer limit.") :
+                    l10n.format("Targets must exceed %.2f fps and fit within %.2f fps (3×, display and renderer limits).",
                            plan.sourceFPS, cap)
             } else {
                 reason = nil
             }
-            return Choice(mode.title, mode, enabled: reason == nil, help: reason)
+            return Choice(mode.title(in: l10n), mode, enabled: reason == nil, help: reason)
         }
-        return Self(title: "AI Frame Interpolation", selection: model.motionMode, enabled: true, choices: options) {
+        return Self(title: l10n("AI Frame Interpolation"), selection: model.motionMode, enabled: true, choices: options) {
             selection in
             guard options.contains(where: { $0.value == selection && $0.enabled }) else { return }
             model.motionMode = selection
@@ -72,10 +73,13 @@ extension PictureOptions where Value == MotionMode {
 /// Keep changing telemetry out of the menu hierarchy. Only the open
 /// popover and the compact status row receive the one-second snapshots.
 struct MotionDetails: View {
+    @Environment(\.playerStrings) private var l10n
     @ObservedObject var model: PlayerViewModel
 
+    private var absent: String { l10n("N/A") }
+
     private func number(_ value: Double?, scale: Double = 1) -> String {
-        guard let value, value.isFinite else { return "N/A" }
+        guard let value, value.isFinite else { return absent }
         return String(format: "%.2f", value * scale)
     }
 
@@ -83,7 +87,7 @@ struct MotionDetails: View {
 
     private func row(_ label: String, _ value: String) -> some View {
         HStack(spacing: 20) {
-            Text(label).foregroundStyle(.secondary)
+            Text(l10n(label)).foregroundStyle(.secondary)
             Spacer(minLength: 8)
             Text(value).monospacedDigit()
         }
@@ -91,11 +95,13 @@ struct MotionDetails: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Frame timing").font(.headline)
+            Text(l10n("Frame timing")).font(.headline)
             if let info = model.colorInfo {
-                row("Transfer · Primaries", "\(info.gamma ?? "N/A") · \(info.primaries ?? "N/A")")
-                row("Matrix · Range · Depth", "\(info.matrix ?? "N/A") · \(info.range ?? "N/A") · \(info.bitDepth) bit")
-                row("Presented", model.actualOutput?.description ?? "N/A")
+                row("Transfer · Primaries", "\(info.gamma ?? absent) · \(info.primaries ?? absent)")
+                let depth = info.bitDepth > 0 ? l10n.format("%lld bit", info.bitDepth) : absent
+                let range = info.range.map { l10n($0) } ?? absent
+                row("Matrix · Range · Depth", "\(info.matrix ?? absent) · \(range) · \(depth)")
+                row("Presented", model.actualOutput.map(l10n.displaySummary) ?? absent)
                 Divider()
             }
             if let data = model.currentMotion {
@@ -106,19 +112,20 @@ struct MotionDetails: View {
                 let nominal = data.nominalFPS > 0 ? data.nominalFPS : nil
                 row("Source fps · Speed", "\(number(nominal)) · \(number(model.playbackRate))×")
                 row("Screen limit · Draw limit", "\(data.screenHz) Hz · \(data.plan.displayHz) Hz")
-                row("Selected · Effective target", "\(data.mode.title) · \(number(nominal == nil ? nil : data.plan.targetFPS)) fps")
+                row("Selected · Effective target", "\(data.mode.title(in: l10n)) · \(number(nominal == nil ? nil : data.plan.targetFPS)) \(l10n("fps"))")
                 row("Load level", "\(data.level)/3")
                 if data.playing, data.interval > 0 {
                     let completed = frames.completed - frames.repeats
                     let synthesized = completed > 0 ? 100 * Double(frames.generated) / Double(completed) : nil
                     Divider()
-                    Text("Last \(number(data.interval)) s at \(number(nominal == nil ? nil : data.sampledPlan.targetFPS)) fps target").fontWeight(.medium)
-                    row("Sampled engine · Load level", "\(data.engine) · \(data.sampledLevel)/3")
+                    Text(l10n.format("Last %@ s at %@ fps target", number(data.interval),
+                                     number(nominal == nil ? nil : data.sampledPlan.targetFPS))).fontWeight(.medium)
+                    row("Sampled engine · Load level", "\(l10n(data.engine)) · \(data.sampledLevel)/3")
                     row("Input · Generated per second", "\(number(data.perSecond(data.inputs))) · \(number(data.perSecond(frames.generated)))")
-                    row("Generated share of unique outputs", synthesized == nil ? "N/A" : "\(number(synthesized))%")
-                    row("Presented fps incl. repeats", present ? number(data.perSecond(frames.presented)) : "N/A")
+                    row("Generated share of unique outputs", synthesized == nil ? absent : "\(number(synthesized))%")
+                    row("Presented fps incl. repeats", present ? number(data.perSecond(frames.presented)) : absent)
                     row("Presented real · Generated fps", present ?
-                        "\(number(data.perSecond(frames.presentedReal))) · \(number(data.perSecond(frames.presentedSynth)))" : "N/A")
+                        "\(number(data.perSecond(frames.presentedReal))) · \(number(data.perSecond(frames.presentedSynth)))" : absent)
                     row("MetalFX · Warp · Cuts", "\(frames.metalFX) · \(frames.warp) · \(flow.cuts)")
                     row("MetalFX passes incl. warm-up · Overruns", "\(frames.nativePasses) · \(frames.nativeOverruns)")
                     row("Input gaps · mpv drops · Repeats", "\(data.missed) · \(data.mpvDrops) · \(frames.repeats)")
@@ -129,12 +136,12 @@ struct MotionDetails: View {
                     row("RGB surfaces · CPU upload (MiB)",
                         "\(number(Double(timing.surfaceBytes) / 1_048_576)) · \(number(Double(timing.uploadBytes) / 1_048_576))")
                     row("Intermediates (MiB) · Pool drops since load",
-                        "\(number(timing.intermediateBytes.map { Double($0) / 1_048_576 })) · \(timing.surfaceDrops.map(String.init) ?? "N/A")")
+                        "\(number(timing.intermediateBytes.map { Double($0) / 1_048_576 })) · \(timing.surfaceDrops.map(String.init) ?? absent)")
                     if let skips = timing.boundarySkips, skips > 0 {
                         row("Skipped at color changes since load", String(skips))
                     }
-                    Text("Average time (ms)").fontWeight(.medium)
-                    row("Decoder completion", "N/A")
+                    Text(l10n("Average time (ms)")).fontWeight(.medium)
+                    row("Decoder completion", absent)
                     row("mpv notification to RGB ready", ms(timing.notificationToFrame.mean))
                     row("Software render incl. mpv wait", ms(timing.softwareRender.mean))
                     row("Flow queue · Compute", "\(ms(flow.attempts > 0 ? flow.waitSeconds / Double(flow.attempts) : nil)) · \(ms(flow.computed > 0 ? flow.computeSeconds / Double(flow.computed) : nil))")
@@ -144,11 +151,11 @@ struct MotionDetails: View {
                     row("RGB ready to submit · Present delay", "\(ms(timing.submissionAge.mean)) · \(ms(frames.submitToPresent.mean))")
                     row("Presentation error · mpv A/V offset", "\(ms(frames.clockError.mean)) · \(ms(model.metrics.avSync))")
                 } else {
-                    Text(data.playing ? "Collecting samples…" : "Timing is suspended while playback is paused.")
+                    Text(l10n(data.playing ? "Collecting samples…" : "Timing is suspended while playback is paused."))
                         .foregroundStyle(.secondary)
                 }
             } else {
-                Text("Waiting for video…").foregroundStyle(.secondary)
+                Text(l10n("Waiting for video…")).foregroundStyle(.secondary)
             }
         }
         .font(.callout)

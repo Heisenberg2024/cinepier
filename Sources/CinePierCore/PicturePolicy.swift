@@ -7,10 +7,24 @@ public struct PixelSize: Equatable, Sendable {
     public init(_ width: Int, _ height: Int) { self.width = width; self.height = height }
     public var valid: Bool { VideoMath.canAllocatePlaybackFrame(width: width, height: height) }
 
-    /// Keep intermediate surfaces within the same pixel budget as mpv.
+    static let fourK = PixelSize(3840, 2160)
+    static let fiveK = PixelSize(5120, 2880)
+
+    func fit(in bounds: PixelSize) -> Double {
+        min(Double(bounds.width) / Double(width), Double(bounds.height) / Double(height))
+    }
+
+    /// Resolution presets describe a bounding box, rotated for portrait video.
+    func oriented(like source: PixelSize) -> PixelSize {
+        source.width >= source.height ? self : PixelSize(height, width)
+    }
+
+    /// Keep existing 2× passes (including Neural) within mpv's pixel budget.
+    /// Larger ratios are reserved for targets within the 5K bounding box.
     /// Returning nil leaves final aspect-fit scaling to the presentation pass.
     public func upscaled(by factor: Double) -> PixelSize? {
-        guard valid, width >= 2, height >= 2, factor.isFinite, factor > 1, factor <= 2,
+        guard valid, width >= 2, height >= 2, factor.isFinite, factor > 1,
+              factor <= 2 || factor <= fit(in: PixelSize.fiveK.oriented(like: self)),
               Double(max(width, height)) * factor <= Double(VideoMath.maxTextureDimension) else { return nil }
         let result = VideoMath.upscaledDimensions(inputWidth: width, inputHeight: height, requestedFactor: factor)
         let target = PixelSize(result.width, result.height)
@@ -19,8 +33,8 @@ public struct PixelSize: Equatable, Sendable {
     }
 }
 
-/// Captured on the AppKit thread. The actual drawable remains authoritative
-/// when a window straddles screens or its backing store is being resized.
+/// Captured on the AppKit thread. Fullscreen targets native panel pixels.
+/// A window also respects the drawable and current bounds during live resize.
 public struct DisplayGeometry: Equatable, Sendable {
     public let screen: PixelSize?
     public let points: CGSize
@@ -40,6 +54,7 @@ public struct DisplayGeometry: Equatable, Sendable {
     public func canvas(drawable: PixelSize) -> PixelSize {
         var width = drawable.width, height = drawable.height
         if let screen, screen.width > 0, screen.height > 0 {
+            if fullScreen, width > 0, height > 0 { return screen }
             width = min(width, screen.width)
             height = min(height, screen.height)
         }
@@ -59,15 +74,23 @@ public enum ImageMode: String, Codable, CaseIterable, Sendable {
 }
 
 public enum ScaleMode: String, Codable, CaseIterable, Sendable {
-    case off, auto, x13, x15, x2
+    case off, auto, x13, x15, x2, fourK, fiveK
 
     public var factor: Double? {
         switch self {
-        case .auto: return nil
+        case .auto, .fourK, .fiveK: return nil
         case .off: return 1
         case .x13: return 1.3
         case .x15: return 1.5
         case .x2: return 2
+        }
+    }
+
+    public var target: PixelSize? {
+        switch self {
+        case .fourK: return .fourK
+        case .fiveK: return .fiveK
+        default: return nil
         }
     }
 }
@@ -101,9 +124,8 @@ public struct PicturePlan: Equatable, Sendable {
     }
 
     public static func resolve(_ request: PictureRequest, source: PixelSize, canvas: PixelSize,
-                               fullScreen: Bool = false, fps: Double = 30, load: Int = 0,
-                               motionLoad: Int = 0, metalFX: Bool = true, hdr: Bool = false, lineArt: Bool = false,
-                               allowOverscan: Bool = true) -> PicturePlan {
+                               fps: Double = 30, load: Int = 0, motionLoad: Int = 0,
+                               metalFX: Bool = true, hdr: Bool = false, lineArt: Bool = false) -> PicturePlan {
         // Until mpv software RGB has a verified transfer function, never feed
         // HDR through an SDR reconstruction or perceptual spatial scaler.
         guard source.valid, !hdr else { return .original }
@@ -131,31 +153,23 @@ public struct PicturePlan: Equatable, Sendable {
             }
         }
         guard metalFX else { return result }
-        if let factor = request.scale.factor {
-            if source.upscaled(by: factor) != nil { result.scale = factor }
-            return result
+        let factor: Double
+        if let fixed = request.scale.factor {
+            factor = fixed
+        } else if let target = request.scale.target {
+            factor = source.fit(in: target.oriented(like: source))
+        } else {
+            guard canvas.width > 0, canvas.height > 0, load < 2, motionLoad < 3 else { return result }
+            var fit = min(source.fit(in: canvas), source.fit(in: PixelSize.fiveK.oriented(like: source)))
+            // Preserve the high-rate budget. Dropping Neural already frees
+            // a 2x pass, so avoid rebuilding the scaler in that same window.
+            if highRate && (uhd || large) { fit = min(fit, uhd ? 1 : 1.5) }
+            if load == 1 && !autoNeural { fit = min(fit, uhd ? 1 : large ? 1.3 : 1.5) }
+            // Release one tier from the actual fit, including fractional
+            // targets between tiers. A reduction must never increase size.
+            factor = motionLoad == 2 ? ([2.0, 1.5, 1.3].first { $0 < fit } ?? 1) : fit
         }
-        guard canvas.width > 0, canvas.height > 0, load < 3 else { return result }
-        let fit = min(Double(canvas.width) / Double(source.width), Double(canvas.height) / Double(source.height))
-        // Pick discrete texture sizes. Tolerate a small overscan to avoid
-        // losing a useful tier to title bars and full-screen safe areas.
-        let tolerance = allowOverscan ? (fullScreen ? 1.08 : 1.05) : 1.0
-        var ceiling = uhd ? (highRate ? 1.0 : 1.3) : (large && highRate ? 1.5 : 2)
-        if load >= 2 { ceiling = 1 }
-        // Dropping the Neural pass already removes a 2x reconstruction
-        // and downsample. Avoid also rebuilding the scaler in that window.
-        else if load == 1 && !autoNeural { ceiling = uhd ? 1 : min(ceiling, large ? 1.3 : 1.5) }
-        // Motion sheds synthetic slots before asking Auto scaling to
-        // release one tier. Further sustained pressure may then change
-        // the Auto engine. Explicit user-selected factors returned above.
-        if motionLoad >= 3 { return result }
-        var trimOne = motionLoad == 2 && load < 2
-        for factor in [2.0, 1.5, 1.3] where factor <= ceiling && factor <= fit * tolerance {
-            guard source.upscaled(by: factor) != nil else { continue }
-            if trimOne { trimOne = false; continue }
-            result.scale = factor
-            break
-        }
+        if source.upscaled(by: factor) != nil { result.scale = factor }
         return result
     }
 }

@@ -38,7 +38,8 @@ final class PlayerInterfaceTests: XCTestCase {
         let key = "srv-ui-\(UUID())"
         let prefs = try XCTUnwrap(UserDefaults(suiteName: key))
         let model = PlayerViewModel(store: prefs)
-        let host = NSHostingView(rootView: ContentView(playerViewModel: model))
+        let view = ContentView(playerViewModel: model)
+        let host = NSHostingView(rootView: view.playerLanguage(model.interface.strings))
         host.sizingOptions = []
         let bounds = NSRect(x: 0, y: 0, width: 720, height: 430)
         let window = NSWindow(contentRect: bounds, styleMask: [.titled, .resizable], backing: .buffered, defer: false)
@@ -65,6 +66,10 @@ final class PlayerInterfaceTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(video.bounds.width, 719)
         XCTAssertGreaterThanOrEqual(video.bounds.height, 429)
         for index in 0..<4 {
+            model.interface.language = index.isMultiple(of: 2) ? .english : .simplifiedChinese
+            model.interface.appearance = index.isMultiple(of: 2) ? .light : .dark
+            window.appearance = model.interface.appearance.appKitAppearance
+            host.rootView = view.playerLanguage(model.interface.strings)
             model.showingQueue.toggle()
             model.showsHUD = index >= 2
             model.selectPreset(index.isMultiple(of: 2) ? .original : .balanced)

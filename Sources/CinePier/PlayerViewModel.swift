@@ -50,7 +50,8 @@ final class PlayerViewModel: ObservableObject {
         // ordinary duration refinements shouldn't rebuild an open menu.
         didSet { if (oldValue == 0) != (duration == 0) { menuState.changed() } }
     }
-    @Published var videoTitle: String = "No video loaded"
+    @Published private var mediaTitle: String?
+    var videoTitle: String { mediaTitle ?? interface.strings("No video loaded") }
     @Published var isScrubbing = false
     // mpv auto-pauses at EOF. Keep explicit pause intent separate so a
     // paused seek to the last frame cannot unexpectedly start another movie.
@@ -75,7 +76,8 @@ final class PlayerViewModel: ObservableObject {
 
     /// Set when a file fails to open/decode, so the UI can say why nothing
     /// is playing instead of silently showing a black view.
-    @Published var playbackErrorMessage: String?
+    @Published var playbackIssue: PlayerIssue?
+    var playbackErrorMessage: String? { playbackIssue?.label(in: interface.strings) }
     @Published private(set) var seekable = false {
         didSet { if oldValue != seekable { menuState.changed() } }
     }
@@ -167,19 +169,22 @@ final class PlayerViewModel: ObservableObject {
 
     var hdrNotice: String? {
         guard let colorInfo, colorInfo.bypassSDREffects else { return nil }
+        let l10n = interface.strings
         guard colorInfo.isHDR, VideoSignal(colorInfo) != nil else {
-            return "Unverified color signal · SDR fallback · AI off"
+            return l10n("Unverified color signal · SDR fallback · AI off")
         }
-        guard let actualOutput else { return "\(colorInfo.description) · Waiting for display · AI off" }
+        guard let actualOutput else {
+            return l10n.format("%@ · Waiting for display · AI off", l10n.colorSummary(colorInfo))
+        }
         let output = actualOutput.extended
-            ? String(format: "EDR %.2f×", actualOutput.headroom) : "SDR tone mapping"
-        return "\(colorInfo.description) · \(output) · Experimental · AI off"
+            ? String(format: "EDR %.2f×", actualOutput.headroom) : l10n("SDR tone mapping")
+        return l10n.format("%@ · %@ · Experimental · AI off", l10n.colorSummary(colorInfo), output)
     }
 
     /// One-line description of whatever long-running background work is in
     /// flight (audio extraction, model downloads, transcription,
     /// translation, export), shown in the UI's status row. nil = idle.
-    @Published var statusMessage: String?
+    @Published var statusMessage: PlayerActivity?
 
     /// Live per-second summary from the Metal renderer: input→output
     /// resolution and real vs. synthesized frame counts — ground truth that
@@ -423,7 +428,7 @@ final class PlayerViewModel: ObservableObject {
     }
     private var subtitleTimeline: SubtitleTimeline?
     @Published var subtitleGenerationProgress: Double = 0
-    @Published var subtitleErrorMessage: String?
+    @Published private(set) var subtitleIssue: PlayerIssue?
 
     /// Spoken language to transcribe. Restored from the last session if it's
     /// still supported, else the system's current locale.
@@ -558,6 +563,7 @@ final class PlayerViewModel: ObservableObject {
         func string(_ key: Key) -> String? { store.string(forKey: key.rawValue) }
     }
 
+    let interface: InterfacePreferences
     private let preferences: Preferences
 
     /// Restores persisted quality/enhancement settings.
@@ -602,6 +608,7 @@ final class PlayerViewModel: ObservableObject {
 
     init(store: UserDefaults = .standard, mpv: MPVPlayer = MPVPlayer()) {
         self.mpv = mpv
+        interface = InterfacePreferences(store: store)
         preferences = Preferences(store: store)
         history = PlaybackHistory(store: store)
         let supported = SubtitleGenerator.supportedLocales
@@ -738,7 +745,7 @@ final class PlayerViewModel: ObservableObject {
         speechModelDownloadTask?.cancel()
         speechModelDownloadID += 1
         let myDownloadID = speechModelDownloadID
-        if statusMessage?.hasPrefix("Downloading speech model") == true {
+        if case .downloading = statusMessage {
             statusMessage = nil
         }
 
@@ -760,7 +767,6 @@ final class PlayerViewModel: ObservableObject {
                 return // legacy-engine language; nothing to pre-download
             }
 
-            let name = locale.localizedString(forIdentifier: locale.identifier) ?? locale.identifier
             do {
                 let transcriber = SpeechTranscriber(
                     locale: locale,
@@ -771,7 +777,7 @@ final class PlayerViewModel: ObservableObject {
                 if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
                     guard self.speechModelDownloadID == myDownloadID,
                           !Task.isCancelled else { return }
-                    self.statusMessage = "Downloading speech model for \(name)… (one-time)"
+                    self.statusMessage = .downloading(locale)
                     print("CinePier: downloading speech model for \(bcp47)…")
                     try await request.downloadAndInstall()
                     print("CinePier: speech model for \(bcp47) installed")
@@ -780,28 +786,28 @@ final class PlayerViewModel: ObservableObject {
                       !Task.isCancelled else { return }
                 await self.refreshInstalledSpeechLocales()
                 if self.speechModelDownloadID == myDownloadID {
-                    if self.statusMessage?.hasPrefix("Downloading speech model") == true {
+                    if case .downloading = self.statusMessage {
                         self.statusMessage = nil
                     }
                     self.speechModelDownloadTask = nil
                 }
             } catch is CancellationError {
                 if self.speechModelDownloadID == myDownloadID {
-                    if self.statusMessage?.hasPrefix("Downloading speech model") == true {
+                    if case .downloading = self.statusMessage {
                         self.statusMessage = nil
                     }
                     self.speechModelDownloadTask = nil
                 }
             } catch {
                 guard self.speechModelDownloadID == myDownloadID else { return }
-                if self.statusMessage?.hasPrefix("Downloading speech model") == true {
+                if case .downloading = self.statusMessage {
                     self.statusMessage = nil
                 }
                 guard !Task.isCancelled else {
                     self.speechModelDownloadTask = nil
                     return
                 }
-                self.subtitleErrorMessage = "Couldn't download the speech model for \(name): \(error.localizedDescription)"
+                self.subtitleIssue = .speechModel(locale, error.localizedDescription)
                 self.speechModelDownloadTask = nil
             }
         }
@@ -821,7 +827,7 @@ final class PlayerViewModel: ObservableObject {
         do {
             try load(url.isFileURL ? MediaSource(file: url) : MediaSource(network: url.absoluteString))
         } catch {
-            playbackErrorMessage = error.localizedDescription
+            playbackIssue = PlayerIssue(error)
         }
     }
 
@@ -931,7 +937,7 @@ final class PlayerViewModel: ObservableObject {
         restorePosition = resumeAt
         restorePaused = startPaused
         userPaused = startPaused
-        videoTitle = source.displayName
+        mediaTitle = source.displayName
         mediaSource = source
         rememberSession = item.remember && !privatePlayback
         if source.originalURL.isFileURL {
@@ -969,7 +975,7 @@ final class PlayerViewModel: ObservableObject {
             self.preparationTask = nil
             guard let file else {
                 self.playback.transition(.failed)
-                self.playbackErrorMessage = "This file is unavailable. Check the volume and read permissions."
+                self.playbackIssue = .message("This file is unavailable. Check the volume and read permissions.")
                 return
             }
             self.mediaSource = file
@@ -994,7 +1000,7 @@ final class PlayerViewModel: ObservableObject {
                 self.thumbnail = media.thumbnail
                 self.resolvedLive = media.isLive
                 if media.isLive { self.rememberSession = false }
-                self.videoTitle = media.title ?? source.displayName
+                self.mediaTitle = media.title ?? source.displayName
                 let selection = try media.select(self.quality)
                 let merged = try selection.headers.combined(with: headers, overriding: true)
                 self.playback.transition(.connecting)
@@ -1004,7 +1010,7 @@ final class PlayerViewModel: ObservableObject {
             } catch {
                 guard let self, self.requestID == token, !Task.isCancelled else { return }
                 self.playback.transition(.failed)
-                self.playbackErrorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not resolve the website."
+                self.playbackIssue = .message((error as? LocalizedError)?.errorDescription ?? "Could not resolve the website.")
             }
         }
     }
@@ -1050,7 +1056,7 @@ final class PlayerViewModel: ObservableObject {
         metrics = PlaybackMetrics()
         guard source.isStream, shouldRetry, let delay = settings.retryDelay(after: retryAttempt) else {
             playback.transition(.failed)
-            playbackErrorMessage = failure.message
+            playbackIssue = failure.issue
             return
         }
         playback.transition(.reconnecting)
@@ -1109,7 +1115,7 @@ final class PlayerViewModel: ObservableObject {
         rememberSession = false
         lastSavedTime = 0
         mediaSource = nil
-        videoTitle = "No video loaded"
+        mediaTitle = nil
         seekable = false
         isScrubbing = false
         endedWhileScrubbing = false
@@ -1120,7 +1126,7 @@ final class PlayerViewModel: ObservableObject {
         currentMotion = nil
         currentTime = 0
         duration = 0
-        playbackErrorMessage = nil
+        playbackIssue = nil
         statusMessage = nil // clear any status a superseded operation left behind
 
         // Track lists belong to the previous file; repopulated when mpv
@@ -1140,7 +1146,7 @@ final class PlayerViewModel: ObservableObject {
         subtitleGenerationID += 1
         subtitleCues = []
         subtitleGenerationProgress = 0
-        subtitleErrorMessage = nil
+        subtitleIssue = nil
         isGeneratingSubtitles = false
         translationTask?.cancel()
         translationID += 1
@@ -1246,7 +1252,7 @@ final class PlayerViewModel: ObservableObject {
         guard canProcessLocalFile, let url = currentVideoURL, !isGeneratingSubtitles else { return }
 
         isGeneratingSubtitles = true
-        subtitleErrorMessage = nil
+        subtitleIssue = nil
         subtitleGenerationProgress = 0
         subtitleGenerationID += 1
         let myGeneration = subtitleGenerationID
@@ -1301,14 +1307,14 @@ final class PlayerViewModel: ObservableObject {
                 // files. So extract audio first for anything that isn't
                 // already an audio file.
                 if !MediaImporter.isPureAudioFile(url) {
-                    self.statusMessage = "Extracting audio track…"
+                    self.statusMessage = .extracting
                     let audioURL = try await extractAudio()
                     guard self.subtitleGenerationID == myGeneration else { return }
-                    self.statusMessage = "Transcribing audio…"
+                    self.statusMessage = .transcribing
                     cues = try await transcribe(audioURL, progressBase: 0.15)
                 } else {
                     do {
-                        self.statusMessage = "Transcribing audio…"
+                        self.statusMessage = .transcribing
                         cues = try await transcribe(url, progressBase: 0)
                     } catch is CancellationError {
                         throw CancellationError()
@@ -1317,10 +1323,10 @@ final class PlayerViewModel: ObservableObject {
                         // mislabeled container) — extract audio and retry once.
                         print("CinePier: transcription failed on original file (\(underlying.localizedDescription)); retrying with extracted audio")
                         guard self.subtitleGenerationID == myGeneration else { return }
-                        self.statusMessage = "Extracting audio track…"
+                        self.statusMessage = .extracting
                         let audioURL = try await extractAudio()
                         guard self.subtitleGenerationID == myGeneration else { return }
-                        self.statusMessage = "Transcribing audio…"
+                        self.statusMessage = .transcribing
                         cues = try await transcribe(audioURL, progressBase: 0.15)
                     }
                 }
@@ -1339,7 +1345,7 @@ final class PlayerViewModel: ObservableObject {
                     self.isGeneratingSubtitles = false
                     return
                 }
-                self.subtitleErrorMessage = error.localizedDescription
+                self.subtitleIssue = PlayerIssue(error)
                 self.isGeneratingSubtitles = false
             }
         }
@@ -1365,24 +1371,21 @@ final class PlayerViewModel: ObservableObject {
     func exportEnhancedVideo(durationLimit: Double? = nil) {
         guard canProcessLocalFile, let source = currentVideoURL, !isExportingVideo else { return }
         if let reason = videoExportRestriction {
-            playbackErrorMessage = reason
+            playbackIssue = .message(reason)
             return
         }
 
         let selectedRequest = requestID
         let panel = NSSavePanel()
         let baseName = (videoTitle as NSString).deletingPathExtension
-        let stem = baseName.isEmpty ? "Enhanced" : baseName
-        if let durationLimit {
-            panel.title = "Export Test Clip (\(Int(durationLimit))s)"
-            panel.nameFieldStringValue = "\(stem) (test).mp4"
-        } else {
-            panel.title = "Export Enhanced Video"
-            panel.nameFieldStringValue = "\(stem) (enhanced).mp4"
-        }
+        let l10n = interface.strings
+        panel.nameFieldStringValue = l10n.exportName(baseName, testClip: durationLimit != nil)
         panel.allowedContentTypes = [.mpeg4Movie]
 
-        panel.begin { [weak self] response in
+        panel.begin(interface: interface, prompt: "Export", title: { strings in
+            durationLimit.map { strings.format("Export Test Clip (%llds)", Int($0)) }
+                ?? strings("Export Enhanced Video")
+        }) { [weak self] response in
             guard let self, response == .OK, let destination = panel.url,
                   !self.isExportingVideo, self.requestID == selectedRequest,
                   self.currentVideoURL == source else { return }
@@ -1394,23 +1397,22 @@ final class PlayerViewModel: ObservableObject {
         guard canProcessLocalFile, let source = currentVideoURL, !isExportingVideo else { return }
         guard source.resolvingSymlinksInPath().standardizedFileURL !=
                 destination.resolvingSymlinksInPath().standardizedFileURL else {
-            playbackErrorMessage = "Choose a destination other than the source video."
+            playbackIssue = .message("Choose a destination other than the source video.")
             return
         }
         // Recheck after the save panel closes: video metadata can finish
         // loading while the panel is open.
         if let reason = videoExportRestriction {
-            playbackErrorMessage = reason
+            playbackIssue = .message(reason)
             return
         }
         let token = requestID
         isExportingVideo = true
         exportProgress = 0
-        playbackErrorMessage = nil
+        playbackIssue = nil
 
         var configuration = VideoExporter.Configuration(
-            superResolutionEnabled: superResolutionEnabled,
-            upscaleFactor: upscaleFactor,
+            scaleMode: resolutionMode,
             frameInterpolationMultiplier: frameInterpolationMultiplier,
             imageEnhancementEnabled: imageEnhancementEnabled,
             enhancementEngine: enhancementEngine,
@@ -1418,7 +1420,6 @@ final class PlayerViewModel: ObservableObject {
             durationLimitSeconds: durationLimit,
             // Export the audio track the user selected in the Audio picker.
             audioTrackIndex: selectedAudioStreamIndex,
-            automaticScale: resolutionMode == .auto,
             motionMode: motionMode
         )
         let exporter = VideoExporter()
@@ -1443,19 +1444,19 @@ final class PlayerViewModel: ObservableObject {
             }
             func runExport(from readableSource: URL, using activeExporter: VideoExporter) async throws {
                 try checkRequest()
-                self.statusMessage = "Exporting video… 0.00% (interpolation makes this slower than real time)"
+                self.statusMessage = .startingExport
                 let exportStart = Date()
                 try await activeExporter.export(source: readableSource, to: destination,
                                                 configuration: configuration) { [weak self] progress in
                     guard let self, self.requestID == token, self.videoExporter === activeExporter else { return }
                     self.exportProgress = progress
-                    var text = String(format: "Exporting video… %.2f%%", progress * 100)
+                    var minutes: Double?
                     if progress > 0.001 {
                         let elapsed = Date().timeIntervalSince(exportStart)
                         let remaining = elapsed / progress - elapsed
-                        text += String(format: " — about %.0f min left", max(remaining / 60, 1))
+                        minutes = max(remaining / 60, 1)
                     }
-                    self.statusMessage = text
+                    self.statusMessage = .exporting(progress * 100, minutesLeft: minutes)
                 }
             }
 
@@ -1465,12 +1466,12 @@ final class PlayerViewModel: ObservableObject {
                 // AVAssetReader can't open MKV/WebM/... — repackage first
                 // (stream copy where possible, so this is usually fast).
                 if MediaImporter.needsAudioExtraction(source) {
-                    self.statusMessage = "Checking source colors before repackaging…"
+                    self.statusMessage = .checkingRemux
                     readableSource = try await importer.remuxVideoToMP4(
                         from: source, audioStreamIndex: configuration.audioTrackIndex,
                         request: preparation) { [weak self] progress in
                         guard let self, self.requestID == token, self.videoExporter === exporter else { return }
-                        self.statusMessage = "Repackaging video for export… \(Int(progress * 100))%"
+                        self.statusMessage = .remuxing(Int(progress * 100))
                     }
                     // The remuxed file carries only the selected track, so
                     // downstream stages must read its (sole) first track.
@@ -1487,12 +1488,12 @@ final class PlayerViewModel: ObservableObject {
                     guard case .unreadableSource = error, MediaImporter.isFFmpegAvailable else { throw error }
                     try checkRequest()
                     print("CinePier: export reader failed (\(error.localizedDescription)); transcoding to a compatible format and retrying")
-                    self.statusMessage = "Checking source colors before conversion…"
+                    self.statusMessage = .checkingConversion
                     let compatible = try await importer.transcodeForExport(
                         from: readableSource, audioStreamIndex: configuration.audioTrackIndex,
                         request: preparation) { [weak self] progress in
                         guard let self, self.requestID == token, self.videoExporter === exporter else { return }
-                        self.statusMessage = "Preparing source for export… \(Int(progress * 100))%"
+                        self.statusMessage = .converting(Int(progress * 100))
                     }
                     // Single audio track from here on (see remux above).
                     configuration.audioTrackIndex = 0
@@ -1511,7 +1512,7 @@ final class PlayerViewModel: ObservableObject {
                 }
                 if let exportError = error as? VideoExportError, case .cancelled = exportError { return }
                 if let importError = error as? MediaImportError, case .cancelled = importError { return }
-                self.playbackErrorMessage = error.localizedDescription
+                self.playbackIssue = PlayerIssue(error)
             }
         }
     }
@@ -1568,10 +1569,10 @@ final class PlayerViewModel: ObservableObject {
         let cues = subtitleCues
         let sourceLocale = subtitleLanguage
         isTranslatingSubtitles = true
-        statusMessage = "Translating subtitles with Apple Intelligence…"
+        statusMessage = .startingTranslation
         print("CinePier: translating \(cues.count) cues to \(target) via Apple Intelligence")
 
-        subtitleErrorMessage = nil
+        subtitleIssue = nil
         translationTask = Task { @MainActor in
             var working = cues
             do {
@@ -1591,14 +1592,14 @@ final class PlayerViewModel: ObservableObject {
                     // Publish progressively so translated lines show up
                     // while the rest are still being processed.
                     self.translatedCues = working
-                    self.statusMessage = "Translating subtitles… \(completedCount)/\(cues.count)"
+                    self.statusMessage = .translating(completedCount, total: cues.count)
                 }
                 guard self.translationID == myID else { return }
                 self.isTranslatingSubtitles = false
                 self.statusMessage = nil
                 print("CinePier: translation finished (\(untranslated) line(s) skipped)")
                 if untranslated > 0 {
-                    self.subtitleErrorMessage = "\(untranslated) line(s) could not be reliably translated and kept their original text. Try translating again."
+                    self.subtitleIssue = .untranslated(untranslated)
                 }
             } catch is CancellationError {
                 // Superseded by a newer request or switched off.
@@ -1608,7 +1609,7 @@ final class PlayerViewModel: ObservableObject {
                 self.isTranslatingSubtitles = false
                 self.statusMessage = nil
                 self.translatedCues = []
-                self.subtitleErrorMessage = error.localizedDescription
+                self.subtitleIssue = PlayerIssue(error)
             }
         }
     }
@@ -1621,17 +1622,17 @@ final class PlayerViewModel: ObservableObject {
         // playlist advances while the save panel is open.
         let content = SubtitleExporter.srt(from: displayedSubtitleCues)
         let panel = NSSavePanel()
-        panel.title = "Export Subtitles"
+        let l10n = interface.strings
         let baseName = (videoTitle as NSString).deletingPathExtension
-        panel.nameFieldStringValue = baseName.isEmpty ? "Subtitles.srt" : "\(baseName).srt"
+        panel.nameFieldStringValue = (baseName.isEmpty ? l10n("Subtitles") : baseName) + ".srt"
         panel.allowedContentTypes = [UTType(filenameExtension: "srt") ?? .plainText]
 
-        panel.begin { [weak self] response in
+        panel.begin(interface: interface, prompt: "Export", title: { $0("Export Subtitles") }) { [weak self] response in
             guard let self, response == .OK, let url = panel.url else { return }
             do {
                 try content.write(to: url, atomically: true, encoding: .utf8)
             } catch {
-                self.subtitleErrorMessage = "Couldn't save the .srt file: \(error.localizedDescription)"
+                self.subtitleIssue = .explanation("Couldn't save the .srt file: %@", error.localizedDescription)
             }
         }
     }

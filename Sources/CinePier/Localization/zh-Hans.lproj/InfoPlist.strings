@@ -1,0 +1,2 @@
+"NSSpeechRecognitionUsageDescription" = "CinePier 使用设备端语音识别为你打开的视频生成字幕。只有在所选语言不支持设备端转写且 Mac 改用 Apple 服务器进行识别时，才会上传音频。";
+"NSHumanReadableCopyright" = "包含 mpv/libmpv 和 FFmpeg（LGPL/GPL）。许可详情见项目 README。";
