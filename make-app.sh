@@ -27,7 +27,7 @@ export PKG_CONFIG_PATH="/opt/homebrew/opt/libarchive/lib/pkgconfig${PKG_CONFIG_P
 # managed by the file provider, so builds there stay clean. This also keeps
 # multi-GB build products from being uploaded to iCloud.
 SCRATCH="${TMPDIR:-/tmp}"
-SCRATCH="${SCRATCH%/}/SuperResVideoPlayer-build"   # TMPDIR ends in "/" on macOS
+SCRATCH="${SCRATCH%/}/CinePier-build"   # TMPDIR ends in "/" on macOS
 if [ -L "$SCRATCH" ]; then
   echo "Refusing to build through a linked scratch directory" >&2
   exit 1
@@ -40,16 +40,15 @@ swift build --scratch-path "$SCRATCH" -Xswiftc -gnone "$@"
 # build systems ("debug/" for the native one, "out/Products/Debug/" for the
 # Xcode one) and the default has changed between toolchains.
 BIN_DIR="$(swift build --scratch-path "$SCRATCH" -Xswiftc -gnone "$@" --show-bin-path)"
-BIN="$BIN_DIR/SuperResVideoPlayer"
-BUNDLE_SRC="$BIN_DIR/SuperResVideoPlayer_SuperResVideoPlayer.bundle"
+BIN="$BIN_DIR/CinePier"
 # The .app is assembled and signed in the scratch dir too — signing it
 # inside the iCloud-synced project folder is what fails.
-APP="$SCRATCH/SuperResVideoPlayer.app"
+APP="$SCRATCH/CinePier.app"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-cp "$BIN" "$APP/Contents/MacOS/SuperResVideoPlayer"
+cp "$BIN" "$APP/Contents/MacOS/CinePier"
 cp Info.plist "$APP/Contents/Info.plist"
 
 # Optional standalone conversion tools for local testing without Homebrew.
@@ -72,22 +71,7 @@ if [ -d "$HELPERS_DIR" ]; then
   done
 fi
 
-# SPM resource bundle (compiled shaders etc.) — Bundle.module looks for it
-# in Contents/Resources.
-if [ -d "$BUNDLE_SRC" ]; then
-  cp -R "$BUNDLE_SRC" "$APP/Contents/Resources/"
-fi
-
-# Match the release app icon in local testing builds.
-if [ -f AppIcon.png ]; then
-  ICONSET="$SCRATCH/AppIcon.iconset"
-  mkdir -p "$ICONSET"
-  for size in 16 32 128 256 512; do
-    sips -z "$size" "$size" AppIcon.png --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
-    sips -z "$((size * 2))" "$((size * 2))" AppIcon.png --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
-  done
-  iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
-fi
+bash script/package-resources.sh "$BIN_DIR" "$APP"
 
 # Ad-hoc signature: enough for local use; TCC and system services want
 # *some* stable code identity.
@@ -113,4 +97,4 @@ fi
 # Launch the binary inside the bundle directly (instead of `open`) so
 # stdout/stderr still print to this terminal. Bundle identity is derived
 # from the executable's location, so this still counts as a real app.
-exec "$APP/Contents/MacOS/SuperResVideoPlayer"
+exec "$APP/Contents/MacOS/CinePier"

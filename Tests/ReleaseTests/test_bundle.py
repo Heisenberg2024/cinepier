@@ -41,7 +41,7 @@ class GraphTests(unittest.TestCase):
         validate = script["require_fresh_bundle"]
         app = self.temp / "Example.app"
         contents = app / "Contents"
-        main = contents / "MacOS/SuperResVideoPlayer"
+        main = contents / "MacOS/CinePier"
         main.parent.mkdir(parents=True)
         (contents / "Resources").mkdir()
         original = self.temp / "original"

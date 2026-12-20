@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>CinePier</title>
+  <defs>
+    <linearGradient id="current" x1="0" y1="0" x2=".18" y2="1">
+      <stop stop-color="#0fa8ac"/>
+      <stop offset=".52" stop-color="#00c8df"/>
+      <stop offset=".8" stop-color="#0877ed"/>
+      <stop offset="1" stop-color="#0545c9"/>
+    </linearGradient>
+    <linearGradient id="crest" x1="0" y1=".75" x2="1" y2=".16">
+      <stop stop-color="#02d9ed"/>
+      <stop offset=".5" stop-color="#4feadd"/>
+      <stop offset="1" stop-color="#baffe6"/>
+    </linearGradient>
+    <linearGradient id="wave" x1=".1" y1=".72" x2=".9" y2=".3">
+      <stop stop-color="#0277fa"/>
+      <stop offset=".55" stop-color="#00dfff"/>
+      <stop offset="1" stop-color="#82fff1"/>
+    </linearGradient>
+    <linearGradient id="sun" x1=".12" y1="0" x2=".7" y2=".84">
+      <stop stop-color="#ffea94"/>
+      <stop offset=".4" stop-color="#ffb43e"/>
+      <stop offset="1" stop-color="#ff572e"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#current)" d="M435 84C398 34 330 4 264 4 120 4 4 117 4 263c0 133 111 245 251 245 92 0 158-50 180-111 15-43 27-63 70-47-17-47-77-51-125-21-53 33-78 67-151 67-70 0-129-62-129-139 0-87 71-162 160-162 40 0 73 15 99 41 43 44 115-1 76-52Z"/>
+  <path fill="url(#crest)" d="M4 263C4 117 120 4 264 4c66 0 134 30 171 80 39 51-33 96-76 52-26-26-59-41-99-41C136 85 36 174 4 263Z"/>
+  <path fill="url(#wave)" d="M4 263c31 81 124 133 225 133 73 0 98-34 151-67 48-30 108-26 125 21-75-74-145 100-302 103C99 455 12 369 4 263Z"/>
+  <path fill="url(#sun)" d="M189 180c0-23 19-33 39-21l118 68c21 12 21 33 0 45l-118 68c-20 12-39 2-39-21Z"/>
+</svg>

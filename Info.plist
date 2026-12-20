@@ -14,17 +14,19 @@
 	embed this file into the binary's __TEXT,__info_plist section).
 	-->
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>SuperResVideoPlayer uses on-device speech recognition to generate subtitles from the audio of videos you open. Nothing is uploaded unless your Mac falls back to Apple's server-based recognition for a language that doesn't support on-device transcription.</string>
+	<string>CinePier uses on-device speech recognition to generate subtitles from the audio of videos you open. Nothing is uploaded unless your Mac falls back to Apple's server-based recognition for a language that doesn't support on-device transcription.</string>
 	<key>CFBundleIdentifier</key>
-	<string>io.github.ken8303.SuperResVideoPlayer</string>
+	<string>com.heisenberg2024.cinepier</string>
 	<key>CFBundleName</key>
-	<string>SuperResVideoPlayer</string>
+	<string>CinePier</string>
 	<key>CFBundleDisplayName</key>
-	<string>SuperRes Video Player</string>
+	<string>CinePier</string>
 	<key>CFBundleExecutable</key>
-	<string>SuperResVideoPlayer</string>
+	<string>CinePier</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
+	<key>CFBundleAllowMixedLocalizations</key>
+	<true/>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -45,12 +47,12 @@
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>io.github.ken8303.SuperResVideoPlayer.open</string>
+			<string>com.heisenberg2024.cinepier.open</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>superresplayer</string>
+				<string>cinepier</string>
 			</array>
 		</dict>
 	</array>

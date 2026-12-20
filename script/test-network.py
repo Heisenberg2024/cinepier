@@ -520,11 +520,11 @@ def main():
                 env["SRV_PLAYBACK_MATRIX"] = matrix
                 env["SRV_TEST_PROFILES"] = ",".join(f"{height}_{fps}" for height, fps in profiles)
             if args or release:
-                scratch = Path(os.environ.get("TMPDIR", "/tmp")) / "SuperResVideoPlayer-build"
+                scratch = Path(os.environ.get("TMPDIR", "/tmp")) / "CinePier-build"
                 if soak:
-                    scratch = scratch.with_name("SuperResVideoPlayer-soak")
+                    scratch = scratch.with_name("CinePier-soak")
                 if matrix:
-                    scratch = scratch.with_name("SuperResVideoPlayer-matrix")
+                    scratch = scratch.with_name("CinePier-matrix")
                 command = ["swift", "test", "--scratch-path", str(scratch), "-Xswiftc", "-gnone",
                            *(["--configuration", "release"] if release else []), *args]
             else:

@@ -1,4 +1,24 @@
-## Unreleased correctness follow-up
+# CinePier · Unreleased
+
+**Every Frame, Enhanced.** · **每一帧，皆不凡。**
+
+Native AI Video Player for macOS<br>
+专为 Apple Silicon 打造的原生 AI 视频播放器
+
+Local builds produce `CinePier.app` and `CinePier.zip`, with an optional
+`CinePier.dmg`. The new bundle identifier is `com.heisenberg2024.cinepier`.
+Settings, history and permissions are separate from the earlier app. Update
+[browser bookmarks](README.md#open-from-a-browser) to use `cinepier://open`.
+
+See the [changelog](CHANGELOG.md) and [local build guide](README.md#local-builds)
+for current behavior and packaging instructions.
+
+## Historical notes from the upstream project
+
+The following notes describe earlier builds. Their application names,
+downloads, test counts and HDR limitations apply to those versions.
+
+### Unreleased correctness follow-up
 
 The historical HDR passthrough and BT.2390 claims below are unverified.
 mpv's software rendering API does not establish those pixel transformations. Playback stays on an SDR
@@ -14,7 +34,7 @@ The remaining notes refer to version 1.3. See the [changelog](CHANGELOG.md)
 and the [network playback test results](Validation/Phase1/README.md)
 for this development branch.
 
-# SuperRes Video Player 1.3
+## SuperRes Video Player 1.3
 
 A native macOS video player that plays almost anything and enhances video in
 real time using Apple Silicon, MetalFX, Vision, and optional on-device AI.

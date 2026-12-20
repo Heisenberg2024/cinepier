@@ -18,7 +18,7 @@ export PKG_CONFIG_PATH="/opt/homebrew/opt/libarchive/lib/pkgconfig${PKG_CONFIG_P
 # managed by the file provider, so builds there stay clean. This also keeps
 # multi-GB build products from being uploaded to iCloud.
 SCRATCH="${TMPDIR:-/tmp}"
-SCRATCH="${SCRATCH%/}/SuperResVideoPlayer-build"   # TMPDIR ends in "/" on macOS
+SCRATCH="${SCRATCH%/}/CinePier-build"   # TMPDIR ends in "/" on macOS
 mkdir -p "$SCRATCH"
 
 swift test --scratch-path "$SCRATCH" -Xswiftc -gnone

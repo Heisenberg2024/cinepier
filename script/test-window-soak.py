@@ -21,7 +21,7 @@ import uuid
 
 SCRIPT = Path(__file__).resolve().parent
 ROOT = SCRIPT.parent
-NAME = "SuperResVideoPlayer"
+NAME = "CinePier"
 
 
 def check(rows, duration, *, hidden=False):
@@ -106,6 +106,9 @@ def build(temp, env, packaged):
     # arguments or automatic media loads are present in the shipping app.
     for name in ("Package.swift", "Info.plist", "make-app.sh", "AppIcon.png"):
         shutil.copyfile(ROOT / name, temp / name)
+    scripts = temp / "script"
+    scripts.mkdir()
+    shutil.copyfile(SCRIPT / "package-resources.sh", scripts / "package-resources.sh")
     for folder in ("Sources", "Tests"):
         shutil.copytree(ROOT / folder, temp / folder)
     sources = temp / "Sources" / NAME
@@ -129,8 +132,6 @@ def build(temp, env, packaged):
     if packaged:
         for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", "make-dist.sh"):
             shutil.copyfile(ROOT / name, temp / name)
-        scripts = temp / "script"
-        scripts.mkdir()
         for name in ("bundle-libraries.py", "macho.py", "prepare_runtime.py", "verify_dist.py"):
             shutil.copyfile(SCRIPT / name, scripts / name)
         command = ["bash", "make-dist.sh"]

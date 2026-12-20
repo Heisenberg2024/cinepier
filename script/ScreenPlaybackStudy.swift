@@ -2,7 +2,7 @@ import AppKit
 import Combine
 import Darwin
 import MetalKit
-import SuperResCore
+import CinePierCore
 
 /// Compiled only by test-window-soak.py in a temporary copy of the app.
 /// Read the existing motion windows. Do not schedule extra draws or wait

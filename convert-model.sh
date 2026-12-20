@@ -13,7 +13,7 @@ WEIGHTS_URL="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/r
 # Expected SHA-256 of the upstream realesr-animevideov3.pth release asset.
 # Refuse to convert a corrupted or substituted download.
 WEIGHTS_SHA256="b8a8376811077954d82ca3fcf476f1ac3da3e8a68a4f4d71363008000a18b75d"
-DEST="$HOME/Library/Application Support/SuperResVideoPlayer"
+DEST="$HOME/Library/Application Support/CinePier"
 
 echo "==> Setting up Python environment (first run only)…"
 if [ ! -d "$VENV" ]; then

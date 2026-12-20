@@ -1,21 +1,21 @@
 # Third-party software notices
 
-SuperResVideoPlayer binary distributions include Homebrew-built
+CinePier binary distributions include Homebrew-built
 copies of mpv/libmpv, FFmpeg, and their dynamically linked dependencies.
 The local packager rewrites their Mach-O install names and applies ad-hoc signatures.
 Those components remain the property of their respective authors and are
 distributed under their own licenses.
 
-SuperResVideoPlayer itself is licensed under the GNU General Public License,
+CinePier itself is licensed under the GNU General Public License,
 version 3 or (at your option) any later version. Its license text is included
-in the application bundle and in the public source repository linked below.
+in the application bundle and in the source tree.
 
 The Homebrew FFmpeg build used by `make-dist.sh` is GPL-enabled. The exact
 versions and build configuration can be inspected from a packaged app with:
 
 ```sh
-SuperResVideoPlayer.app/Contents/Helpers/ffmpeg -version
-SuperResVideoPlayer.app/Contents/Helpers/ffmpeg -buildconf
+CinePier.app/Contents/Helpers/ffmpeg -version
+CinePier.app/Contents/Helpers/ffmpeg -buildconf
 ```
 
 Project and source locations:
@@ -23,7 +23,8 @@ Project and source locations:
 - mpv: https://mpv.io and https://github.com/mpv-player/mpv
 - FFmpeg: https://ffmpeg.org and https://ffmpeg.org/download.html
 - Homebrew build recipes: https://github.com/Homebrew/homebrew-core
-- SuperResVideoPlayer source: https://github.com/ken8303/SuperResVideoPlayer
+- CinePier repository name: `Heisenberg2024/cinepier`
+- Upstream project: https://github.com/ken8303/SuperResVideoPlayer
 
 The build uses installed kegs or, when selected, Homebrew's arm64 Tahoe
 bottles. The app carries these records under `Contents/Resources/Licenses/`.

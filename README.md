@@ -1,7 +1,17 @@
-# SuperResVideoPlayer
+<p align="center">
+  <img src="AppIcon.png" width="132" height="132" alt="CinePier">
+</p>
+<h1 align="center">CinePier</h1>
+<p align="center">
+  <strong>Every Frame, Enhanced.</strong> · <strong>每一帧，皆不凡。</strong><br>
+  Native AI Video Player for macOS<br>
+  专为 Apple Silicon 打造的原生 AI 视频播放器
+</p>
 
-SuperResVideoPlayer is a native macOS player with an on-device Metal
-enhancement pipeline for local and streaming video.
+CinePier plays local files and streams on Apple Silicon. Its on-device Metal
+pipeline can clean up detail, upscale a picture and smooth motion during playback.
+
+## Features
 
 - **Local and network playback** uses libmpv for demuxing, decoding,
   audio and playback timing. Open a file with ⌘O or a URL with ⇧⌘O or ⌘L.
@@ -85,12 +95,12 @@ playlist lives in memory and closes with the media.
 
 ### Open from a browser
 
-Launch the built macOS app, then add a bookmark with the following line
+Launch `CinePier.app`, then add a bookmark with the following line
 as its address. On an HTTP or HTTPS page, choose the bookmark and review
 the address in **Open URL** before playing or queuing it.
 
 ```javascript
-javascript:(()=>{if(/^https?:$/.test(location.protocol)){location.href="superresplayer://open?url="+encodeURIComponent(location.href)}})()
+javascript:(()=>{if(/^https?:$/.test(location.protocol)){location.href="cinepier://open?url="+encodeURIComponent(location.href)}})()
 ```
 
 The same link format works with a browser's external-app prompt. Browsers
@@ -339,9 +349,18 @@ Your browser, macOS and the servers you contact may keep separate records.
 
 ## Local builds
 
-This branch contains development changes. Build from this checkout to test
-them. The local package uses an ad-hoc signature and has no notarization.
+The [Heisenberg2024/cinepier](https://github.com/Heisenberg2024/cinepier)
+repository uses `CinePier` for both the Swift package and the executable.
+Build from this checkout to test development changes.
+The local package uses an ad-hoc signature and has no notarization.
 Follow macOS security prompts and verify the source before running a build.
+
+**Upgrading from SuperResVideoPlayer** — The new bundle identifier
+`com.heisenberg2024.cinepier` gives CinePier its own preferences, playback
+history and macOS permissions. The previous app and its data can stay in
+place. Re-enable Private Playback before opening media if you used it in
+the previous app. Replace old browser bookmarks with the
+[CinePier bookmark](#open-from-a-browser).
 
 ## Requirements
 
@@ -363,8 +382,9 @@ Follow macOS security prompts and verify the source before running a build.
 - The **Max** image-enhancer engine requires the Real-ESRGAN Core ML model.
   Use `bash convert-model.sh` (requires `python3` and downloads
   the ~2.4 MB weights and converts them into
-  `~/Library/Application Support/SuperResVideoPlayer/RealESRGAN.mlpackage`).
-  Without it, Classic and Neural still work.
+  `~/Library/Application Support/CinePier/RealESRGAN.mlpackage`).
+  If the new folder has no model, CinePier checks the previous app's
+  model directory. Without a model, Classic and Neural still work.
 
 ## Build & run
 
@@ -393,7 +413,7 @@ its libraries under `Contents/Frameworks`, plus ffmpeg and ffprobe under
 ```sh
 bash make-dist.sh --tahoe --require-macos 26 --dmg
 python3 -B script/verify_dist.py dist --require-macos 26 --dmg
-(cd dist && shasum -a 256 -c SuperResVideoPlayer.sha256)
+(cd dist && shasum -a 256 -c CinePier.sha256)
 ```
 
 `--tahoe` asks Homebrew to fetch and verify arm64 macOS 26 bottles and
@@ -403,9 +423,10 @@ A plain `bash make-dist.sh` uses the locally installed versions and reports
 the highest minimum. Use `--require-macos 26` to enforce that limit with
 either source. The version check cannot certify compatibility on its own.
 
-The default products are the app, ZIP and a SHA-256 file in `dist/`.
+The default products are `CinePier.app`, `CinePier.zip` and
+`CinePier.sha256` in `dist/`.
 `--output DIRECTORY` selects another destination. `--dmg` adds a read-only
-image with an Applications shortcut. The release linker omits the debug
+`CinePier.dmg` with an Applications shortcut. The release linker omits the debug
 map that can expose local checkout paths. The packaging script checks
 this, the signature, file contents, architecture, load paths, license
 inventory and optional disk image before replacing those products. A failed final
@@ -523,6 +544,12 @@ libmpv (demux + decode + audio + A/V sync)
   Composited bitmap subtitles can be affected by the tone curve. There is
   no Dolby Vision passthrough or display calibration claim.
 
+## Brand assets
+
+The wave forms the **C** in CinePier. A warm play button sits in its opening.
+The [transparent mark](Sources/CinePier/CinePier.svg) appears in the player.
+Both build scripts use the [1024 px app icon](AppIcon.png) for Finder and the Dock.
+
 ## File map
 
 ```
@@ -530,10 +557,11 @@ Package.swift                 — SPM manifest (Cmpv system library + executable
 Info.plist                    — bundle metadata, browser scheme and privacy descriptions
 make-app.sh                   — debug build → minimal .app → run
 make-dist.sh                  — arm64 .app, ZIP, checksums and optional DMG
+script/package-resources.sh   — stage the SwiftPM resource bundle and build AppIcon.icns
 convert-model.sh              — one-time Real-ESRGAN → Core ML install (Max engine)
 convert_model.py              — SRVGGNetCompact → .mlpackage conversion
 Sources/Cmpv/                 — libmpv module map (pkg-config: mpv)
-Sources/SuperResCore/         — media sources, playlist, browser links, history and playback policies
+Sources/CinePierCore/         — media sources, playlist, browser links, history and playback policies
 script/test-network.py        — synthetic loopback media and integration tests
 script/test-window-soak.py    — temporary Release app for the 5K display test
 script/ScreenPlaybackStudy.swift — window sampling for that test only
@@ -541,11 +569,13 @@ script/prepare_runtime.py     — stage installed kegs or arm64 Tahoe bottles
 script/bundle-libraries.py    — embed and audit arm64 dylibs with macho.py
 script/verify_dist.py         — verify local build products and update the output
 Tests/ReleaseTests/           — packaging, rollback and playback probe tests
-Sources/SuperResVideoPlayer/
+Sources/CinePier/
   OpenURLView.swift            — address sheet and optional resolver selection
   NetworkViews.swift           — cache options and playback metrics
   YTDLPService.swift           — bounded, cancellable website lookup
-  SuperResVideoPlayerApp.swift — app entry, commands and Open With events
+  CinePierApp.swift            — app entry, About panel, commands and Open With events
+  Localization/                — English and Simplified Chinese welcome and About strings
+  CinePier.svg                 — scalable welcome mark in the SwiftPM resource bundle
   MediaIntake.swift            — batched Finder files, drops and external links
   ContentView.swift            — player surface and auto-hiding overlays
   PlaybackControls.swift       — transport and popovers
@@ -559,13 +589,13 @@ Sources/SuperResVideoPlayer/
   DisplayColor.swift           — source signal, output policy and layer revisions
   Renderer.swift               — frame history, interpolation routing, SR, stats, draw
   PlaybackFrames.swift         — timed source window and source cadence
-  MotionScheduler.swift        — live use of SuperResCore/MotionPolicy.swift
+  MotionScheduler.swift        — live use of CinePierCore/MotionPolicy.swift
   MotionFeedback.swift         — generation, presentation and in-flight limits
   GPUStageTimer.swift          — sparse Metal counter samples
   MetalCallback.swift          — one-time handoff to completion and presentation threads
   MotionControls.swift         — available targets and timing popover
   SceneChange.swift            — cut detection shared with local export
-  AdaptivePicture.swift        — live decisions using SuperResCore/PicturePolicy.swift
+  AdaptivePicture.swift        — live decisions using CinePierCore/PicturePolicy.swift
   PictureFeedback.swift        — GPU completion timing, pressure and edge samples
   SpatialPass.swift            — validated MetalFX scaler and target texture
   VideoPresentation.swift      — comparison, aspect fit and display color transforms
@@ -585,7 +615,7 @@ Sources/SuperResVideoPlayer/
 
 ## Licenses
 
-SuperResVideoPlayer is free and open-source software licensed under the
+CinePier is free and open-source software licensed under the
 [GNU General Public License v3.0 or later](LICENSE). You may use, study,
 modify, and redistribute it under those terms.
 

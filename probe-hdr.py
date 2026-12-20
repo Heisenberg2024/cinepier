@@ -3,7 +3,7 @@
 Survey a video library to decide whether a hybrid AVFoundation/libmpv decode
 path is worth building for HDR support.
 
-Background: SuperResVideoPlayer renders through mpv's *software* render API,
+Background: CinePier renders through mpv's *software* render API,
 which requests 16-bit RGBA with an 8-bit fallback. This software path does
 not guarantee HDR transfer preservation or colour-managed tone mapping. VideoToolbox, by contrast, decodes HDR straight
 to 10-bit CVPixelBuffers — but only for containers AVFoundation can open
@@ -51,7 +51,7 @@ HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}   # PQ (HDR10/DV), HLG
 def find_ffprobe():
     # Prefer a copy bundled next to the app, then PATH, then Homebrew.
     for candidate in (
-        "./dist/SuperResVideoPlayer.app/Contents/Helpers/ffprobe",
+        "./dist/CinePier.app/Contents/Helpers/ffprobe",
         shutil.which("ffprobe"),
         "/opt/homebrew/bin/ffprobe",
         "/usr/local/bin/ffprobe",

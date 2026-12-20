@@ -20,7 +20,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 # Keep both the compiler and signing work outside file-provider folders.
-STAGE="$(mktemp -d "${TMPDIR:-/tmp}/SuperResVideoPlayerDist.XXXXXX")"
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/CinePierDist.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 STAGE="$(cd "$STAGE" && pwd -P)"
 if [ "$TAHOE" -eq 1 ]; then
@@ -42,32 +42,16 @@ echo "==> Building (arm64 release)…"
 BUILD=(swift build --arch arm64 -c release --scratch-path "$STAGE/build" -Xswiftc -gnone -Xlinker -S)
 "${BUILD[@]}"
 BIN_DIR="$("${BUILD[@]}" --show-bin-path)"
-APP="$STAGE/SuperResVideoPlayer.app"
+APP="$STAGE/CinePier.app"
 FRAMEWORKS="$APP/Contents/Frameworks"
 HELPERS="$APP/Contents/Helpers"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN_DIR/SuperResVideoPlayer" "$APP/Contents/MacOS/SuperResVideoPlayer"
+cp "$BIN_DIR/CinePier" "$APP/Contents/MacOS/CinePier"
 cp Info.plist "$APP/Contents/Info.plist"
-cp -R "$BIN_DIR/SuperResVideoPlayer_SuperResVideoPlayer.bundle" "$APP/Contents/Resources/"
-cp LICENSE "$APP/Contents/Resources/SuperResVideoPlayer License.txt"
+cp LICENSE "$APP/Contents/Resources/CinePier License.txt"
 cp THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/Third-Party Notices.md"
 
-# --- App icon ----------------------------------------------------------
-# Build AppIcon.icns from the 1024px master (no Xcode asset catalog needed).
-if [ -f AppIcon.png ]; then
-  echo "==> Building app icon…"
-  ICONSET="$STAGE/AppIcon.iconset"
-  mkdir -p "$ICONSET"
-  for sz in 16 32 128 256 512; do
-    sips -z $sz $sz AppIcon.png --out "$ICONSET/icon_${sz}x${sz}.png"     > /dev/null 2>&1
-    sips -z $((sz*2)) $((sz*2)) AppIcon.png --out "$ICONSET/icon_${sz}x${sz}@2x.png" > /dev/null 2>&1
-  done
-  iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
-  rm -rf "$ICONSET"
-else
-  echo "Missing AppIcon.png" >&2
-  exit 1
-fi
+bash script/package-resources.sh "$BIN_DIR" "$APP"
 
 echo "==> Staging arm64 dependencies, helpers and licenses…"
 python3 script/bundle-libraries.py "$APP" --runtime "$SRV_PLAYBACK_PREFIX"
@@ -102,7 +86,7 @@ fi
 
 codesign --verify --deep --strict "$APP"
 echo "==> Archiving signed app…"
-ditto -c -k --keepParent --norsrc "$APP" "$STAGE/SuperResVideoPlayer.zip"
+ditto -c -k --keepParent --norsrc "$APP" "$STAGE/CinePier.zip"
 
 VERIFY=(python3 script/verify_dist.py "$STAGE" --smoke --mpv-headers "$SRV_PLAYBACK_PREFIX/include" --install-into "$DIST")
 if [ -n "$MINIMUM" ]; then
@@ -111,10 +95,10 @@ fi
 if [ "$DMG" -eq 1 ]; then
   echo "==> Creating read-only disk image…"
   mkdir "$STAGE/volume"
-  ditto --norsrc "$APP" "$STAGE/volume/SuperResVideoPlayer.app"
+  ditto --norsrc "$APP" "$STAGE/volume/CinePier.app"
   ln -s /Applications "$STAGE/volume/Applications"
-  hdiutil create -quiet -srcfolder "$STAGE/volume" -volname "SuperRes Video Player" \
-    -fs HFS+ -format UDZO "$STAGE/SuperResVideoPlayer.dmg"
+  hdiutil create -quiet -srcfolder "$STAGE/volume" -volname "CinePier" \
+    -fs HFS+ -format UDZO "$STAGE/CinePier.dmg"
   VERIFY+=(--dmg)
 fi
 echo "==> Checking signature, artifacts and bundled playback tools…"

@@ -1,0 +1,14 @@
+"tagline" = "Every Frame, Enhanced.";
+"description" = "Native AI Video Player for macOS";
+"about" = "About CinePier";
+"openFile" = "Open File…";
+"openFileHelp" = "Open one or more videos (⌘O)";
+"openURL" = "Open URL…";
+"openURLHelp" = "Open a stream or website (⌘L)";
+"drop" = "Drop videos here to play them in order.";
+"recent" = "Open Recent";
+"privateOn" = "Private Playback On";
+"private" = "Private Playback";
+"privateHelp" = "Hide recent media and stop saving history and progress.";
+"playlist" = "Playlist & History";
+"playlistHelp" = "Playlist and history (⌘⇧P)";

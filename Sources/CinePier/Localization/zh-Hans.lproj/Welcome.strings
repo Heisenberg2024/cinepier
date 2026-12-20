@@ -1,0 +1,14 @@
+"tagline" = "每一帧，皆不凡。";
+"description" = "专为 Apple Silicon 打造的原生 AI 视频播放器";
+"about" = "关于 CinePier";
+"openFile" = "打开文件…";
+"openFileHelp" = "打开一个或多个视频 (⌘O)";
+"openURL" = "打开网址…";
+"openURLHelp" = "打开视频流或网页 (⌘L)";
+"drop" = "将视频拖到这里，按顺序播放";
+"recent" = "最近播放";
+"privateOn" = "无痕播放已开启";
+"private" = "无痕播放";
+"privateHelp" = "隐藏最近播放的内容，停止记录播放历史和进度。";
+"playlist" = "播放列表与历史";
+"playlistHelp" = "播放列表与历史 (⌘⇧P)";

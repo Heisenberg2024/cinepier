@@ -29,7 +29,8 @@ let mpvSearch = runtime.map { ["-L\($0)"] } ?? ["-L/opt/homebrew/lib", "-L/usr/l
 let mpvLibraries = mpvSearch + (runtime.map { ["-Xlinker", "-rpath", "-Xlinker", "\($0)/Frameworks"] } ?? [])
 
 let package = Package(
-    name: "SuperResVideoPlayer",
+    name: "CinePier",
+    defaultLocalization: "en",
     platforms: [
         // The Apple frameworks used by this target are available on 26.
         // Each linked binary has its own minimum version. Check the
@@ -52,20 +53,20 @@ let package = Package(
         // .srt formatting, translation parsing, media classification) so it
         // can be unit-tested without AVFoundation/Speech/Metal.
         .target(
-            name: "SuperResCore",
-            path: "Sources/SuperResCore",
+            name: "CinePierCore",
+            path: "Sources/CinePierCore",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .testTarget(
-            name: "SuperResCoreTests",
-            dependencies: ["SuperResCore"],
-            path: "Tests/SuperResCoreTests",
+            name: "CinePierCoreTests",
+            dependencies: ["CinePierCore"],
+            path: "Tests/CinePierCoreTests",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .executableTarget(
-            name: "SuperResVideoPlayer",
-            dependencies: ["Cmpv", "SuperResCore"],
-            path: "Sources/SuperResVideoPlayer",
+            name: "CinePier",
+            dependencies: ["Cmpv", "CinePierCore"],
+            path: "Sources/CinePier",
             resources: [
                 // Ship the raw shader source in the module's resource
                 // bundle. Xcode compiles .metal resources into a
@@ -74,7 +75,9 @@ let package = Package(
                 // handles both: it tries the precompiled metallib first,
                 // then compiles this source at runtime. `.copy` (not
                 // `.process`) guarantees the raw file is present verbatim.
-                .copy("Shaders.metal")
+                .copy("Shaders.metal"),
+                .copy("CinePier.svg"),
+                .process("Localization")
             ],
             swiftSettings: [
                 // tools-version 6.x defaults to Swift 6 language mode
@@ -111,8 +114,8 @@ let package = Package(
             ]
         ),
         .testTarget(
-            name: "SuperResVideoPlayerTests",
-            dependencies: ["SuperResVideoPlayer", "SuperResCore", "Cmpv"],
+            name: "CinePierTests",
+            dependencies: ["CinePier", "CinePierCore", "Cmpv"],
             // The test target imports the executable's Cmpv dependency too.
             // pkg-config may miss keg-only transitive deps such as libarchive.
             swiftSettings: [

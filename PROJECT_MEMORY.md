@@ -1,9 +1,12 @@
-# SuperResVideoPlayer
+# CinePier
 
 ## 项目与基线
 
+- 品牌 CinePier，专为 Apple Silicon 打造的原生 AI 视频播放器。GitHub 仓库 [Heisenberg2024/cinepier](https://github.com/Heisenberg2024/cinepier)，简介为 `Native AI Video Player for macOS`。本地 `origin` 使用 `https://github.com/Heisenberg2024/cinepier.git`。
+- Swift 包、可执行程序和本地发行文件用 `CinePier`。应用标识 `com.heisenberg2024.cinepier`，只注册 `cinepier://`。偏好、历史和系统授权独立，Max 模型优先从 `Application Support/CinePier` 读取，缺失时只读兼容旧位置。
+- `script/package-resources.sh` 从 1024 像素 `AppIcon.png` 生成开发和发行用的 AppIcon.icns，在副本中固定资源包标识为主应用标识加 `.resources` 并重新签名。欢迎页载入 `Sources/CinePier/CinePier.svg`，中英文欢迎页和关于文案在 `Sources/CinePier/Localization/`，与着色器同在 `CinePier_CinePier.bundle`。构建和测试保留 `SRV_*` 参数，早期验收归档保留当时的产物名和哈希。
 - GPL-3.0-or-later。SwiftPM tools 6.4，Swift 5 模式，macOS 26+。开发机 macOS 27.0.1 arm64、M3 Max、36 GiB。2026-12-18 从干净的 `2599bca` 开始。最初缺少 mpv 开发头文件，`bash run-tests.sh` 在 Cmpv 编译时报错。
-- 应用是 SwiftUI / AppKit，入口 `SuperResVideoPlayerApp` 共享 `PlayerViewModel`。播放时钟独立刷新，菜单订阅 MenuState。纯逻辑和测试分别在 SuperResCore 和 SuperResCoreTests，播放器集成测试在 SuperResVideoPlayerTests。
+- 应用是 SwiftUI / AppKit，入口 `CinePierApp` 共享 `PlayerViewModel`。播放时钟独立刷新，菜单订阅 MenuState。纯逻辑和测试分别在 CinePierCore 和 CinePierCoreTests，播放器集成测试在 CinePierTests。
 - 基线仅处理本地路径。libmpv 用 vo=libmpv、hwdec=auto-copy，事件线程通知主队列，独立 renderQueue 将软件 RGB 写入 IOSurface 像素缓冲池。16 位 rgba64le 失败回退 bgr0；这一步需要 CPU 可见内存，非解码表面直出。基线用 CVMetalTextureCache 包装，命令完成前保留源缓冲。
 - Renderer 保留两帧和光流，按主机时钟延迟一个源帧，mpv 负责同步并补偿 audio-delay。Vision 光流异步丢弃过期结果。2x 优先 MetalFX 中点，3x 或回退使用 Warp。随后 Classic 或 Neural（MetalFX 2x、降采样、锐化），再做独立超分和等比绘制。主要开销是软件拷贝、Vision 延迟、重复处理和大尺寸中间纹理。文字字幕后置，位图字幕随画面处理。
 - 开发前的 HDR 仅识别元数据，图层为 SDR。第四阶段的播放变化见下文。Max 的 Real-ESRGAN 只用于离线导出，播放预览 Neural。MediaImporter 调用 FFmpeg，字幕用 Speech 和 FoundationModels，VideoExporter 独立走 AVFoundation、Metal、HEVC，禁止 HDR 导出。
@@ -104,7 +107,7 @@ Homebrew mpv 0.42.0（client API 2.6）、FFmpeg 9.1、yt-dlp 2026.12.12。原�
 - SwiftUI 单个 `Window` 共享 PlayerViewModel。ContentView 保持 MetalVideoView 身份与尺寸，控制栏、列表和 HUD 浮在视频之上。播放时避免在活动视频上叠加两片动态模糊。⌘I 切换 PerformanceHUD，仅显示时每秒读取已完成的 MotionReadout。区分输出目标、GPU 完成、实际呈现的不同原帧与生成帧、重复呈现，缺失或过期显示 N/A。
 - QualityPreset 保存预设和上一次 Custom。全新安装为三项 Auto，有旧画质值时保留原档位。预设不重开媒体，不改变 HDR 偏好。HDR 仍走第四阶段的旁路和显示策略。
 - ⇧⌘P 切换列表与历史。Playlist 按出现顺序保存会话内原始请求，仅在播放到网站条目时解析，凭据和临时地址不进历史。上下一项用 ⌘[ 和 ⌘]。无痕、清空或移除记录会撤回相关队列条目和未完成导入的记录许可。手动选择覆盖未完成的导入，重试和正常连播不抢占新选择。历史用 historyID 归并 macOS 系统路径别名，不改播放路径。
-- 注册 `superresplayer://open?url=...`，BrowserLink 只放行单个 HTTP(S) 地址到确认框。保留主场景 onOpenURL 与 AppKit 委托，两路会分批传递同一次 Finder 多选。FileIntake 在第一次接收时保留撤销和隐私状态，异步校验外部文件，实际播放前再查一次。不要把外部参数作为本地路径、mpv 选项或工具参数。
+- 注册 `cinepier://open?url=...`，BrowserLink 只放行单个 HTTP(S) 地址到确认框。保留主场景 onOpenURL 与 AppKit 委托，两路会分批传递同一次 Finder 多选。FileIntake 在第一次接收时保留撤销和隐私状态，异步校验外部文件，实际播放前再查一次。不要把外部参数作为本地路径、mpv 选项或工具参数。
 
 ### 第五阶段验证
 

@@ -21,7 +21,8 @@ from zipfile import ZipFile
 import macho
 from prepare_runtime import COLUMNS, FILE_COLUMNS, LICENSE, PRIMARY, sha256
 
-NAME = "SuperResVideoPlayer"
+NAME = "CinePier"
+BUNDLE_ID = "com.heisenberg2024.cinepier"
 APP, ZIP, DMG = (NAME + suffix for suffix in (".app", ".zip", ".dmg"))
 CHECKSUMS = NAME + ".sha256"
 BUNDLE = f"{NAME}_{NAME}.bundle"
@@ -157,6 +158,18 @@ def verify_debug_map(main):
             raise SystemExit("Main executable contains a linker debug map")
 
 
+def verify_identity(info):
+    expected = {"CFBundleIdentifier": BUNDLE_ID, "CFBundleName": NAME,
+                "CFBundleDisplayName": NAME, "CFBundleExecutable": NAME,
+                "CFBundleIconFile": "AppIcon"}
+    handler = {"CFBundleURLName": BUNDLE_ID + ".open", "CFBundleTypeRole": "Viewer",
+               "CFBundleURLSchemes": ["cinepier"]}
+    if (any(info.get(k) != v for k, v in expected.items()) or
+            info.get("CFBundleURLTypes") != [handler] or
+            not info.get("NSSpeechRecognitionUsageDescription")):
+        raise SystemExit("Unexpected application identity, URL handler or missing speech disclosure")
+
+
 def verify_app(app, minimum):
     files = tree(app)
     contents = app / "Contents"
@@ -166,15 +179,16 @@ def verify_app(app, minimum):
     licenses = resources / "Licenses"
     with required(contents / "Info.plist").open("rb") as f:
         info = plistlib.load(f)
-    if (info["CFBundleExecutable"] != NAME or info["CFBundleIdentifier"] != "io.github.ken8303." + NAME or
-            not info.get("NSSpeechRecognitionUsageDescription") or
-            [s for item in info["CFBundleURLTypes"] for s in item["CFBundleURLSchemes"]] != ["superresplayer"]):
-        raise SystemExit("Unexpected application identity, URL handler or missing speech disclosure")
+    verify_identity(info)
+    resource_info = required(resources / BUNDLE / "Contents/Info.plist")
+    if plistlib.loads(resource_info.read_bytes()).get("CFBundleIdentifier") != BUNDLE_ID + ".resources":
+        raise SystemExit("Unexpected SwiftPM resource bundle identifier")
     if minimum and macho.version_key(info["LSMinimumSystemVersion"]) > macho.version_key(minimum):
         raise SystemExit("Bundle minimum exceeds requested macOS")
-    for name in ("AppIcon.icns", NAME + " License.txt", "Third-Party Notices.md",
-                 BUNDLE + "/Contents/Resources/Shaders.metal"):
+    for name in ("AppIcon.icns", NAME + " License.txt", "Third-Party Notices.md"):
         required(resources / name)
+    for name in ("Shaders.metal", "CinePier.svg", "en.lproj/Welcome.strings", "zh-Hans.lproj/Welcome.strings"):
+        required(resources / BUNDLE / "Contents/Resources" / name)
     roots = [main, helpers / "ffmpeg", helpers / "ffprobe"]
     if set(helpers.iterdir()) != set(roots[1:]) or set(main.parent.iterdir()) != {main}:
         raise SystemExit("Unexpected helper or executable")
@@ -370,7 +384,7 @@ def install(source, destination, names, check, *, hashes=None, development_name=
             if name == APP and target.exists():
                 info = required(target / "Contents/Info.plist")
                 if info.is_symlink() or (target / "Contents").is_symlink() or (
-                        plistlib.loads(info.read_bytes()).get("CFBundleIdentifier") != "io.github.ken8303." + NAME):
+                        plistlib.loads(info.read_bytes()).get("CFBundleIdentifier") != BUNDLE_ID):
                     raise SystemExit("Refusing to replace an unrelated app")
         work = Path(tempfile.mkdtemp(dir=destination, prefix=".srv-dist-"))
         incoming, previous = work / "new", work / "old"

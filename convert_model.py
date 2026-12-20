@@ -3,7 +3,7 @@ One-time conversion of Real-ESRGAN (realesr-animevideov3) to Core ML.
 
 Run via `bash convert-model.sh` — it sets up the Python environment,
 downloads the weights, runs this script, and installs the resulting
-RealESRGAN.mlpackage into ~/Library/Application Support/SuperResVideoPlayer/.
+RealESRGAN.mlpackage into ~/Library/Application Support/CinePier/.
 
 The network is SRVGGNetCompact (the compact video-oriented Real-ESRGAN
 variant): tiny (~2.4 MB), fast, trained for anime video. Defined inline so

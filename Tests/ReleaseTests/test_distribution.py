@@ -13,6 +13,20 @@ import verify_dist as dist
 
 
 class DistributionTests(unittest.TestCase):
+    def test_cinepier_identity_matches_the_build_and_has_one_browser_scheme(self):
+        info = plistlib.loads((Path(__file__).resolve().parents[2] / "Info.plist").read_bytes())
+        self.assertEqual(dist.APP, "CinePier.app")
+        self.assertEqual(dist.BUNDLE_ID, "com.heisenberg2024.cinepier")
+        self.assertEqual(info["CFBundleURLTypes"][0]["CFBundleURLSchemes"], ["cinepier"])
+        dist.verify_identity(info)
+        for key in ("CFBundleIdentifier", "CFBundleName", "CFBundleDisplayName", "CFBundleExecutable",
+                    "CFBundleIconFile", "NSSpeechRecognitionUsageDescription"):
+            with self.subTest(key=key), self.assertRaises(SystemExit):
+                dist.verify_identity({**info, key: ""})
+        info["CFBundleURLTypes"][0]["CFBundleURLSchemes"].append("unexpected")
+        with self.assertRaises(SystemExit):
+            dist.verify_identity(info)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -72,7 +86,7 @@ class DistributionTests(unittest.TestCase):
         destination.mkdir()
         old = destination / dist.APP / "Contents"
         old.mkdir(parents=True)
-        (old / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "io.github.ken8303." + dist.NAME}))
+        (old / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": dist.BUNDLE_ID}))
         (old / "marker").write_text("prior")
         for name in (dist.ZIP, "other"):
             (destination / name).write_text("prior")
@@ -243,7 +257,7 @@ class DistributionTests(unittest.TestCase):
         old = apps / "Local test.app"
         contents = old / "Contents"
         contents.mkdir(parents=True)
-        (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "io.github.ken8303." + dist.NAME}))
+        (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": dist.BUNDLE_ID}))
         (contents / "marker").write_text("prior")
         for name in ("Frameworks", "Resources/Licenses", "Helpers"):
             with self.subTest(name=name), self.assertRaises(SystemExit):

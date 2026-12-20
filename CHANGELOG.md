@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### CinePier
+
+- Renamed the macOS app, Swift package, executable and local archives to
+  CinePier. The new app uses `com.heisenberg2024.cinepier` and keeps its
+  own settings and history. Previously installed Max models remain available.
+- Added a wave-shaped **C** and play symbol to the Dock icon and the welcome
+  screen. The tagline and About panel description follow the preferred language.
+
 ### Playback stability and local packaging
 
 - Invalidate the active video surface across display and system sleep.
@@ -36,7 +44,7 @@
   playlist action menu names its video for accessibility. Forgetting
   items or entering Private Playback revokes pending saves. Exporting SRT
   captures the selected cues before the next movie can replace them.
-- Added a `superresplayer://open` link handler and browser bookmark.
+- Added a `cinepier://open` link handler and browser bookmark.
   A single HTTP(S) target opens a confirmation sheet without starting playback
   or invoking a resolver. External file selections are checked again when
   they reach the front of the queue.

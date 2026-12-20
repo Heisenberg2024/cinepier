@@ -13,7 +13,7 @@ def require_fresh_bundle(app):
     for path in (app, contents, contents / "MacOS", contents / "Resources"):
         if path.is_symlink() or not path.is_dir():
             raise SystemExit(f"Missing or linked staging directory: {path}")
-    binary = contents / "MacOS/SuperResVideoPlayer"
+    binary = contents / "MacOS/CinePier"
     if binary.is_symlink() or not binary.is_file() or binary.stat().st_nlink != 1:
         raise SystemExit("Expected a private copy of the main executable")
     for name in ("Helpers", "Frameworks", "Resources/Licenses", "_CodeSignature"):
@@ -44,7 +44,7 @@ def main():
     args = parser.parse_args()
     contents = args.app / "Contents"
     frameworks = contents / "Frameworks"
-    roots = [contents / "MacOS" / "SuperResVideoPlayer", contents / "Helpers" / "ffmpeg",
+    roots = [contents / "MacOS" / "CinePier", contents / "Helpers" / "ffmpeg",
              contents / "Helpers" / "ffprobe"]
     if args.runtime:
         require_fresh_bundle(args.app)
